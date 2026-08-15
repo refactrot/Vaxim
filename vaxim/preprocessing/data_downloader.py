@@ -33,9 +33,6 @@ class DatasetDownloader:
     ACS_BASE_URL = "https://api.census.gov/data/{year}/acs/acs5"
     ACS_PUMS_BASE_URL = "https://api.census.gov/data/{year}/acs/acs5/pums"
     CDC_COUNTY_URL = "https://data.cdc.gov/resource/8xkx-amqh.csv"
-    CCD_DIRECTORY_URL = (
-        "https://educationdata.urban.org/api/v1/schools/ccd/directory/{year}/"
-    )
     LODES_BASE_URL = "https://lehd.ces.census.gov/data/lodes/LODES7"
     OVERPASS_URL = "https://overpass-api.de/api/interpreter"
     NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
@@ -57,15 +54,27 @@ class DatasetDownloader:
     DEFAULT_ACS_GROUPS = (
         "B01001",  # sex by age
         "B03002",  # race and Hispanic origin
-        "B11001",  # household type
-        "B14001",  # school enrollment and level
         "B15003",  # educational attainment
         "B19001",  # household income
-        "B23025",  # employment status
-        "B25024",  # units in structure
-        "B25032",  # tenure by units in structure
         "B27001",  # health insurance by sex and age
     )
+    # Only estimates used by SyntheticPopulationGenerator.  Requesting a
+    # Census ``group(...)`` returns every estimate, margin of error, annotation,
+    # and geography field in the group, most of which is never read.
+    ACS_GROUP_VARIABLES = {
+        "B01001": tuple(
+            f"B01001_{number:03d}E"
+            for number in (*range(7, 26), *range(31, 50))
+        ),
+        "B03002": ("B03002_001E", "B03002_003E", "B03002_004E", "B03002_012E"),
+        "B15003": ("B15003_001E", *(f"B15003_{number:03d}E" for number in range(22, 26))),
+        "B19001": tuple(f"B19001_{number:03d}E" for number in range(1, 18)),
+        "B27001": tuple(
+            f"B27001_{number:03d}E"
+            for number in (10, 11, 13, 14, 16, 17, 19, 20, 22, 23, 25, 26, 28, 29,
+                           38, 39, 41, 42, 44, 45, 47, 48, 50, 51, 53, 54, 56, 57)
+        ),
+    }
     DEFAULT_PUMS_VARIABLES = (
         "SERIALNO",
         "SPORDER",
@@ -128,6 +137,7 @@ class DatasetDownloader:
         state_fips: str = "51",
         year: int = 2021,
         groups: Iterable[str] = DEFAULT_ACS_GROUPS,
+        county_fipses: Iterable[str] | None = None,
         overwrite: bool = False,
     ) -> dict[str, Path]:
         """Download ACS five-year tract estimates, one JSON file per table.
@@ -144,23 +154,21 @@ class DatasetDownloader:
         if not normalized_groups:
             raise ValueError("groups must contain at least one ACS table group")
 
+        counties = self._normalize_county_fipses(county_fipses)
         output_dir = self.web_data_dir / "acs" / str(year) / f"state_{state_fips}"
         results: dict[str, Path] = {}
         for group in normalized_groups:
             if not group.isalnum():
                 raise ValueError(f"Invalid ACS group name: {group!r}")
-            query = urlencode(
-                {
-                    "get": f"NAME,group({group})",
-                    "for": "tract:*",
-                    "in": f"state:{state_fips} county:*",
-                    "key": self.census_api_key,
-                }
-            )
-            url = f"{self.ACS_BASE_URL.format(year=year)}?{query}"
             destination = output_dir / f"acs5_{year}_{state_fips}_{group}.json"
-            results[group] = self._download(
-                url, destination, overwrite=overwrite
+            results[group] = self._download_acs_tract_group(
+                state_fips=state_fips,
+                year=year,
+                group=group,
+                variables=self.ACS_GROUP_VARIABLES.get(group),
+                county_fipses=counties,
+                destination=destination,
+                overwrite=overwrite,
             )
         return results
 
@@ -386,31 +394,6 @@ class DatasetDownloader:
             for name, filename in filenames.items()
         }
 
-    def download_ccd_school_directory(
-        self,
-        *,
-        state_fips: str = "51",
-        year: int = 2021,
-        overwrite: bool = False,
-    ) -> Path:
-        """Download all paginated NCES CCD public-school directory records."""
-
-        self._validate_state_fips(state_fips)
-        if not 1986 <= year <= 2100:
-            raise ValueError("year must be between 1986 and 2100")
-        query = urlencode({"fips": state_fips})
-        destination = (
-            self.web_data_dir
-            / "schools"
-            / str(year)
-            / f"ccd_school_directory_{year}_state_{state_fips}.json"
-        )
-        return self._download_paginated_json(
-            f"{self.CCD_DIRECTORY_URL.format(year=year)}?{query}",
-            destination,
-            overwrite=overwrite,
-        )
-
     def download_cdc_county_vaccination(
         self,
         *,
@@ -510,8 +493,8 @@ class DatasetDownloader:
     ) -> Path:
         """Download candidate school and workplace locations from OSM.
 
-        School/college features can be joined to CCD records. Office, retail,
-        craft, commercial, and industrial features are candidate buildings to
+        Office, retail, craft, commercial, and industrial features are
+        candidate buildings to
         receive synthetic ``work_id`` values after LODES block allocation.
         """
 
@@ -549,16 +532,14 @@ class DatasetDownloader:
         include_pums: bool = True,
         include_lodes: bool = True,
         lodes_year: int | None = None,
-        include_schools: bool = True,
-        school_year: int | None = None,
         include_osm_activity: bool | None = None,
         overwrite: bool = False,
     ) -> dict[str, object]:
         """Download all raw inputs for ``city`` and ``state``.
 
         OSM buildings are automatically limited to the city's administrative
-        boundary. ACS/PUMS, LODES, and CCD add role, commute, school, and
-        insurance inputs used by later stages.
+        boundary. ACS/PUMS and LODES add role, commute, and insurance inputs
+        used by later stages.
         All web downloads are stored under ``data/web``. That directory is
         cleared before each run, while other contents of ``data`` are retained.
         """
@@ -583,6 +564,17 @@ class DatasetDownloader:
             print(f"Finished {name} in {elapsed:.2f} seconds.", flush=True)
             return result
 
+        tract_geometry = download_with_timing(
+            "Census tract geometries",
+            lambda: self.download_census_tract_geometries(
+                city=city,
+                state=state,
+                year=year,
+                overwrite=overwrite,
+            ),
+        )
+        county_fipses = self._county_fipses_from_tract_geojson(tract_geometry)
+
         results: dict[str, object] = {
             "nps": download_with_timing(
                 "NPS survey", lambda: self.download_nps_survey(overwrite=overwrite)
@@ -592,18 +584,11 @@ class DatasetDownloader:
                 lambda: self.download_acs_tract_groups(
                     state_fips=state_fips,
                     year=year,
+                    county_fipses=county_fipses,
                     overwrite=overwrite,
                 ),
             ),
-            "census_tract_geometries": download_with_timing(
-                "Census tract geometries",
-                lambda: self.download_census_tract_geometries(
-                    city=city,
-                    state=state,
-                    year=year,
-                    overwrite=overwrite,
-                ),
-            ),
+            "census_tract_geometries": tract_geometry,
             "cdc_county_vaccination": download_with_timing(
                 "CDC county vaccination data",
                 lambda: self.download_cdc_county_vaccination(
@@ -637,15 +622,6 @@ class DatasetDownloader:
                 lambda: self.download_lodes(
                     state=state,
                     year=lodes_year,
-                    overwrite=overwrite,
-                ),
-            )
-        if include_schools:
-            results["ccd_school_directory"] = download_with_timing(
-                "CCD school directory",
-                lambda: self.download_ccd_school_directory(
-                    state_fips=state_fips,
-                    year=school_year or year,
                     overwrite=overwrite,
                 ),
             )
@@ -711,6 +687,35 @@ class DatasetDownloader:
     def _validate_state_fips(state_fips: str) -> None:
         if not (state_fips.isdigit() and len(state_fips) == 2):
             raise ValueError("state_fips must be a two-digit string")
+
+    @staticmethod
+    def _normalize_county_fipses(
+        county_fipses: Iterable[str] | None,
+    ) -> tuple[str, ...]:
+        if county_fipses is None:
+            return ()
+        normalized = tuple(sorted({str(value).zfill(3) for value in county_fipses}))
+        if any(not value.isdigit() or len(value) != 3 for value in normalized):
+            raise ValueError("county_fipses must contain three-digit county FIPS codes")
+        return normalized
+
+    @staticmethod
+    def _county_fipses_from_tract_geojson(path: Path) -> tuple[str, ...]:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise DownloadError(f"Could not read tract geography from {path}") from exc
+        features = payload.get("features", []) if isinstance(payload, dict) else []
+        counties = {
+            str(properties.get("COUNTY", "")).zfill(3)
+            for feature in features
+            if isinstance(feature, dict)
+            and isinstance((properties := feature.get("properties")), dict)
+            and str(properties.get("COUNTY", "")).isdigit()
+        }
+        if not counties:
+            raise DownloadError(f"Tract geography has no county FIPS codes: {path}")
+        return tuple(sorted(counties))
 
     @staticmethod
     def _normalize_state(state: str) -> str:
@@ -835,6 +840,70 @@ class DatasetDownloader:
         except (TypeError, ValueError):
             return None
         return f"({south},{west},{north},{east})"
+
+    def _download_acs_tract_group(
+        self,
+        *,
+        state_fips: str,
+        year: int,
+        group: str,
+        variables: Iterable[str] | None,
+        county_fipses: tuple[str, ...],
+        destination: Path,
+        overwrite: bool,
+    ) -> Path:
+        """Fetch selected ACS estimates, combining the relevant county results.
+
+        A city can cross county borders, so one county-scoped Census request is
+        made for every county present in its tract-geometry envelope.  The
+        resulting JSON remains in the normal Census tabular response format.
+        """
+
+        if self._is_cached(destination, overwrite):
+            return destination
+        counties = county_fipses or ("*",)
+        header: list[object] | None = None
+        rows: list[object] = []
+        for county_fips in counties:
+            selected_fields = (
+                ",".join(("NAME", *variables))
+                if variables is not None
+                else f"NAME,group({group})"
+            )
+            query = urlencode(
+                {
+                    "get": selected_fields,
+                    "for": "tract:*",
+                    "in": f"state:{state_fips} county:{county_fips}",
+                    "key": self.census_api_key,
+                }
+            )
+            url = f"{self.ACS_BASE_URL.format(year=year)}?{query}"
+            payload = self._request_json(url)
+            if not isinstance(payload, list) or not payload:
+                raise DownloadError(f"Unexpected ACS response for group {group}")
+            page_header, *page_rows = payload
+            if not isinstance(page_header, list):
+                raise DownloadError(f"Malformed ACS header for group {group}")
+            if header is None:
+                header = page_header
+            elif page_header != header:
+                raise DownloadError(f"ACS headers differed between counties for group {group}")
+            rows.extend(page_rows)
+
+        if header is None:
+            raise DownloadError(f"ACS returned no response for group {group}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        partial = destination.with_name(f"{destination.name}.part")
+        try:
+            partial.write_text(json.dumps([header, *rows]), encoding="utf-8")
+            if partial.stat().st_size == 0:
+                raise DownloadError(f"Downloaded an empty ACS response for group {group}")
+            partial.replace(destination)
+        except Exception:
+            partial.unlink(missing_ok=True)
+            raise
+        return destination
 
     def _download(
         self,

@@ -80,7 +80,6 @@ class _SyntheticAgent:
     home_longitude: float | None = None
     work_id: str = ""
     work_assignment_source: str = ""
-    school_id: str = ""
     health_insured: int = 0
     vaccinated: int = 0
 
@@ -145,7 +144,6 @@ class SyntheticPopulationGenerator:
         "home_longitude",
         "work_id",
         "work_assignment_source",
-        "school_id",
         "health_insured",
         "vaccinated",
     )
@@ -210,7 +208,7 @@ class SyntheticPopulationGenerator:
         print(f"Generating synthetic population for {city}, {state}...", flush=True)
         print("Loading ACS controls and city geography...", flush=True)
         acs_tables = self._load_acs_tables(state)
-        _, city_boundary = self._load_city_boundary(city, state)
+        _, city_boundary, is_point_place = self._load_city_boundary(city, state)
         tract_geometries = self._load_tract_geometries(city, state)
         selected_geoids = {
             geoid
@@ -256,9 +254,23 @@ class SyntheticPopulationGenerator:
             )
 
         if population is None:
-            print("Fetching the city adult-population estimate...", flush=True)
-            population = self._fetch_city_adult_population(city, state)
-            population_source = f"{self.year} ACS five-year place estimate"
+            if is_point_place:
+                population = sum(
+                    int(tract["adult_population"]) for tract in tracts
+                )
+                population_source = (
+                    f"{self.year} ACS five-year selected-tract estimate "
+                    "(Nominatim point-place boundary)"
+                )
+                print(
+                    "Using the selected-tract adult-population estimate for "
+                    "this point-mapped place...",
+                    flush=True,
+                )
+            else:
+                print("Fetching the city adult-population estimate...", flush=True)
+                population = self._fetch_city_adult_population(city, state)
+                population_source = f"{self.year} ACS five-year place estimate"
         else:
             population = int(population)
             population_source = "caller supplied"
@@ -377,7 +389,6 @@ class SyntheticPopulationGenerator:
                             "home_longitude": agent.home_longitude,
                             "work_id": agent.work_id,
                             "work_assignment_source": agent.work_assignment_source,
-                            "school_id": agent.school_id,
                             "health_insured": agent.health_insured,
                             "vaccinated": agent.vaccinated,
                         }
@@ -702,14 +713,6 @@ class SyntheticPopulationGenerator:
             "    Agents", len(all_agents), len(all_agents), last=insurance_progress
         )
 
-        print("  Assigning school locations...", flush=True)
-        school_count = self._assign_schools(
-            agents_by_tract,
-            city=city,
-            state=state,
-            county_fipses=county_fipses,
-            rng=rng,
-        )
         print("  Assigning vaccination status...", flush=True)
         vaccination_progress = self._show_progress(
             "    Agents", 0, len(all_agents), last=-1
@@ -755,7 +758,6 @@ class SyntheticPopulationGenerator:
             "agents_with_home_id": home_count,
             "residential_buildings_used": residential_building_count,
             "workers_with_work_id": work_count,
-            "students_with_school_id": school_count,
             "insured_agents": sum(agent.health_insured for agent in all_agents),
             "vaccinated_agents": vaccinated_target,
             "vaccination_controls": vaccination_controls,
@@ -1150,81 +1152,6 @@ class SyntheticPopulationGenerator:
             agent.vaccinated = 1
         return target
 
-    def _assign_schools(
-        self,
-        agents_by_tract: Mapping[str, list[_SyntheticAgent]],
-        *,
-        city: str,
-        state: str,
-        county_fipses: set[str],
-        rng: random.Random,
-    ) -> int:
-        state_fips = DatasetDownloader.STATE_FIPS[state]
-        path = self._existing_data_path(
-            Path("schools")
-            / str(self.year)
-            / f"ccd_school_directory_{self.year}_state_{state_fips}.json"
-        )
-        if not path.is_file():
-            raise PopulationGenerationError(
-                f"CCD school directory is missing: {path}. Run "
-                "DatasetDownloader.download_ccd_school_directory first."
-            )
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        records = payload.get("results", []) if isinstance(payload, dict) else []
-        high_schools: dict[str, list[str]] = defaultdict(list)
-        high_school_weights: dict[str, list[float]] = defaultdict(list)
-        for record in records:
-            county_code = str(record.get("county_code", "")).zfill(5)
-            county_fips = county_code[2:5]
-            if county_fips not in county_fipses:
-                continue
-            lowest = self._safe_int(record.get("lowest_grade_offered"), 99)
-            highest = self._safe_int(record.get("highest_grade_offered"), -1)
-            school_id = str(record.get("ncessch", "")).strip()
-            if school_id and lowest <= 12 and highest >= 9:
-                high_schools[county_fips].append(f"NCES-{school_id}")
-                high_school_weights[county_fips].append(
-                    max(1.0, self._safe_float(record.get("enrollment"), 1.0))
-                )
-
-        higher_education: list[str] = []
-        osm_path = self._existing_data_path(
-            Path("osm")
-            / f"{self._safe_name(f'{city}_{state}')}_activity_locations.osm.json"
-        )
-        if osm_path.is_file():
-            osm = json.loads(osm_path.read_text(encoding="utf-8"))
-            if isinstance(osm, dict):
-                for element in osm.get("elements", []):
-                    tags = element.get("tags", {}) if isinstance(element, dict) else {}
-                    if tags.get("amenity") in {"college", "university"}:
-                        identifier = element.get("id")
-                        element_type = element.get("type", "feature")
-                        if identifier is not None:
-                            higher_education.append(
-                                f"OSM-{element_type}-{identifier}"
-                            )
-        higher_education = sorted(set(higher_education))
-
-        assigned = 0
-        for geoid, agents in agents_by_tract.items():
-            county_fips = geoid[2:5]
-            for agent in agents:
-                if not agent.is_student:
-                    continue
-                if agent.school_level == "k12" and high_schools[county_fips]:
-                    agent.school_id = rng.choices(
-                        high_schools[county_fips],
-                        weights=high_school_weights[county_fips],
-                        k=1,
-                    )[0]
-                elif agent.school_level == "higher_education" and higher_education:
-                    agent.school_id = rng.choice(higher_education)
-                if agent.school_id:
-                    assigned += 1
-        return assigned
-
     def _assign_workplaces(
         self,
         agents_by_tract: Mapping[str, list[_SyntheticAgent]],
@@ -1569,13 +1496,16 @@ class SyntheticPopulationGenerator:
 
     def _load_city_boundary(
         self, city: str, state: str
-    ) -> tuple[str | None, Mapping[str, object]]:
+    ) -> tuple[str | None, Mapping[str, object], bool]:
         relative = Path("osm") / f"{self._safe_name(f'{city}_{state}')}_boundary.json"
         cache_path = self._existing_data_path(relative)
         payload: object | None = None
         if cache_path.is_file():
             payload = json.loads(cache_path.read_text(encoding="utf-8"))
-        if not self._boundary_result(payload):
+        if not (
+            self._boundary_result(payload)
+            or self._point_boundary_result(payload, city)
+        ):
             query = urlencode(
                 {
                     "q": f"{city}, {state}, United States",
@@ -1592,14 +1522,18 @@ class SyntheticPopulationGenerator:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         result = self._boundary_result(payload)
+        is_point_place = result is None
+        if result is None:
+            result = self._point_boundary_result(payload, city)
         if result is None:
             raise PopulationGenerationError(
-                f"Nominatim returned no polygon boundary for {city}, {state}"
+                f"Nominatim returned neither a polygon nor a usable point boundary "
+                f"for {city}, {state}"
             )
         address = result.get("address", {})
         county = address.get("county") if isinstance(address, dict) else None
         county_hint = county.strip() if isinstance(county, str) and county.strip() else None
-        return county_hint, result["geojson"]
+        return county_hint, result["geojson"], is_point_place
 
     @staticmethod
     def _boundary_result(payload: object) -> Mapping[str, object] | None:
@@ -1614,6 +1548,60 @@ class SyntheticPopulationGenerator:
                 "MultiPolygon",
             }:
                 return result
+        return None
+
+    @staticmethod
+    def _point_boundary_result(
+        payload: object, city: str
+    ) -> Mapping[str, object] | None:
+        """Turn an exact Nominatim point result into its supplied local extent.
+
+        Small US places (hamlets, unincorporated communities, and some CDPs)
+        are often mapped as a point rather than an administrative polygon.
+        Nominatim supplies a bounding box for those results, which is the
+        narrowest reliable local boundary available without expanding the
+        synthetic population to the whole county.
+        """
+        if not isinstance(payload, list):
+            return None
+        wanted_name = city.strip().casefold()
+        for candidate in payload:
+            if not isinstance(candidate, dict):
+                continue
+            name = candidate.get("name")
+            geometry = candidate.get("geojson")
+            bounding_box = candidate.get("boundingbox")
+            if (
+                not isinstance(name, str)
+                or name.strip().casefold() != wanted_name
+                or not isinstance(geometry, dict)
+                or geometry.get("type") != "Point"
+                or not isinstance(bounding_box, list)
+                or len(bounding_box) != 4
+            ):
+                continue
+            try:
+                south, north, west, east = (
+                    float(value) for value in bounding_box
+                )
+            except (TypeError, ValueError):
+                continue
+            if not (-90 <= south < north <= 90 and -180 <= west < east <= 180):
+                continue
+            result = dict(candidate)
+            result["geojson"] = {
+                "type": "Polygon",
+                "coordinates": [
+                    [
+                        [west, south],
+                        [east, south],
+                        [east, north],
+                        [west, north],
+                        [west, south],
+                    ]
+                ],
+            }
+            return result
         return None
 
     def _load_tract_geometries(

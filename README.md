@@ -12,7 +12,7 @@ downloader = DatasetDownloader(
 )
 
 # NPS, ACS controls and PUMS, CDC vaccination,
-# LODES commuting flows, CCD schools, and OSM home/activity locations.
+# LODES commuting flows and OSM home/activity locations.
 files = downloader.download_all(city="Fairfax", state="VA")
 
 # OSM can also be downloaded independently.
@@ -26,8 +26,8 @@ environment variable. Existing non-empty files are reused by default; pass
 To invoke every live source for a city, set `CENSUS_API_KEY` and call
 `download_all(city="Fairfax", state="VA")`.
 The expanded download can be large. Disable individual sources with
-`include_pums=False`, `include_lodes=False`, `include_schools=False`, or
-`include_osm_activity=False`. LODES release years
+`include_pums=False`, `include_lodes=False`, or `include_osm_activity=False`.
+LODES release years
 lag other datasets, so the newest available state release is discovered unless
 `lodes_year=...` is supplied explicitly.
 
@@ -39,14 +39,13 @@ tracts = downloader.download_census_tract_geometries(
     city="Fairfax", state="VA", year=2021
 )
 lodes = downloader.download_lodes(state="VA")
-schools = downloader.download_ccd_school_directory(state_fips="51", year=2021)
 activities = downloader.download_osm_activity_locations(city="Fairfax", state="VA")
 ```
 
 ACS PUMS supplies employment/school role and insurance variables. LODES
 supplies block-level residence-to-workplace flows;
-CCD supplies public-school IDs and locations; and OSM supplies candidate home,
-school, and workplace features. Later pipeline stages synthesize the actual
+OSM supplies candidate home, school, and workplace features. Later pipeline
+stages synthesize the actual
 `home_id` and `work_id` values from these raw sources.
 
 The downloaded files are raw source data. Demographic recoding, ACS category
@@ -60,7 +59,7 @@ ACS tract tables using iterative proportional fitting (IPF), performs
 truncate-replicate-sample (TRS) integerisation, and expands the result to one
 CSV row per synthetic adult. The output includes the NPS health-behavior fields
 alongside canonical demographic fields and census tract IDs. It then adds
-`role`, `home_id`, `work_id`, `school_id`, and `health_insured`
+`role`, `home_id`, `work_id`, and `health_insured`
 from the extended public datasets downloaded by `DatasetDownloader`.
 This implements the workflow in [Von Hoene et al. (2025)](https://doi.org/10.1371/journal.pcbi.1012439)
 and its companion population-generation repository.
@@ -120,8 +119,6 @@ Extended attributes are generated as follows:
   tract polygons; missing flows then use the nearest represented tract before a
   same-county fallback. Multi-county cities retain separate flow distributions
   for every home county. `work_assignment_source` records which method was used.
-- `school_id` is an enrollment-weighted `NCES-<ncessch>` ID for K-12 students
-  or an `OSM-<type>-<id>` college/university activity ID for higher education.
 
 ## Render the population map
 

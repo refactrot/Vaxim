@@ -2,8 +2,8 @@
 setlocal
 
 rem ---- Edit these constants --------------------------------------------------
-set "CITY=New York City"
-set "STATE=NY"
+set "CITY=Riverside"
+set "STATE=CA"
 
 rem ---- Optional launcher settings -------------------------------------------
 set "PYTHON=.venv\Scripts\python.exe"
