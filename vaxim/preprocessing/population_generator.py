@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import heapq
 import json
 import math
@@ -42,6 +43,47 @@ class _SurveyDonor:
     raw: Mapping[str, object]
 
 
+@dataclass(frozen=True, slots=True)
+class _PumsDonor:
+    serial_number: str
+    sex: str
+    age_group: str
+    role: str
+    is_worker: bool
+    is_student: bool
+    school_level: str
+    health_insured: bool
+    weight: float
+
+
+@dataclass(frozen=True, slots=True)
+class _PumsHousehold:
+    adult_size: int
+    income: str
+    weight: float
+
+
+@dataclass(slots=True)
+class _SyntheticAgent:
+    agent_id: int
+    tract_geoid: str
+    donor: _SurveyDonor
+    pums_serial_number: str = ""
+    pums_health_insured: bool = False
+    is_worker: bool = False
+    is_student: bool = False
+    school_level: str = ""
+    role: str = ""
+    household_income: str = ""
+    home_id: str = ""
+    work_id: str = ""
+    work_assignment_source: str = ""
+    school_id: str = ""
+    depression: int = 0
+    health_insured: int = 0
+    vaccinated: int = 0
+
+
 class SyntheticPopulationGenerator:
     """Create a county-representative synthetic population for a US city.
 
@@ -67,7 +109,13 @@ class SyntheticPopulationGenerator:
         "education": ("no_bachelors", "bachelors_or_higher"),
         "income": ("under_50000", "50000_99999", "100000_plus"),
     }
-    REQUIRED_ACS_GROUPS = ("B01001", "B03002", "B15003", "B19001")
+    REQUIRED_ACS_GROUPS = (
+        "B01001",
+        "B03002",
+        "B15003",
+        "B19001",
+        "B27001",
+    )
     SURVEY_RECODE_COLUMNS = {
         "ID",
         "male",
@@ -85,11 +133,19 @@ class SyntheticPopulationGenerator:
         "county",
         "tract_geoid",
         "source_survey_id",
+        "source_pums_serial_number",
         "sex",
         "race_ethnicity",
         "age_group",
         "education",
         "household_income",
+        "role",
+        "home_id",
+        "work_id",
+        "work_assignment_source",
+        "school_id",
+        "depression",
+        "health_insured",
         "vaccinated",
     )
 
@@ -151,16 +207,25 @@ class SyntheticPopulationGenerator:
             raise ValueError("population must be a positive integer")
 
         acs_tables = self._load_acs_tables(state)
-        county_hint = self._resolve_county(city, state)
+        county_hint, city_boundary = self._load_city_boundary(city, state)
         county, county_fips = self._match_county(
             county_hint, acs_tables["B01001"].values()
         )
-        tracts = self._build_tract_constraints(
+        county_tracts = self._build_tract_constraints(
             acs_tables, state_fips=DatasetDownloader.STATE_FIPS[state], county_fips=county_fips
         )
+        tract_geometries = self._load_tract_geometries(city, state)
+        selected_geoids = {
+            geoid
+            for geoid, geometry in tract_geometries.items()
+            if self._geometries_intersect(city_boundary, geometry)
+        }
+        tracts = [
+            tract for tract in county_tracts if str(tract["geoid"]) in selected_geoids
+        ]
         if not tracts:
             raise PopulationGenerationError(
-                f"No usable adult census tracts were found for {county}, {state}"
+                f"No usable adult census tracts intersect the boundary of {city}, {state}"
             )
 
         if population is None:
@@ -194,51 +259,80 @@ class SyntheticPopulationGenerator:
         rng = random.Random(self.seed)
         agent_id = 0
         nonconverged: list[str] = []
+        agents_by_tract: dict[str, list[_SyntheticAgent]] = defaultdict(list)
 
         try:
-            with partial.open("w", encoding="utf-8", newline="") as output:
-                writer = csv.DictWriter(output, fieldnames=fieldnames)
-                writer.writeheader()
-                for tract in sorted(tracts, key=lambda item: str(item["geoid"])):
-                    tract_population = tract_sizes[str(tract["geoid"])]
-                    if tract_population == 0:
-                        continue
-                    targets = self._scale_constraints(tract["constraints"], tract_population)
-                    weights, converged = self._fit_ipf(donors, targets)
-                    if not converged:
-                        nonconverged.append(str(tract["geoid"]))
-                    replication_counts = self._integerise_trs(
-                        weights, tract_population, rng
-                    )
-                    for donor, count in zip(donors, replication_counts):
-                        for _ in range(count):
-                            agent_id += 1
-                            row = {
-                                "agent_id": agent_id,
-                                "city": city,
-                                "state": state,
-                                "county": county,
-                                "tract_geoid": tract["geoid"],
-                                "source_survey_id": donor.source_id,
-                                "sex": donor.profile[0],
-                                "race_ethnicity": donor.profile[1],
-                                "age_group": donor.profile[2],
-                                "education": donor.profile[3],
-                                "household_income": donor.profile[4],
-                                "vaccinated": self._as_int(donor.raw.get("vaccine")),
-                            }
-                            row.update(
-                                {
-                                    f"survey_{column}": donor.raw.get(column, "")
-                                    for column in survey_output_columns
-                                }
-                            )
-                            writer.writerow(row)
+            for tract in sorted(tracts, key=lambda item: str(item["geoid"])):
+                geoid = str(tract["geoid"])
+                tract_population = tract_sizes[geoid]
+                if tract_population == 0:
+                    continue
+                targets = self._scale_constraints(tract["constraints"], tract_population)
+                weights, converged = self._fit_ipf(donors, targets)
+                if not converged:
+                    nonconverged.append(geoid)
+                replication_counts = self._integerise_trs(weights, tract_population, rng)
+                for donor, count in zip(donors, replication_counts):
+                    for _ in range(count):
+                        agent_id += 1
+                        agents_by_tract[geoid].append(
+                            _SyntheticAgent(agent_id, geoid, donor)
+                        )
 
             if agent_id != population:
                 raise PopulationGenerationError(
                     f"Generated {agent_id} rows, expected exactly {population}"
                 )
+
+            enrichment_diagnostics = self._enrich_agents(
+                agents_by_tract,
+                tracts=tracts,
+                city=city,
+                state=state,
+                county_fips=county_fips,
+                tract_geometries={
+                    geoid: tract_geometries[geoid]
+                    for geoid in selected_geoids
+                    if geoid in tract_geometries
+                },
+                rng=rng,
+            )
+
+            with partial.open("w", encoding="utf-8", newline="") as output:
+                writer = csv.DictWriter(output, fieldnames=fieldnames)
+                writer.writeheader()
+                for geoid in sorted(agents_by_tract):
+                    for agent in agents_by_tract[geoid]:
+                        donor = agent.donor
+                        row = {
+                            "agent_id": agent.agent_id,
+                            "city": city,
+                            "state": state,
+                            "county": county,
+                            "tract_geoid": geoid,
+                            "source_survey_id": donor.source_id,
+                            "source_pums_serial_number": agent.pums_serial_number,
+                            "sex": donor.profile[0],
+                            "race_ethnicity": donor.profile[1],
+                            "age_group": donor.profile[2],
+                            "education": donor.profile[3],
+                            "household_income": agent.household_income,
+                            "role": agent.role,
+                            "home_id": agent.home_id,
+                            "work_id": agent.work_id,
+                            "work_assignment_source": agent.work_assignment_source,
+                            "school_id": agent.school_id,
+                            "depression": agent.depression,
+                            "health_insured": agent.health_insured,
+                            "vaccinated": agent.vaccinated,
+                        }
+                        row.update(
+                            {
+                                f"survey_{column}": donor.raw.get(column, "")
+                                for column in survey_output_columns
+                            }
+                        )
+                        writer.writerow(row)
             os.replace(partial, destination)
         except Exception:
             partial.unlink(missing_ok=True)
@@ -252,10 +346,14 @@ class SyntheticPopulationGenerator:
             "state": state,
             "county": county,
             "county_fips": county_fips,
+            "tract_selection_method": "city_boundary_polygon_intersection",
+            "county_tracts_considered": len(county_tracts),
+            "city_tracts_selected": len(tracts),
             "tracts_with_agents": sum(size > 0 for size in tract_sizes.values()),
             "survey_donors": len(donors),
             "nonconverged_tracts": nonconverged,
             "output_path": str(destination),
+            **enrichment_diagnostics,
         }
         return destination
 
@@ -263,7 +361,10 @@ class SyntheticPopulationGenerator:
         state_fips = DatasetDownloader.STATE_FIPS.get(state)
         if state_fips is None:
             raise ValueError(f"No Census FIPS code is known for state {state!r}")
-        root = self.data_dir / "acs" / str(self.year) / f"state_{state_fips}"
+        root = self._existing_data_path(
+            Path("acs") / str(self.year) / f"state_{state_fips}",
+            kind="directory",
+        )
         tables: dict[str, dict[str, dict[str, object]]] = {}
         missing: list[Path] = []
         for group in self.REQUIRED_ACS_GROUPS:
@@ -290,6 +391,27 @@ class SyntheticPopulationGenerator:
             )
         return tables
 
+    def _data_candidates(self, relative: str | Path) -> list[Path]:
+        relative = Path(relative)
+        return [self.data_dir / "web" / relative, self.data_dir / relative]
+
+    def _existing_data_path(
+        self, relative: str | Path, *, kind: str = "file"
+    ) -> Path:
+        candidates = self._data_candidates(relative)
+        predicate = Path.is_dir if kind == "directory" else Path.is_file
+        for candidate in candidates:
+            if predicate(candidate):
+                return candidate
+        return candidates[0]
+
+    def _glob_data(self, relative: str | Path, pattern: str) -> list[Path]:
+        matches: list[Path] = []
+        for root in self._data_candidates(relative):
+            if root.is_dir():
+                matches.extend(root.glob(pattern))
+        return sorted(set(matches))
+
     def _build_tract_constraints(
         self,
         tables: Mapping[str, Mapping[str, Mapping[str, object]]],
@@ -307,6 +429,7 @@ class SyntheticPopulationGenerator:
             race = tables["B03002"][geoid]
             education = tables["B15003"][geoid]
             income = tables["B19001"][geoid]
+            insurance = tables["B27001"][geoid]
 
             male = self._sum_estimates(age, range(7, 26))
             female = self._sum_estimates(age, range(31, 50))
@@ -327,6 +450,14 @@ class SyntheticPopulationGenerator:
             under_50000 = self._sum_estimates(income, range(2, 11))
             between_50000_99999 = self._sum_estimates(income, range(11, 14))
             at_least_100000 = self._sum_estimates(income, range(14, 18))
+            insured_adults = self._sum_estimates(
+                insurance,
+                (10, 13, 16, 19, 22, 25, 28, 38, 41, 44, 47, 50, 53, 56),
+            )
+            uninsured_adults = self._sum_estimates(
+                insurance,
+                (11, 14, 17, 20, 23, 26, 29, 39, 42, 45, 48, 51, 54, 57),
+            )
 
             constraints = {
                 "sex": {"male": male, "female": female},
@@ -362,9 +493,468 @@ class SyntheticPopulationGenerator:
                         "geoid": geoid,
                         "adult_population": adult_population,
                         "constraints": constraints,
+                        "insured_probability": insured_adults
+                        / max(1.0, insured_adults + uninsured_adults),
                     }
                 )
         return tracts
+
+    def _enrich_agents(
+        self,
+        agents_by_tract: Mapping[str, list[_SyntheticAgent]],
+        *,
+        tracts: Sequence[Mapping[str, object]],
+        city: str,
+        state: str,
+        county_fips: str,
+        tract_geometries: Mapping[str, Mapping[str, object]],
+        rng: random.Random,
+    ) -> dict[str, object]:
+        """Add household, activity, insurance, and health attributes."""
+
+        pums_buckets, household_templates = self._load_pums_donors(state)
+        tract_metadata = {str(tract["geoid"]): tract for tract in tracts}
+        all_agents = [agent for agents in agents_by_tract.values() for agent in agents]
+
+        demographic_buckets: dict[tuple[str, str], list[_SyntheticAgent]] = (
+            defaultdict(list)
+        )
+        for agent in all_agents:
+            demographic_buckets[
+                (agent.donor.profile[0], agent.donor.profile[2])
+            ].append(agent)
+        for key, target_agents in demographic_buckets.items():
+            source = pums_buckets.get(key)
+            if not source:
+                raise PopulationGenerationError(
+                    f"PUMS has no adult donors for sex/age group {key}"
+                )
+            sampled = rng.choices(
+                source,
+                weights=[donor.weight for donor in source],
+                k=len(target_agents),
+            )
+            for agent, donor in zip(target_agents, sampled):
+                agent.pums_serial_number = donor.serial_number
+                agent.pums_health_insured = donor.health_insured
+                agent.is_worker = donor.is_worker
+                agent.is_student = donor.is_student
+                agent.school_level = donor.school_level
+                agent.role = donor.role
+
+        household_number = 0
+        templates_by_income: dict[str, list[_PumsHousehold]] = defaultdict(list)
+        for template in household_templates:
+            templates_by_income[template.income].append(template)
+        for geoid, agents in agents_by_tract.items():
+            agents_by_income: dict[str, list[_SyntheticAgent]] = defaultdict(list)
+            for agent in agents:
+                agents_by_income[agent.donor.profile[4]].append(agent)
+            for income, income_agents in agents_by_income.items():
+                templates = templates_by_income.get(income) or household_templates
+                shuffled_agents = list(income_agents)
+                rng.shuffle(shuffled_agents)
+                cursor = 0
+                while cursor < len(shuffled_agents):
+                    household_number += 1
+                    template = rng.choices(
+                        templates,
+                        weights=[candidate.weight for candidate in templates],
+                        k=1,
+                    )[0]
+                    household_id = f"H-{geoid}-{household_number:06d}"
+                    members = shuffled_agents[cursor : cursor + template.adult_size]
+                    for agent in members:
+                        agent.home_id = household_id
+                        agent.household_income = income
+                    cursor += len(members)
+
+        expected_insured = sum(
+            len(agents)
+            * float(tract_metadata[geoid].get("insured_probability", 0.0))
+            for geoid, agents in agents_by_tract.items()
+        )
+        insured_target = min(len(all_agents), max(0, round(expected_insured)))
+        # Conditioning a weighted Bernoulli draw on the county-wide total
+        # avoids severe rounding bias when a small sample spans many tracts.
+        if insured_target <= len(all_agents) // 2:
+            insurance_rank = heapq.nsmallest(
+                insured_target,
+                all_agents,
+                key=lambda agent: -math.log(max(rng.random(), 1e-300))
+                / (
+                    self._probability_odds(
+                        float(
+                            tract_metadata[agent.tract_geoid].get(
+                                "insured_probability", 0.0
+                            )
+                        )
+                    )
+                    * (2.0 if agent.pums_health_insured else 0.5)
+                ),
+            )
+            for agent in insurance_rank:
+                agent.health_insured = 1
+        else:
+            for agent in all_agents:
+                agent.health_insured = 1
+            uninsured_rank = heapq.nsmallest(
+                len(all_agents) - insured_target,
+                all_agents,
+                key=lambda agent: -math.log(max(rng.random(), 1e-300))
+                / (
+                    (1.0 / self._probability_odds(
+                        float(
+                            tract_metadata[agent.tract_geoid].get(
+                                "insured_probability", 0.0
+                            )
+                        )
+                    ))
+                    * (2.0 if not agent.pums_health_insured else 0.5)
+                ),
+            )
+            for agent in uninsured_rank:
+                agent.health_insured = 0
+
+        depression_rates = self._load_places_depression(state, set(agents_by_tract))
+        missing_depression = sorted(set(agents_by_tract) - depression_rates.keys())
+        if missing_depression:
+            raise PopulationGenerationError(
+                "CDC PLACES has no depression estimate for tract(s): "
+                + ", ".join(missing_depression[:10])
+            )
+        depression_target = min(
+            len(all_agents),
+            max(
+                0,
+                round(
+                    sum(
+                        len(agents) * depression_rates[geoid]
+                        for geoid, agents in agents_by_tract.items()
+                    )
+                ),
+            ),
+        )
+        depression_rank = heapq.nsmallest(
+            depression_target,
+            all_agents,
+            key=lambda agent: -math.log(max(rng.random(), 1e-300))
+            / self._probability_odds(depression_rates[agent.tract_geoid]),
+        )
+        for agent in depression_rank:
+            agent.depression = 1
+
+        school_count = self._assign_schools(
+            agents_by_tract,
+            city=city,
+            state=state,
+            county_fips=county_fips,
+            rng=rng,
+        )
+        vaccination_rate, vaccination_metric, vaccination_date = (
+            self._load_cdc_vaccination_rate(state, county_fips)
+        )
+        vaccinated_target = min(
+            len(all_agents), max(0, round(len(all_agents) * vaccination_rate))
+        )
+        vaccinated_agents = heapq.nsmallest(
+            vaccinated_target,
+            all_agents,
+            key=lambda agent: -math.log(max(rng.random(), 1e-300))
+            / (4.0 if self._as_int(agent.donor.raw.get("vaccine")) else 1.0),
+        )
+        for agent in vaccinated_agents:
+            agent.vaccinated = 1
+
+        work_count, lodes_year, work_sources = self._assign_workplaces(
+            agents_by_tract,
+            state=state,
+            county_fips=county_fips,
+            tract_geometries=tract_geometries,
+            rng=rng,
+        )
+
+        return {
+            "pums_donors": sum(len(bucket) for bucket in pums_buckets.values()),
+            "households": len({agent.home_id for agent in all_agents}),
+            "workers_with_work_id": work_count,
+            "students_with_school_id": school_count,
+            "depression_cases": sum(agent.depression for agent in all_agents),
+            "insured_agents": sum(agent.health_insured for agent in all_agents),
+            "vaccinated_agents": sum(agent.vaccinated for agent in all_agents),
+            "vaccination_rate": vaccination_rate,
+            "vaccination_control_metric": vaccination_metric,
+            "vaccination_control_date": vaccination_date,
+            "lodes_year": lodes_year,
+            "work_assignment_sources": dict(work_sources),
+        }
+
+    def _load_pums_donors(
+        self, state: str
+    ) -> tuple[dict[tuple[str, str], list[_PumsDonor]], list[_PumsHousehold]]:
+        state_fips = DatasetDownloader.STATE_FIPS[state]
+        path = (
+            self._existing_data_path(
+                Path("pums")
+            / str(self.year)
+                / f"acs5_pums_{self.year}_state_{state_fips}.json"
+            )
+        )
+        if not path.is_file():
+            raise PopulationGenerationError(
+                f"PUMS dataset is missing: {path}. Run "
+                "DatasetDownloader.download_acs_pums first."
+            )
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, list) or len(payload) < 2:
+            raise PopulationGenerationError(f"Malformed PUMS dataset: {path}")
+        header = {name: index for index, name in enumerate(payload[0])}
+        required = {
+            "SERIALNO",
+            "PWGTP",
+            "HINCP",
+            "AGEP",
+            "SEX",
+            "ESR",
+            "SCH",
+            "SCHG",
+            "HICOV",
+        }
+        missing = sorted(required - header.keys())
+        if missing:
+            raise PopulationGenerationError(
+                f"PUMS dataset lacks required variables: {', '.join(missing)}"
+            )
+
+        def value(row: Sequence[object], column: str, default: object = "") -> object:
+            index = header[column]
+            return row[index] if index < len(row) else default
+
+        households_with_children = {
+            str(value(row, "SERIALNO"))
+            for row in payload[1:]
+            if self._safe_int(value(row, "AGEP"), -1) < 18
+        }
+        adult_household_sizes: dict[str, int] = defaultdict(int)
+        adult_household_weights: dict[str, float] = {}
+        household_incomes: dict[str, str] = {}
+        buckets: dict[tuple[str, str], list[_PumsDonor]] = defaultdict(list)
+        for row in payload[1:]:
+            age = self._safe_int(value(row, "AGEP"), -1)
+            if age < 18:
+                continue
+            serial = str(value(row, "SERIALNO"))
+            weight = max(1.0, self._safe_float(value(row, "PWGTP"), 1.0))
+            adult_household_sizes[serial] += 1
+            adult_household_weights.setdefault(serial, weight)
+            income_value = self._safe_float(value(row, "HINCP"), math.nan)
+            if math.isfinite(income_value):
+                household_incomes.setdefault(serial, self._income_group(income_value))
+            sex_code = self._safe_int(value(row, "SEX"), 0)
+            sex = "male" if sex_code == 1 else "female" if sex_code == 2 else ""
+            if not sex:
+                continue
+            age_group = self._age_group(age)
+            employment = self._safe_int(value(row, "ESR"), 0)
+            enrolled = self._safe_int(value(row, "SCH"), 0) in {2, 3}
+            worker = employment in {1, 2, 4, 5}
+            if enrolled and worker:
+                role = "student_worker"
+            elif enrolled:
+                role = "student"
+            elif worker:
+                role = "worker"
+            elif employment == 3:
+                role = "unemployed"
+            elif age >= 65:
+                role = "retired"
+            elif serial in households_with_children:
+                role = "homemaker"
+            else:
+                role = "not_in_labor_force"
+            grade = self._safe_int(value(row, "SCHG"), 0)
+            school_level = (
+                "k12" if 1 <= grade <= 14 else "higher_education" if grade in {15, 16} else ""
+            )
+            buckets[(sex, age_group)].append(
+                _PumsDonor(
+                    serial_number=serial,
+                    sex=sex,
+                    age_group=age_group,
+                    role=role,
+                    is_worker=worker,
+                    is_student=enrolled,
+                    school_level=school_level,
+                    health_insured=self._safe_int(value(row, "HICOV"), 2) == 1,
+                    weight=weight,
+                )
+            )
+        household_templates: list[_PumsHousehold] = []
+        for serial, size in adult_household_sizes.items():
+            income = household_incomes.get(serial)
+            if income:
+                household_templates.append(
+                    _PumsHousehold(size, income, adult_household_weights[serial])
+                )
+        if not buckets or not household_templates:
+            raise PopulationGenerationError("PUMS contains no usable adult records")
+        return dict(buckets), household_templates
+
+    def _load_places_depression(
+        self, state: str, tract_geoids: set[str]
+    ) -> dict[str, float]:
+        candidates = sorted(
+            (self.data_dir / "health").glob(
+                f"cdc_places_tract_*_{state.upper()}.csv"
+            ),
+            reverse=True,
+        )
+        if not candidates:
+            raise PopulationGenerationError(
+                "CDC PLACES tract dataset is missing. Run "
+                "DatasetDownloader.download_cdc_places_tracts first."
+            )
+        rates: dict[str, float] = {}
+        with candidates[0].open(encoding="utf-8-sig", newline="") as source:
+            for row in csv.DictReader(source):
+                geoid = str(row.get("tractfips", "")).zfill(11)
+                if geoid in tract_geoids:
+                    value = self._safe_float(row.get("depression_crudeprev"), -1.0)
+                    if value >= 0:
+                        rates[geoid] = min(1.0, value / 100.0)
+        return rates
+
+    def _assign_schools(
+        self,
+        agents_by_tract: Mapping[str, list[_SyntheticAgent]],
+        *,
+        city: str,
+        state: str,
+        county_fips: str,
+        rng: random.Random,
+    ) -> int:
+        state_fips = DatasetDownloader.STATE_FIPS[state]
+        path = (
+            self.data_dir
+            / "schools"
+            / str(self.year)
+            / f"ccd_school_directory_{self.year}_state_{state_fips}.json"
+        )
+        if not path.is_file():
+            raise PopulationGenerationError(
+                f"CCD school directory is missing: {path}. Run "
+                "DatasetDownloader.download_ccd_school_directory first."
+            )
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        records = payload.get("results", []) if isinstance(payload, dict) else []
+        county_code = f"{state_fips}{county_fips}"
+        high_schools: list[str] = []
+        high_school_weights: list[float] = []
+        for record in records:
+            if str(record.get("county_code", "")) != county_code:
+                continue
+            lowest = self._safe_int(record.get("lowest_grade_offered"), 99)
+            highest = self._safe_int(record.get("highest_grade_offered"), -1)
+            school_id = str(record.get("ncessch", "")).strip()
+            if school_id and lowest <= 12 and highest >= 9:
+                high_schools.append(f"NCES-{school_id}")
+                high_school_weights.append(
+                    max(1.0, self._safe_float(record.get("enrollment"), 1.0))
+                )
+
+        higher_education: list[str] = []
+        osm_path = (
+            self.data_dir
+            / "osm"
+            / f"{self._safe_name(f'{city}_{state}')}_activity_locations.osm.json"
+        )
+        if osm_path.is_file():
+            osm = json.loads(osm_path.read_text(encoding="utf-8"))
+            if isinstance(osm, dict):
+                for element in osm.get("elements", []):
+                    tags = element.get("tags", {}) if isinstance(element, dict) else {}
+                    if tags.get("amenity") in {"college", "university"}:
+                        identifier = element.get("id")
+                        element_type = element.get("type", "feature")
+                        if identifier is not None:
+                            higher_education.append(
+                                f"OSM-{element_type}-{identifier}"
+                            )
+        higher_education = sorted(set(higher_education))
+
+        assigned = 0
+        for agents in agents_by_tract.values():
+            for agent in agents:
+                if not agent.is_student:
+                    continue
+                if agent.school_level == "k12" and high_schools:
+                    agent.school_id = rng.choices(
+                        high_schools, weights=high_school_weights, k=1
+                    )[0]
+                elif agent.school_level == "higher_education" and higher_education:
+                    agent.school_id = rng.choice(higher_education)
+                if agent.school_id:
+                    assigned += 1
+        return assigned
+
+    def _assign_workplaces(
+        self,
+        agents_by_tract: Mapping[str, list[_SyntheticAgent]],
+        *,
+        state: str,
+        rng: random.Random,
+    ) -> tuple[int, int]:
+        root = self.data_dir / "lodes"
+        candidates = sorted(
+            root.glob(f"*/{state.upper()}/{state.lower()}_od_main_JT00_*.csv.gz"),
+            key=lambda path: self._safe_int(path.parents[1].name, 0),
+            reverse=True,
+        )
+        if not candidates:
+            raise PopulationGenerationError(
+                "LODES origin-destination data is missing. Run "
+                "DatasetDownloader.download_lodes first."
+            )
+        path = candidates[0]
+        tract_geoids = set(agents_by_tract)
+        flows: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        county_flows: dict[str, float] = defaultdict(float)
+        with gzip.open(path, "rt", encoding="utf-8", newline="") as source:
+            for row in csv.DictReader(source):
+                home_tract = str(row.get("h_geocode", ""))[:11]
+                if home_tract not in tract_geoids:
+                    continue
+                work_block = str(row.get("w_geocode", ""))
+                jobs = self._safe_float(row.get("S000"), 0.0)
+                if len(work_block) == 15 and jobs > 0:
+                    flows[home_tract][work_block] += jobs
+                    county_flows[work_block] += jobs
+        if not county_flows:
+            raise PopulationGenerationError(
+                f"LODES contains no workplace flows for the selected county: {path}"
+            )
+
+        fallback_destinations = list(county_flows)
+        fallback_weights = list(county_flows.values())
+        assigned = 0
+        for geoid, agents in agents_by_tract.items():
+            workers = [agent for agent in agents if agent.is_worker]
+            if not workers:
+                continue
+            tract_flows = flows.get(geoid)
+            if tract_flows:
+                destinations = list(tract_flows)
+                weights = list(tract_flows.values())
+            else:
+                destinations = fallback_destinations
+                weights = fallback_weights
+            sampled = rng.choices(destinations, weights=weights, k=len(workers))
+            for agent, work_block in zip(workers, sampled):
+                # A LODES workplace Census block is a stable activity-location
+                # ID without inventing an employer not present in public data.
+                agent.work_id = f"LODES-{work_block}"
+                assigned += 1
+        return assigned, self._safe_int(path.parents[1].name, 0)
 
     def _load_survey_donors(self) -> tuple[list[_SurveyDonor], list[str]]:
         path = self.data_dir / "surveys" / "NPS_Dataset.xlsx"
@@ -492,13 +1082,15 @@ class SyntheticPopulationGenerator:
             }
         return scaled
 
-    def _resolve_county(self, city: str, state: str) -> str:
-        cache_path = (
-            self.data_dir / "osm" / f"{self._safe_name(f'{city}_{state}')}_boundary.json"
-        )
+    def _load_city_boundary(
+        self, city: str, state: str
+    ) -> tuple[str, Mapping[str, object]]:
+        relative = Path("osm") / f"{self._safe_name(f'{city}_{state}')}_boundary.json"
+        cache_path = self._existing_data_path(relative)
+        payload: object | None = None
         if cache_path.is_file():
             payload = json.loads(cache_path.read_text(encoding="utf-8"))
-        else:
+        if not self._boundary_result(payload):
             query = urlencode(
                 {
                     "q": f"{city}, {state}, United States",
@@ -506,19 +1098,186 @@ class SyntheticPopulationGenerator:
                     "limit": 5,
                     "countrycodes": "us",
                     "addressdetails": 1,
+                    "polygon_geojson": 1,
+                    "dedupe": 0,
                 }
             )
             payload = self._request_json(f"{self.NOMINATIM_URL}?{query}")
+            cache_path = self._data_candidates(relative)[0]
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        result = self._boundary_result(payload)
+        if result is None:
+            raise PopulationGenerationError(
+                f"Nominatim returned no polygon boundary for {city}, {state}"
+            )
+        address = result.get("address", {})
+        county = address.get("county") if isinstance(address, dict) else None
+        if not isinstance(county, str) or not county.strip():
+            raise PopulationGenerationError(
+                f"Could not resolve a county for {city}, {state}"
+            )
+        return county.strip(), result["geojson"]
+
+    @staticmethod
+    def _boundary_result(payload: object) -> Mapping[str, object] | None:
         if not isinstance(payload, list):
-            raise PopulationGenerationError("Unexpected Nominatim response")
+            return None
         for result in payload:
-            address = result.get("address", {}) if isinstance(result, dict) else {}
-            county = address.get("county") if isinstance(address, dict) else None
-            if isinstance(county, str) and county.strip():
-                return county.strip()
-        raise PopulationGenerationError(f"Could not resolve a county for {city}, {state}")
+            if not isinstance(result, dict):
+                continue
+            geometry = result.get("geojson")
+            if isinstance(geometry, dict) and geometry.get("type") in {
+                "Polygon",
+                "MultiPolygon",
+            }:
+                return result
+        return None
+
+    def _load_tract_geometries(
+        self, city: str, state: str
+    ) -> dict[str, Mapping[str, object]]:
+        relative = (
+            Path("geography")
+            / str(self.year)
+            / f"{self._safe_name(f'{city}_{state}')}_tracts.geojson"
+        )
+        path = self._existing_data_path(relative)
+        if not path.is_file():
+            raise PopulationGenerationError(
+                f"Census tract geometry is missing: {path}. Run "
+                "DatasetDownloader.download_census_tract_geometries first."
+            )
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        features = payload.get("features", []) if isinstance(payload, dict) else []
+        geometries: dict[str, Mapping[str, object]] = {}
+        for feature in features:
+            if not isinstance(feature, dict):
+                continue
+            properties = feature.get("properties", {})
+            geometry = feature.get("geometry")
+            if not isinstance(properties, dict) or not isinstance(geometry, dict):
+                continue
+            geoid = str(
+                properties.get("GEOID")
+                or properties.get("GEOID20")
+                or properties.get("geoid")
+                or ""
+            )
+            if len(geoid) == 11:
+                geometries[geoid] = geometry
+        if not geometries:
+            raise PopulationGenerationError(f"No tract geometries were found in {path}")
+        return geometries
+
+    @staticmethod
+    def _geometry_rings(geometry: Mapping[str, object]) -> list[list[tuple[float, float]]]:
+        geometry_type = geometry.get("type")
+        coordinates = geometry.get("coordinates")
+        if not isinstance(coordinates, list):
+            return []
+        polygons = coordinates if geometry_type == "MultiPolygon" else [coordinates]
+        if geometry_type not in {"Polygon", "MultiPolygon"}:
+            return []
+        rings: list[list[tuple[float, float]]] = []
+        for polygon in polygons:
+            if not isinstance(polygon, list) or not polygon:
+                continue
+            exterior = polygon[0]
+            if not isinstance(exterior, list):
+                continue
+            try:
+                ring = [(float(point[0]), float(point[1])) for point in exterior]
+            except (IndexError, TypeError, ValueError):
+                continue
+            if len(ring) >= 3:
+                rings.append(ring)
+        return rings
+
+    @classmethod
+    def _geometries_intersect(
+        cls, left: Mapping[str, object], right: Mapping[str, object]
+    ) -> bool:
+        return any(
+            cls._rings_intersect(left_ring, right_ring)
+            for left_ring in cls._geometry_rings(left)
+            for right_ring in cls._geometry_rings(right)
+        )
+
+    @classmethod
+    def _rings_intersect(
+        cls,
+        left: Sequence[tuple[float, float]],
+        right: Sequence[tuple[float, float]],
+    ) -> bool:
+        def bounds(ring: Sequence[tuple[float, float]]) -> tuple[float, float, float, float]:
+            xs = [point[0] for point in ring]
+            ys = [point[1] for point in ring]
+            return min(xs), min(ys), max(xs), max(ys)
+
+        a = bounds(left)
+        b = bounds(right)
+        if a[2] < b[0] or b[2] < a[0] or a[3] < b[1] or b[3] < a[1]:
+            return False
+        if cls._point_in_ring(left[0], right) or cls._point_in_ring(right[0], left):
+            return True
+        left_edges = list(zip(left, [*left[1:], left[0]]))
+        right_edges = list(zip(right, [*right[1:], right[0]]))
+        return any(
+            cls._segments_intersect(a1, a2, b1, b2)
+            for a1, a2 in left_edges
+            for b1, b2 in right_edges
+        )
+
+    @staticmethod
+    def _point_in_ring(
+        point: tuple[float, float], ring: Sequence[tuple[float, float]]
+    ) -> bool:
+        x, y = point
+        inside = False
+        previous = ring[-1]
+        for current in ring:
+            x1, y1 = previous
+            x2, y2 = current
+            cross = (x - x1) * (y2 - y1) - (y - y1) * (x2 - x1)
+            if abs(cross) < 1e-12 and min(x1, x2) <= x <= max(x1, x2) and min(y1, y2) <= y <= max(y1, y2):
+                return True
+            if (y1 > y) != (y2 > y):
+                intersection_x = (x2 - x1) * (y - y1) / (y2 - y1) + x1
+                if x <= intersection_x:
+                    inside = not inside
+            previous = current
+        return inside
+
+    @staticmethod
+    def _segments_intersect(
+        a1: tuple[float, float],
+        a2: tuple[float, float],
+        b1: tuple[float, float],
+        b2: tuple[float, float],
+    ) -> bool:
+        def orientation(
+            p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]
+        ) -> float:
+            return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+        values = (
+            orientation(a1, a2, b1),
+            orientation(a1, a2, b2),
+            orientation(b1, b2, a1),
+            orientation(b1, b2, a2),
+        )
+        if values[0] * values[1] < 0 and values[2] * values[3] < 0:
+            return True
+        for value, point, start, end in (
+            (values[0], b1, a1, a2),
+            (values[1], b2, a1, a2),
+            (values[2], a1, b1, b2),
+            (values[3], a2, b1, b2),
+        ):
+            if abs(value) < 1e-12 and min(start[0], end[0]) <= point[0] <= max(start[0], end[0]) and min(start[1], end[1]) <= point[1] <= max(start[1], end[1]):
+                return True
+        return False
 
     @staticmethod
     def _match_county(
@@ -802,6 +1561,35 @@ class SyntheticPopulationGenerator:
             "",
         )
         return sum(cls._estimate(row, f"{group}_{number:03d}E") for number in numbers)
+
+    @staticmethod
+    def _safe_int(value: object, default: int = 0) -> int:
+        try:
+            return int(float(str(value)))
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _safe_float(value: object, default: float = 0.0) -> float:
+        try:
+            return float(str(value))
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _age_group(age: int) -> str:
+        if age < 30:
+            return "18-29"
+        if age < 50:
+            return "30-49"
+        if age < 65:
+            return "50-64"
+        return "65+"
+
+    @staticmethod
+    def _probability_odds(probability: float) -> float:
+        probability = min(0.999999, max(0.000001, probability))
+        return probability / (1.0 - probability)
 
     @staticmethod
     def _as_int(value: object) -> int:
