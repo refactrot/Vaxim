@@ -30,14 +30,9 @@ class DatasetDownloader:
         "Population-Generation-for-Public-Health-ABMs/"
         "main/NPS_Dataset.xlsx"
     )
-    HPS_BASE_URL = (
-        "https://www2.census.gov/programs-surveys/demo/datasets/hhp/"
-        "{year}/wk{week_number}/HPS_Week{week_label}_PUF_CSV.zip"
-    )
     ACS_BASE_URL = "https://api.census.gov/data/{year}/acs/acs5"
     ACS_PUMS_BASE_URL = "https://api.census.gov/data/{year}/acs/acs5/pums"
     CDC_COUNTY_URL = "https://data.cdc.gov/resource/8xkx-amqh.csv"
-    CDC_PLACES_TRACT_URL = "https://data.cdc.gov/resource/yjkw-uj5s.csv"
     CCD_DIRECTORY_URL = (
         "https://educationdata.urban.org/api/v1/schools/ccd/directory/{year}/"
     )
@@ -127,34 +122,6 @@ class DatasetDownloader:
             overwrite=overwrite,
         )
 
-    def download_hps_week(
-        self,
-        week_number: int,
-        *,
-        overwrite: bool = False,
-    ) -> Path:
-        """Download a Census Household Pulse Survey CSV archive by week."""
-
-        self._validate_hps_week_number(week_number)
-
-        year = 2020 if week_number <= 20 else 2021 if week_number <= 40 else 2022
-        week_label = f"{week_number:02d}"
-        destination = self.web_data_dir / "surveys" / f"HPS_Week{week_label}_PUF_CSV.zip"
-        if self._is_cached(destination, overwrite):
-            return destination
-
-        url = self.HPS_BASE_URL.format(
-            year=year,
-            week_number=week_number,
-            week_label=week_label,
-        )
-        return self._download(url, destination, overwrite=overwrite)
-
-    def download_hps_week_41(self, *, overwrite: bool = False) -> Path:
-        """Backward-compatible wrapper for Week 41 downloads."""
-
-        return self.download_hps_week(41, overwrite=overwrite)
-
     def download_acs_tract_groups(
         self,
         *,
@@ -205,11 +172,11 @@ class DatasetDownloader:
         variables: Iterable[str] = DEFAULT_PUMS_VARIABLES,
         overwrite: bool = False,
     ) -> Path:
-        """Download ACS five-year person microdata for household and role synthesis.
+        """Download ACS five-year person microdata for role and insurance synthesis.
 
         The default fields retain the PUMS household serial/person number,
         employment and school status, occupation, commute, and insurance
-        variables needed to derive ``home_id``, role, and health coverage.
+        variables needed to derive role and health coverage.
         PUMS geography is no finer than a Public Use Microdata Area (PUMA).
         """
 
@@ -444,42 +411,6 @@ class DatasetDownloader:
             overwrite=overwrite,
         )
 
-    def download_cdc_places_tracts(
-        self,
-        *,
-        state: str = "VA",
-        release: int = 2025,
-        overwrite: bool = False,
-    ) -> Path:
-        """Download tract-level CDC PLACES depression and insurance controls.
-
-        The 2025 GIS-friendly release includes ``depression_crudeprev`` and
-        ``access2_crudeprev`` (lack of insurance among adults aged 18-64), as
-        well as the other PLACES small-area health estimates.
-        """
-
-        state = self._normalize_state(state)
-        if release != 2025:
-            raise ValueError(
-                "Only the CDC PLACES 2025 release is configured; pass release=2025"
-            )
-        query = urlencode(
-            {
-                "$where": f"stateabbr='{state}'",
-                "$limit": 100000,
-            }
-        )
-        destination = (
-            self.web_data_dir
-            / "health"
-            / f"cdc_places_tract_{release}_{state}.csv"
-        )
-        return self._download(
-            f"{self.CDC_PLACES_TRACT_URL}?{query}",
-            destination,
-            overwrite=overwrite,
-        )
-
     def download_cdc_county_vaccination(
         self,
         *,
@@ -614,24 +545,20 @@ class DatasetDownloader:
         state_fips: str | None = None,
         year: int = 2021,
         vaccination_date: str = "2021-12-30",
-        include_hps: bool = True,
-        hps_week_number: int = 41,
         include_osm: bool = True,
         include_pums: bool = True,
         include_lodes: bool = True,
         lodes_year: int | None = None,
         include_schools: bool = True,
         school_year: int | None = None,
-        include_places: bool = True,
-        places_release: int = 2025,
         include_osm_activity: bool | None = None,
         overwrite: bool = False,
     ) -> dict[str, object]:
         """Download all raw inputs for ``city`` and ``state``.
 
         OSM buildings are automatically limited to the city's administrative
-        boundary. ACS/PUMS, LODES, CCD, and PLACES add the household, role,
-        commute, school, depression, and insurance inputs used by later stages.
+        boundary. ACS/PUMS, LODES, and CCD add role, commute, school, and
+        insurance inputs used by later stages.
         All web downloads are stored under ``data/web``. That directory is
         cleared before each run, while other contents of ``data`` are retained.
         """
@@ -639,7 +566,6 @@ class DatasetDownloader:
         state = self._normalize_state(state)
         if include_osm_activity is None:
             include_osm_activity = include_osm
-        self._validate_hps_week_number(hps_week_number)
         state_fips = state_fips or self.STATE_FIPS.get(state)
         if state_fips is None:
             raise ValueError(f"No Census FIPS code is known for state {state!r}")
@@ -687,14 +613,6 @@ class DatasetDownloader:
                 ),
             ),
         }
-        if include_hps:
-            results[f"hps_week_{hps_week_number}"] = download_with_timing(
-                "Household Pulse Survey",
-                lambda: self.download_hps_week(
-                    hps_week_number,
-                    overwrite=overwrite,
-                ),
-            )
         if include_osm:
             results["osm_residential_buildings"] = download_with_timing(
                 "OSM residential buildings",
@@ -728,15 +646,6 @@ class DatasetDownloader:
                 lambda: self.download_ccd_school_directory(
                     state_fips=state_fips,
                     year=school_year or year,
-                    overwrite=overwrite,
-                ),
-            )
-        if include_places:
-            results["cdc_places_tracts"] = download_with_timing(
-                "CDC PLACES tract data",
-                lambda: self.download_cdc_places_tracts(
-                    state=state,
-                    release=places_release,
                     overwrite=overwrite,
                 ),
             )
@@ -809,11 +718,6 @@ class DatasetDownloader:
         if len(state) != 2 or not state.isalpha():
             raise ValueError("state must be a two-letter postal abbreviation")
         return state
-
-    @staticmethod
-    def _validate_hps_week_number(week_number: int) -> None:
-        if not 1 <= week_number <= 42:
-            raise ValueError("week_number must be between 1 and 42")
 
     @staticmethod
     def _safe_name(name: str) -> str:

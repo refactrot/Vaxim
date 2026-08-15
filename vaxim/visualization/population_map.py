@@ -1,0 +1,273 @@
+"""Render every synthetic person as a point in a self-contained WebGL map."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+import json
+import math
+import sys
+from array import array
+from pathlib import Path
+from typing import Iterable, Mapping, Sequence
+
+
+ROLE_INDEX = {
+    "worker": 0,
+    "student": 1,
+    "student_worker": 2,
+    "unemployed": 3,
+    "homemaker": 4,
+    "retired": 5,
+    "not_in_labor_force": 6,
+}
+ROLE_LABELS = [*ROLE_INDEX, "other"]
+DEFAULT_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+
+
+def _mercator(longitude: float, latitude: float) -> tuple[float, float]:
+    latitude = min(85.05112878, max(-85.05112878, latitude))
+    x = (longitude + 180.0) / 360.0
+    radians = math.radians(latitude)
+    y = (1.0 - math.asinh(math.tan(radians)) / math.pi) / 2.0
+    return x, y
+
+
+def _geometry_rings(geometry: Mapping[str, object]) -> list[list[Sequence[float]]]:
+    coordinates = geometry.get("coordinates")
+    if not isinstance(coordinates, list):
+        return []
+    if geometry.get("type") == "Polygon":
+        return [ring for ring in coordinates if isinstance(ring, list)]
+    if geometry.get("type") == "MultiPolygon":
+        return [
+            ring
+            for polygon in coordinates
+            if isinstance(polygon, list)
+            for ring in polygon
+            if isinstance(ring, list)
+        ]
+    return []
+
+
+def _load_boundary(path: Path | None) -> list[list[list[float]]]:
+    if path is None or not path.is_file():
+        return []
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    candidates: Iterable[object]
+    if isinstance(payload, list):
+        candidates = payload
+    else:
+        candidates = [payload]
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        geometry = candidate.get("geojson", candidate)
+        if not isinstance(geometry, dict):
+            continue
+        rings = []
+        for ring in _geometry_rings(geometry):
+            projected = []
+            for point in ring:
+                if isinstance(point, list) and len(point) >= 2:
+                    x, y = _mercator(float(point[0]), float(point[1]))
+                    projected.append([x, y])
+            if projected:
+                rings.append(projected)
+        if rings:
+            return rings
+    return []
+
+
+def _default_boundary(input_path: Path, city: str, state: str) -> Path | None:
+    safe_name = "".join(
+        character if character.isalnum() or character in "-_" else "_"
+        for character in f"{city}_{state}".strip()
+    ).strip("_")
+    candidates = [
+        input_path.parent / "web" / "osm" / f"{safe_name}_boundary.json",
+        input_path.parent / "osm" / f"{safe_name}_boundary.json",
+    ]
+    return next((candidate for candidate in candidates if candidate.is_file()), None)
+
+
+def _little_endian_bytes(values: array) -> bytes:
+    if sys.byteorder == "little":
+        return values.tobytes()
+    copy = array(values.typecode, values)
+    copy.byteswap()
+    return copy.tobytes()
+
+
+def render_population_map(
+    input_path: str | Path,
+    output_path: str | Path | None = None,
+    *,
+    boundary_path: str | Path | None = None,
+    tile_url: str = DEFAULT_TILE_URL,
+) -> Path:
+    """Read a synthetic-population CSV and write a standalone WebGL HTML map."""
+
+    source = Path(input_path)
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    destination = (
+        Path(output_path)
+        if output_path is not None
+        else source.with_name(f"{source.stem}_map.html")
+    )
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    vertices = array("f")
+    role_counts = [0] * len(ROLE_LABELS)
+    min_x = min_y = math.inf
+    max_x = max_y = -math.inf
+    city = state = ""
+    row_count = 0
+    missing_coordinates = 0
+
+    with source.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        fields = set(reader.fieldnames or [])
+        latitude_field = "home_latitude" if "home_latitude" in fields else "lat"
+        longitude_field = "home_longitude" if "home_longitude" in fields else "lon"
+        missing_fields = {
+            field
+            for field in (latitude_field, longitude_field)
+            if field not in fields
+        }
+        if missing_fields:
+            raise ValueError(
+                "Population CSV lacks home coordinates. Regenerate it with the "
+                "current SyntheticPopulationGenerator (missing: "
+                + ", ".join(sorted(missing_fields))
+                + ")."
+            )
+        for row in reader:
+            row_count += 1
+            city = city or str(row.get("city", ""))
+            state = state or str(row.get("state", ""))
+            try:
+                latitude = float(row[latitude_field])
+                longitude = float(row[longitude_field])
+            except (TypeError, ValueError):
+                missing_coordinates += 1
+                continue
+            if not (
+                math.isfinite(latitude)
+                and math.isfinite(longitude)
+                and -90 <= latitude <= 90
+                and -180 <= longitude <= 180
+            ):
+                missing_coordinates += 1
+                continue
+            x, y = _mercator(longitude, latitude)
+            role_index = ROLE_INDEX.get(str(row.get("role", "")), len(ROLE_LABELS) - 1)
+            vertices.extend((x, y, float(role_index)))
+            role_counts[role_index] += 1
+            min_x, max_x = min(min_x, x), max(max_x, x)
+            min_y, max_y = min(min_y, y), max(max_y, y)
+
+    if row_count == 0:
+        raise ValueError("Population CSV contains no people")
+    if missing_coordinates:
+        raise ValueError(
+            f"{missing_coordinates:,} of {row_count:,} people lack valid home "
+            "coordinates; refusing to produce a map that omits people."
+        )
+
+    resolved_boundary = Path(boundary_path) if boundary_path else _default_boundary(
+        source, city, state
+    )
+    boundary = _load_boundary(resolved_boundary)
+    payload = base64.b64encode(_little_endian_bytes(vertices)).decode("ascii")
+    title = f"{city}, {state} synthetic population".strip(", ")
+    metadata = {
+        "title": title or source.stem,
+        "people": row_count,
+        "bounds": [min_x, min_y, max_x, max_y],
+        "roles": ROLE_LABELS,
+        "roleCounts": role_counts,
+        "boundary": boundary,
+        "tileUrl": tile_url,
+    }
+    html = _HTML_TEMPLATE.replace("__METADATA__", json.dumps(metadata, separators=(",", ":")))
+    html = html.replace("__POINT_DATA__", payload)
+    destination.write_text(html, encoding="utf-8")
+    return destination
+
+
+_HTML_TEMPLATE = r'''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vaxim population map</title>
+<style>
+:root{color-scheme:dark;font:14px/1.35 system-ui,sans-serif;background:#07111d;color:#e9f2ff}
+*{box-sizing:border-box}body{margin:0;overflow:hidden}#map,#points{position:fixed;inset:0;width:100%;height:100%}
+#map{background:#d9d6ce}#points{cursor:grab}#points:active{cursor:grabbing}
+.panel{position:fixed;z-index:3;background:#0a1725e8;border:1px solid #ffffff20;border-radius:10px;box-shadow:0 8px 30px #0008;backdrop-filter:blur(8px)}
+#info{left:16px;top:16px;max-width:390px;padding:14px 16px}h1{font-size:17px;margin:0 0 4px}.sub{color:#a9bed2;margin-bottom:10px}
+#legend{display:grid;grid-template-columns:auto 1fr auto;gap:5px 8px}.swatch{width:10px;height:10px;border-radius:50%;align-self:center}.count{color:#9db2c8;font-variant-numeric:tabular-nums}
+#controls{right:16px;top:16px;padding:12px;width:220px}label{display:grid;grid-template-columns:1fr 52px;gap:6px;margin:7px 0;color:#cbd9e7}input{grid-column:1/-1;width:100%}
+#coords{left:16px;bottom:16px;padding:7px 10px;color:#a9bed2;font-variant-numeric:tabular-nums}.hint{margin-top:9px;color:#7f96aa;font-size:12px}
+#attribution{position:fixed;z-index:3;right:5px;bottom:4px;padding:2px 5px;background:#fffd;color:#253443;font-size:11px}#attribution a{color:#245b82}
+button{background:#18334b;color:#e9f2ff;border:1px solid #ffffff20;border-radius:6px;padding:5px 9px;cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="map"></canvas><canvas id="points"></canvas>
+<section id="info" class="panel"><h1 id="title"></h1><div class="sub" id="summary"></div><div id="legend"></div><div class="hint">Drag to pan · wheel to zoom · double-click to reset</div></section>
+<section id="controls" class="panel"><label>Point size <span id="sizeValue">2.0</span><input id="size" type="range" min="1" max="10" step="0.5" value="2"></label><label>Opacity <span id="alphaValue">0.65</span><input id="alpha" type="range" min="0.05" max="1" step="0.05" value="0.65"></label><button id="reset">Reset view</button></section>
+<div id="coords" class="panel">WebGL population layer</div>
+<div id="attribution">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a></div>
+<script>
+const meta=__METADATA__;const encoded="__POINT_DATA__";
+const colors=[[0.22,0.72,1],[0.98,0.72,0.2],[0.54,0.43,1],[1,0.38,0.4],[0.2,0.85,0.57],[0.72,0.62,0.95],[0.55,0.67,0.75],[0.9,0.9,0.9]];
+document.title=meta.title;document.querySelector('#title').textContent=meta.title;document.querySelector('#summary').textContent=meta.people.toLocaleString()+' people · WebGL points';
+const legend=document.querySelector('#legend');meta.roles.forEach((role,i)=>{const c=colors[i].map(v=>Math.round(v*255));legend.insertAdjacentHTML('beforeend',`<i class="swatch" style="background:rgb(${c})"></i><span>${role.replaceAll('_',' ')}</span><span class="count">${meta.roleCounts[i].toLocaleString()}</span>`)});
+const raw=atob(encoded),bytes=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);const data=new Float32Array(bytes.buffer);
+const canvas=document.querySelector('#points'),map=document.querySelector('#map'),ctx=map.getContext('2d'),sizeInput=document.querySelector('#size'),alphaInput=document.querySelector('#alpha'),coords=document.querySelector('#coords'),resetButton=document.querySelector('#reset');const gl=canvas.getContext('webgl',{antialias:true,alpha:true});if(!gl)throw Error('WebGL is unavailable in this browser');
+const vs=`attribute vec2 a_position;attribute float a_role;uniform vec2 u_center;uniform vec2 u_viewport;uniform float u_scale;uniform float u_size;varying float v_role;void main(){vec2 d=a_position-u_center;gl_Position=vec4(d.x*u_scale*2.0/u_viewport.x,-d.y*u_scale*2.0/u_viewport.y,0,1);gl_PointSize=u_size;v_role=a_role;}`;
+const fs=`precision mediump float;varying float v_role;uniform float u_alpha;vec3 color(float r){if(r<.5)return vec3(.22,.72,1.);if(r<1.5)return vec3(.98,.72,.2);if(r<2.5)return vec3(.54,.43,1.);if(r<3.5)return vec3(1.,.38,.4);if(r<4.5)return vec3(.2,.85,.57);if(r<5.5)return vec3(.72,.62,.95);if(r<6.5)return vec3(.55,.67,.75);return vec3(.9);}void main(){vec2 p=gl_PointCoord-.5;if(dot(p,p)>.25)discard;gl_FragColor=vec4(color(v_role),u_alpha);}`;
+function shader(type,source){const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s}const program=gl.createProgram();gl.attachShader(program,shader(gl.VERTEX_SHADER,vs));gl.attachShader(program,shader(gl.FRAGMENT_SHADER,fs));gl.linkProgram(program);if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));gl.useProgram(program);
+const buffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);const stride=12,pos=gl.getAttribLocation(program,'a_position'),role=gl.getAttribLocation(program,'a_role');gl.enableVertexAttribArray(pos);gl.vertexAttribPointer(pos,2,gl.FLOAT,false,stride,0);gl.enableVertexAttribArray(role);gl.vertexAttribPointer(role,1,gl.FLOAT,false,stride,8);
+const uniforms={center:gl.getUniformLocation(program,'u_center'),viewport:gl.getUniformLocation(program,'u_viewport'),scale:gl.getUniformLocation(program,'u_scale'),size:gl.getUniformLocation(program,'u_size'),alpha:gl.getUniformLocation(program,'u_alpha')};
+const tileCache=new Map();let center=[0,0],scale=1,initialScale=1,drag=null;const b=meta.bounds;
+function reset(){center=[(b[0]+b[2])/2,(b[1]+b[3])/2];scale=Math.min(innerWidth/Math.max(b[2]-b[0],1e-9),innerHeight/Math.max(b[3]-b[1],1e-9))*.9;initialScale=scale;draw()}
+function resize(){const dpr=Math.min(devicePixelRatio||1,2);for(const c of [canvas,map]){c.width=Math.round(innerWidth*dpr);c.height=Math.round(innerHeight*dpr);c.style.width=innerWidth+'px';c.style.height=innerHeight+'px'}gl.viewport(0,0,canvas.width,canvas.height);reset()}
+function screen(p){return [(p[0]-center[0])*scale+innerWidth/2,(p[1]-center[1])*scale+innerHeight/2]}
+function getTile(z,x,y){const n=2**z,wrapped=((x%n)+n)%n,key=z+'/'+wrapped+'/'+y;if(tileCache.has(key))return tileCache.get(key);const item={image:new Image(),ready:false,failed:false};item.image.onload=()=>{item.ready=true;background()};item.image.onerror=()=>item.failed=true;item.image.src=meta.tileUrl.replace('{z}',z).replace('{x}',wrapped).replace('{y}',y);tileCache.set(key,item);return item}
+function background(){ctx.clearRect(0,0,map.width,map.height);const dpr=map.width/innerWidth;ctx.save();ctx.scale(dpr,dpr);ctx.fillStyle='#d9d6ce';ctx.fillRect(0,0,innerWidth,innerHeight);const z=Math.max(0,Math.min(19,Math.round(Math.log2(scale/256)))),n=2**z,tileWorld=1/n,left=center[0]-innerWidth/(2*scale),right=center[0]+innerWidth/(2*scale),top=center[1]-innerHeight/(2*scale),bottom=center[1]+innerHeight/(2*scale),x0=Math.floor(left/tileWorld),x1=Math.floor(right/tileWorld),y0=Math.max(0,Math.floor(top/tileWorld)),y1=Math.min(n-1,Math.floor(bottom/tileWorld));for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++){const tile=getTile(z,x,y),q=screen([x*tileWorld,y*tileWorld]),tileSize=tileWorld*scale;if(tile.ready)ctx.drawImage(tile.image,q[0],q[1],tileSize+1,tileSize+1)}ctx.strokeStyle='#163b5ccc';ctx.lineWidth=1.5;for(const ring of meta.boundary){ctx.beginPath();ring.forEach((p,i)=>{const q=screen(p);i?ctx.lineTo(...q):ctx.moveTo(...q)});ctx.stroke()}ctx.restore()}
+function draw(){background();gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);const dpr=canvas.width/innerWidth;gl.uniform2f(uniforms.center,...center);gl.uniform2f(uniforms.viewport,canvas.width,canvas.height);gl.uniform1f(uniforms.scale,scale*dpr);gl.uniform1f(uniforms.size,+sizeInput.value*dpr);gl.uniform1f(uniforms.alpha,+alphaInput.value);gl.drawArrays(gl.POINTS,0,meta.people)}
+canvas.addEventListener('pointerdown',e=>{drag=[e.clientX,e.clientY,...center];canvas.setPointerCapture(e.pointerId)});canvas.addEventListener('pointermove',e=>{if(drag){center=[drag[2]-(e.clientX-drag[0])/scale,drag[3]-(e.clientY-drag[1])/scale];draw()}const x=center[0]+(e.clientX-innerWidth/2)/scale,y=center[1]+(e.clientY-innerHeight/2)/scale;const lon=x*360-180,lat=Math.atan(Math.sinh(Math.PI*(1-2*y)))*180/Math.PI;coords.textContent=`${lat.toFixed(5)}, ${lon.toFixed(5)} · ${(scale/initialScale).toFixed(1)}×`});canvas.addEventListener('pointerup',()=>drag=null);canvas.addEventListener('wheel',e=>{e.preventDefault();const before=[center[0]+(e.clientX-innerWidth/2)/scale,center[1]+(e.clientY-innerHeight/2)/scale];scale*=Math.exp(-e.deltaY*.0015);center=[before[0]-(e.clientX-innerWidth/2)/scale,before[1]-(e.clientY-innerHeight/2)/scale];draw()},{passive:false});canvas.addEventListener('dblclick',reset);resetButton.onclick=reset;for(const input of [sizeInput,alphaInput])input.oninput=()=>{document.querySelector('#'+input.id+'Value').textContent=(+input.value).toFixed(input.id==='size'?1:2);draw()};addEventListener('resize',resize);resize();
+</script>
+</body></html>'''
+
+
+def _cli() -> None:
+    parser = argparse.ArgumentParser(
+        description="Render every synthetic person in a standalone WebGL HTML map."
+    )
+    parser.add_argument("population_csv", help="population CSV with home coordinates")
+    parser.add_argument("--output", help="output HTML path")
+    parser.add_argument("--boundary", help="optional OSM/Nominatim boundary JSON")
+    parser.add_argument(
+        "--tile-url",
+        default=DEFAULT_TILE_URL,
+        help="raster tile URL template containing {z}, {x}, and {y}",
+    )
+    args = parser.parse_args()
+    output = render_population_map(
+        args.population_csv,
+        args.output,
+        boundary_path=args.boundary,
+        tile_url=args.tile_url,
+    )
+    print(output)
+
+
+if __name__ == "__main__":
+    _cli()

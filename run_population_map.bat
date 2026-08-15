@@ -1,0 +1,46 @@
+@echo off
+setlocal
+
+rem ---- Edit these constants --------------------------------------------------
+set "CITY=New York City"
+set "STATE=NY"
+
+rem ---- Optional launcher settings -------------------------------------------
+set "PYTHON=.venv\Scripts\python.exe"
+set "PORT=8000"
+set "CITY_FILE=%CITY: =_%"
+set "POPULATION_CSV=data\%CITY_FILE%_%STATE%_synthetic_population.csv"
+set "MAP_HTML=data\%CITY_FILE%_%STATE%_synthetic_population_map.html"
+
+if not exist "%PYTHON%" (
+    echo Python environment not found: %PYTHON%
+    exit /b 1
+)
+
+echo.
+echo [1/4] Downloading data for %CITY%, %STATE%...
+"%PYTHON%" tests\test_data_downloader.py --city "%CITY%" --state "%STATE%"
+if errorlevel 1 goto :error
+
+echo.
+echo [2/4] Generating the synthetic population...
+"%PYTHON%" tests\pop_gen.py --city "%CITY%" --state "%STATE%" --output "%POPULATION_CSV%"
+if errorlevel 1 goto :error
+
+echo.
+echo [3/4] Rendering the WebGL population map...
+"%PYTHON%" -m vaxim.visualization.population_map "%POPULATION_CSV%" --output "%MAP_HTML%"
+if errorlevel 1 goto :error
+
+echo.
+echo [4/4] Starting the map server on http://localhost:%PORT%/ ...
+start "Vaxim map server" /D "%CD%" "%PYTHON%" -m http.server %PORT% --directory data
+timeout /t 2 /nobreak >nul
+start "" "http://localhost:%PORT%/%CITY_FILE%_%STATE%_synthetic_population_map.html"
+echo Map opened. Leave the Vaxim map server window running while using it.
+exit /b 0
+
+:error
+echo.
+echo Pipeline stopped because a step failed.
+exit /b 1
