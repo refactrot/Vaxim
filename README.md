@@ -35,6 +35,9 @@ The additional sources are also available independently:
 
 ```python
 pums = downloader.download_acs_pums(state_fips="51", year=2021)
+tracts = downloader.download_census_tract_geometries(
+    city="Fairfax", state="VA", year=2021
+)
 lodes = downloader.download_lodes(state="VA")
 schools = downloader.download_ccd_school_directory(state_fips="51", year=2021)
 places = downloader.download_cdc_places_tracts(state="VA", release=2025)
@@ -72,8 +75,8 @@ from vaxim import SyntheticPopulationGenerator
 
 generator = SyntheticPopulationGenerator(data_dir="data", seed=123)
 
-# Generate exactly 10,000 adults with the demographic and tract distribution
-# of the county containing Seattle.
+# Generate exactly 10,000 adults over the census tracts intersecting Seattle's
+# administrative boundary.
 csv_path = generator.generate("Seattle", "WA", population=10_000)
 
 # Omit population to query the 2021 ACS five-year adult city population.
@@ -92,25 +95,30 @@ By default, the file is written to
 `data/<city>_<state>_synthetic_population.csv`. The NPS donor survey contains
 only respondents aged 18 and over, so both caller-supplied sizes and the
 automatically queried ACS size are interpreted as adult populations. A smaller
-requested population is allocated proportionally across every census tract in
-the city's county, then fitted to tract-level sex, race/ethnicity, age,
-education, and household-income marginals. Population counts and ACS inputs use
-the generator's `year` (2021 by default).
+requested population is allocated proportionally across census tracts that
+intersect the city's administrative boundary, then fitted to tract-level sex,
+race/ethnicity, age, education, and household-income marginals. Population
+counts and ACS inputs use the generator's `year` (2021 by default).
 
 Extended attributes are generated as follows:
 
 - `role` and the individual insurance propensity use weighted ACS PUMS person
   records. Roles are `worker`, `student`, `student_worker`, `unemployed`,
   `homemaker`, `retired`, or `not_in_labor_force`.
-- `home_id` groups adults into synthetic households using the PUMS distribution
-  of adult household sizes. It is a synthetic identifier, not a street address.
+- `home_id` groups adults into income-consistent synthetic households using the
+  joint PUMS distribution of adult household size and household income. It is a
+  synthetic identifier, not a street address. PUMS inputs must include `HINCP`.
 - `health_insured` preserves the PUMS individual propensity while matching the
   adult tract controls from ACS table B27001 at the requested population scale.
 - `depression` is assigned from CDC PLACES tract crude prevalence, with
   controlled county-wide rounding for small requested populations.
+- `vaccinated` uses each NPS response as an individual propensity while matching
+  the CDC county adult first-dose control exactly after rounding. Diagnostics
+  record the selected CDC metric and date.
 - `work_id` is a `LODES-<15-digit Census block>` activity ID sampled from the
   LODES origin-destination distribution conditional on the agent's home tract.
-  It therefore reflects observed commuting geography, although it is not a
-  specific employer or necessarily the nearest workplace.
+  Changed tract vintages are repaired with LODES block coordinates and Census
+  tract polygons; missing flows then use the nearest represented tract before a
+  county fallback. `work_assignment_source` records which method was used.
 - `school_id` is an enrollment-weighted `NCES-<ncessch>` ID for K-12 students
   or an `OSM-<type>-<id>` college/university activity ID for higher education.

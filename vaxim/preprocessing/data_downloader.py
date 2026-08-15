@@ -306,7 +306,7 @@ class DatasetDownloader:
             layer
             for layer in layers
             if isinstance(layer, dict)
-            and "census tract" in str(layer.get("name", "")).casefold()
+            and str(layer.get("name", "")).strip().casefold() == "census tracts"
         ]
         if not tract_layers:
             raise DownloadError(
