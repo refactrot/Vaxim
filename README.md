@@ -1,5 +1,60 @@
 # Vaxim
 
+## Tool-calling deployment workflow
+
+`vaxim.deployment` provides a checkpointed, tool-calling chatbot for collecting
+a city/outbreak request, validating the location and vaccine eligibility,
+researching the outbreak, generating a Vaxim synthetic population, optimizing
+deployment strategies, running simulations, and reporting trade-offs. The LLM
+can ask follow-up questions at any stage; each answer resumes the same saved
+run. It cannot create a deployment recommendation unless the vaccine gate has
+passed and the research adapter returns cited sources.
+
+Run the chatbot with `python run_deployment.py`. Each turn prints a run ID;
+resume it later with:
+
+```console
+python -m vaxim.deployment.pipeline --resume <run-id>
+```
+
+Runs are saved under `.vaxim/runs/` by default. Keep population and route
+geometry in files and pass paths through the workflow state; do not put raw
+agent-level records or geometries into LLM prompts.
+
+The development chatbot uses the following modular service adapters. Replace
+the optimizer and simulator with production implementations when available:
+
+```python
+from vaxim.deployment import DeploymentServices, GeminiGroundedResearcher
+from vaxim.deployment import development_optimizer, development_simulator, vaxim_population_loader
+from vaxim.deployment.gemini import GeminiLLM
+from vaxim.deployment.adapters import vaxim_population_loader
+
+services = DeploymentServices(
+    llm=GeminiLLM(),
+    # Uses live, cited Google Search grounding for early development. Replace
+    # with search_outbreak_with_your_mcp once your MCP client is configured.
+    research=GeminiGroundedResearcher(),
+    load_population=vaxim_population_loader("data"),
+    optimizer=development_optimizer,         # replace with your spatial optimizer
+    simulate=development_simulator,          # replace with your ABM
+)
+from vaxim.deployment.checkpoints import WorkflowRunStore
+from vaxim.deployment.pipeline import DeploymentChatbot
+from vaxim.deployment.workflow import ToolCallingDeploymentWorkflow
+
+chatbot = DeploymentChatbot(ToolCallingDeploymentWorkflow(services), WorkflowRunStore())
+run, reply = chatbot.start("Plan 3 vans for measles in Seattle, WA; equity 0.8.")
+print(reply)
+# Continue when the agent asks a research, optimization, simulation, or report question.
+run, reply = chatbot.continue_run(run.run_id, "Use a 30-day horizon.")
+```
+
+The interactive interface is `vaxim/deployment/pipeline.py`; its tools are
+defined in `vaxim/deployment/tools.py`, the service contracts are in
+`vaxim/deployment/services.py`, and its durable state is in
+`vaxim/deployment/workflow_models.py`.
+
 `DatasetDownloader` fetches and caches the raw public inputs discussed for the
 Vaxim population-generation pipeline. It uses only Python's standard library.
 

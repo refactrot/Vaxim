@@ -2,8 +2,9 @@
 setlocal
 
 rem ---- Edit these constants --------------------------------------------------
-set "CITY=Riverside"
-set "STATE=CA"
+set "CITY=%1"
+set "STATE=%2"
+set "DISEASE=%3"
 
 rem ---- Optional launcher settings -------------------------------------------
 set "PYTHON=.venv\Scripts\python.exe"
