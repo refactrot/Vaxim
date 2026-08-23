@@ -7,3 +7,5 @@ requests>=2.31
 uszipcode==1.0.1
 sqlalchemy-mate<2.0
 SQLAlchemy<2.0
+ortools>=9.10
+matplotlib>=3.8

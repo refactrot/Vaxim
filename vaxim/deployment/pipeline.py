@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from vaxim.deployment.adapters import development_optimizer, development_simulator, vaxim_population_loader
+from vaxim.deployment.adapters import development_simulator, production_optimizer, vaxim_population_loader
 from vaxim.deployment.checkpoints import WorkflowRunStore
 from vaxim.deployment.gemini import GeminiLLM
 from vaxim.deployment.services import DeploymentServices
@@ -37,7 +37,7 @@ def build_default_services() -> DeploymentServices:
         llm=GeminiLLM(model=text_model),
         research=GeminiGroundedResearcher(model=search_model),
         load_population=vaxim_population_loader(data_dir),
-        optimizer=development_optimizer,
+        optimizer=production_optimizer,
         simulate=development_simulator,
     )
 

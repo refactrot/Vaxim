@@ -21,12 +21,14 @@ Runs are saved under `.vaxim/runs/` by default. Keep population and route
 geometry in files and pass paths through the workflow state; do not put raw
 agent-level records or geometries into LLM prompts.
 
-The development chatbot uses the following modular service adapters. Replace
-the optimizer and simulator with production implementations when available:
+The chatbot uses a mobile-only vaccination optimizer. It requires an auditable
+campaign inventory with user-designated depots, vans, candidate stops, demand
+cells, and a road travel-time matrix. It never silently chooses a hospital or
+opens permanent and temporary facilities.
 
 ```python
 from vaxim.deployment import DeploymentServices, GeminiGroundedResearcher
-from vaxim.deployment import development_optimizer, development_simulator, vaxim_population_loader
+from vaxim.deployment import production_optimizer, development_simulator, vaxim_population_loader
 from vaxim.deployment.gemini import GeminiLLM
 from vaxim.deployment.adapters import vaxim_population_loader
 
@@ -36,7 +38,7 @@ services = DeploymentServices(
     # with search_outbreak_with_your_mcp once your MCP client is configured.
     research=GeminiGroundedResearcher(),
     load_population=vaxim_population_loader("data"),
-    optimizer=development_optimizer,         # replace with your spatial optimizer
+    optimizer=production_optimizer,
     simulate=development_simulator,          # replace with your ABM
 )
 from vaxim.deployment.checkpoints import WorkflowRunStore
@@ -49,6 +51,80 @@ print(reply)
 # Continue when the agent asks a research, optimization, simulation, or report question.
 run, reply = chatbot.continue_run(run.run_id, "Use a 30-day horizon.")
 ```
+
+## Mobile vaccination campaign inventory
+
+`DatasetDownloader` is the single API-backed acquisition module. It caches ACS,
+LODES, NPPES, and OSM inputs, including the city POI candidate universe. It
+records source artifacts but does not fabricate site approval or capacity:
+
+```python
+from vaxim.preprocessing.data_downloader import DatasetDownloader
+
+raw = DatasetDownloader("data", census_api_key="...").download_vaccination_poi_candidates(
+    city="Seattle", state="WA"
+)
+```
+
+Transform the checked raw inputs and local operating data into an auditable JSON
+inventory, then pass its path as `DeploymentRequest.optimizer_data_path`. The
+minimum operational schema is:
+
+```json
+{
+  "provenance": [{"source": "ACS 2024", "version": "2024", "retrieved_at": "...", "geographic_vintage": "2024"}],
+  "demand_cells": [{"id": "53033000100", "latitude": 47.61, "longitude": -122.33, "expected_demand": 120, "upper_demand": 150, "groups": {"priority": 55}, "travel_burden_score": 0.8, "hpsa_designated": true}],
+  "depots": [{"id": "hospital-1", "latitude": 47.61, "longitude": -122.34, "source_id": "CMS:123"}],
+  "mobile_stops": [{"id": "library-1", "latitude": 47.60, "longitude": -122.31, "source_id": "OSM:node/1", "max_doses_per_day": 80, "approved": false}],
+  "mobile_vans": [{"id": "van-1", "daily_dose_capacity": 80, "route_minutes_limit": 480, "cold_chain_minutes_limit": 420}],
+  "travel_times": {"source": "road router", "geographic_vintage": "2026-08", "minutes": {"hospital-1|library-1": 12, "53033000100|library-1": 8}}
+}
+```
+
+Every depot and mobile stop must have a source ID (for example, `CMS:...` or
+`OSM:node/...`). The solver never uses a demand-cell centroid or arbitrary road
+coordinate as a stop. Candidate POIs are not venue approvals; selected public
+POIs are reported as `proposed_pending_operator_approval`.
+
+The optimizer returns up to three **distinct non-dominated** resource, balanced,
+and equity/desert plans. Each starts and ends at a user-designated depot and is
+constrained by daily capacity, availability, route duration, cold chain,
+resident travel time, coverage, protected-group equity, and desert coverage.
+
+For a manual local run, provide a campaign JSON and an existing synthetic
+population CSV. The batch file defaults to the reproducible Chicago West Side
+fixture and writes mobile route-plan JSON:
+
+```console
+run_manual_optimizer.bat Chicago IL measles data\validation\chicago_west_side_mobile_campaign.json data\chicago_il_synthetic_population.csv 2 2 stroger-hospital lawndale-community-stop
+```
+
+Run `run_manual_optimizer.bat` with no parameters to test the included Chicago
+West Side fixture with two vans over two days. The fixture is planning support,
+not an approved deployment schedule.
+
+To download and parse every usable mapped POI for a city, call the existing
+data downloader. It fetches OSM and NPPES itself through their APIs and writes
+the normalized candidate JSON/CSV under `data/web/optimizer`:
+
+```python
+from vaxim.preprocessing.data_downloader import DatasetDownloader
+
+paths = DatasetDownloader("data").download_vaccination_poi_candidates(
+    city="Chicago", state="IL", permanent_capacity_per_day=75,
+    temporary_capacity_per_day=150,
+)
+```
+
+This parses all supported OSM POIs with coordinates and produces both a
+normalized POI JSON and CSV. Standard NPPES records lacking coordinates are
+retained as downloaded evidence but are not guessed or road-geocoded. The
+capacity values are explicit scenario assumptions and all mapped candidates
+remain unapproved until confirmed by the operator.
+
+The optional final parameters are profile (`resource`, `balanced`, or
+`equity_coverage`), mobile units, coverage target, protected groups, budget, and
+equity floor, in that order.
 
 The interactive interface is `vaxim/deployment/pipeline.py`; its tools are
 defined in `vaxim/deployment/tools.py`, the service contracts are in
@@ -68,18 +144,18 @@ downloader = DatasetDownloader(
 
 # NPS, ACS controls and PUMS, CDC vaccination,
 # LODES commuting flows and OSM home/activity locations.
-files = downloader.download_all(city="Fairfax", state="VA")
+files = downloader.download_all(county="Fairfax County", state="VA")
 
 # OSM can also be downloaded independently.
-osm_file = downloader.download_osm_residential_buildings(city="Fairfax", state="VA")
+osm_file = downloader.download_osm_residential_buildings(county="Fairfax County", state="VA")
 ```
 
 Instead of passing the Census key directly, set the `CENSUS_API_KEY`
 environment variable. Existing non-empty files are reused by default; pass
 `overwrite=True` to refresh them.
 
-To invoke every live source for a city, set `CENSUS_API_KEY` and call
-`download_all(city="Fairfax", state="VA")`.
+To invoke every live source for a county, set `CENSUS_API_KEY` and call
+`download_all(county="Fairfax County", state="VA")`.
 The expanded download can be large. Disable individual sources with
 `include_pums=False`, `include_lodes=False`, or `include_osm_activity=False`.
 LODES release years
@@ -91,10 +167,10 @@ The additional sources are also available independently:
 ```python
 pums = downloader.download_acs_pums(state_fips="51", year=2021)
 tracts = downloader.download_census_tract_geometries(
-    city="Fairfax", state="VA", year=2021
+    county="Fairfax County", state="VA", year=2021
 )
 lodes = downloader.download_lodes(state="VA")
-activities = downloader.download_osm_activity_locations(city="Fairfax", state="VA")
+activities = downloader.download_osm_activity_locations(county="Fairfax County", state="VA")
 ```
 
 ACS PUMS supplies employment/school role and insurance variables. LODES
@@ -124,32 +200,32 @@ from vaxim import SyntheticPopulationGenerator
 
 generator = SyntheticPopulationGenerator(data_dir="data", seed=123)
 
-# Generate exactly 10,000 adults over the census tracts intersecting Seattle's
+# Generate exactly 10,000 adults over the census tracts intersecting King County's
 # administrative boundary.
-csv_path = generator.generate("Seattle", "WA", population=10_000)
+csv_path = generator.generate("King County", "WA", population=10_000)
 
-# Omit population to query the 2021 ACS five-year adult city population.
-csv_path = generator.generate("Seattle", "WA")
+# Omit population to use the 2021 ACS five-year adult county total.
+csv_path = generator.generate("King County", "WA")
 ```
 
 The same entry point is available from the command line; the third positional
 argument is optional:
 
 ```console
-python -m vaxim.preprocessing.population_generator Seattle WA 10000
-python -m vaxim.preprocessing.population_generator Seattle WA
+python -m vaxim.preprocessing.population_generator "King County" WA 10000
+python -m vaxim.preprocessing.population_generator "King County" WA
 ```
 
 By default, the file is written to
-`data/<city>_<state>_synthetic_population.csv`. The NPS donor survey contains
+`data/<county>_<state>_synthetic_population.csv`. The NPS donor survey contains
 only respondents aged 18 and over, so both caller-supplied sizes and the
 automatically queried ACS size are interpreted as adult populations. A smaller
 requested population is allocated proportionally across census tracts that
-intersect the city's administrative boundary, then fitted to tract-level sex,
+intersect the county's administrative boundary, then fitted to tract-level sex,
 race/ethnicity, age, education, and household-income marginals. Population
-counts and ACS inputs use the generator's `year` (2021 by default). Cities that
-cross county boundaries combine every tract with positive-area overlap; each
-agent's `county` value is derived from that agent's home tract.
+counts and ACS inputs use the generator's `year` (2021 by default). Each run
+uses the named county's tracts with positive-area overlap; every agent's
+`county` value is the matched Census county name.
 
 Extended attributes are generated as follows:
 
@@ -203,4 +279,125 @@ left enabled and OpenStreetMap attribution remains visible.
 
 On Windows, [run_population_map.bat](run_population_map.bat) runs the complete
 download, generation, rendering, serving, and browser-opening workflow. Edit
-its `CITY`, `STATE`, and `WEEK` constants before running it.
+its county, state, and optional disease arguments before running it, for
+example: `run_population_map.bat "King County" WA measles`.
+
+## Weekly NHTS donor-trip assignment
+
+The optional mobility sidecar leaves the synthetic-population CSV unchanged.
+It composes a week by sampling seven weighted 2017 NHTS donor *days* for each
+agent (weekday donors Monday--Friday and weekend donors Saturday--Sunday),
+matched to the agent's worker/student role. NHTS is a one-day diary survey, so
+this preserves the observed daily chain distribution but is not a measured
+seven-day panel for the same person.
+
+Homes are the existing synthetic home coordinates. Work and school are fixed,
+real OSM anchors selected once using a gravity choice from home. Other stops
+are real OSM POIs selected from the current stop using distance and OSM
+capacity/building-level attraction weights. The output records the exact agent,
+time, donor diary, and OSM location for every trip; it has no calibration loop.
+
+Download or refresh OSM activity data so restaurants, recreation, errands,
+schools, and workplaces are included; `--refresh` avoids reusing an older
+cached OSM response.
+
+The downloader can acquire the mobility inputs together using county and state
+parameters. NHTS is published nationally, so it downloads the official 2017
+archive once and stores the person/trip tables under the requested county/state
+mobility cache; use the relevant CBSA in the assignment command.
+
+```python
+mobility = DatasetDownloader("data").download_weekly_mobility_inputs(
+    county="Cook County", state="IL"
+)
+```
+
+```console
+python -m vaxim.mobility.poi_catalog \
+  data/web/osm/chicago_IL_activity_locations.osm.json \
+  --output data/mobility/chicago_pois.csv
+
+python -m vaxim.mobility.weekly_trip_assignment \
+  data/chicago_il_synthetic_population.csv \
+  data/mobility/chicago_pois.csv \
+  --nhts-persons C:/path/to/perpub.csv \
+  --nhts-trips C:/path/to/trippub.csv \
+  --cbsa 16980 \
+  --output data/mobility/chicago_week \
+  --population-limit 500
+```
+
+The CLI writes `weekly_trip_legs.csv`, `weekly_visits.csv`, `weekly_trip_chains.csv`, and
+`weekly_anchor_assignments.csv`. For a full population, omit
+`--population-limit`; expect large output files because it writes every
+person-day and individual trip explicitly.
+
+On Windows, [run_weekly_mobility.bat](run_weekly_mobility.bat) performs the
+download, seven-day assignment, and NHTS validation figure in one run. Edit
+`COUNTY`, `STATE`, and `POPULATION_CSV` at the top of the file. It resolves
+the CBSA automatically, using the national NHTS fallback where needed.
+
+## Mobile vaccination-van placement
+
+`vaxim.deployment.optimizer` implements the paper's ClientCover Search model
+for a completed weekly mobility run. An agent is covered if any activity POI
+they visit is within the selected geodesic radius of an existing healthcare
+location or a selected non-garage parking location. Healthcare locations are
+fixed coverage and do not consume the mobile-van budget.
+
+The solver uses exact OR-Tools set cover at each candidate radius and binary
+searches the sorted unique activity-to-facility distances for every requested
+budget. It defaults to full coverage; `--coverage-target 0.95` allows five
+percent of clients to remain uncovered. The frontier CSV has one row per van,
+with rows for each budget joined by `solution_id`.
+
+For large counties, the optimizer automatically applies greedy activity-location
+clustering only when the estimated activity-to-facility pair count exceeds
+10 million. The default clustering radius is 250 m; adjust it with
+`--max-distance-pairs` and `--cluster-radius-km` when needed.
+
+```console
+python -m vaxim.deployment.optimizer \
+  --county "King County" --state WA \
+  --trip-legs output/King_County_WA_week/weekly_trip_legs.csv \
+  --pois data/web/mobility/King_County_WA_pois.csv \
+  --output output/King_County_WA_week/mobile_van_pareto_frontier.csv \
+  --k-min 1 --k-max 10 --coverage-target 1.0
+```
+
+Generate an interactive map for any one-based frontier CSV row; it resolves
+the row's full `solution_id`, so every van in that solution is shown alongside
+all existing healthcare locations.
+
+```python
+from vaxim.deployment.visualizations import generate_optimizer_map
+
+generate_optimizer_map(
+    "output/King_County_WA_week/mobile_van_pareto_frontier.csv",
+    "data/web/osm/King_County_WA_healthcare_locations.csv",
+    row_number=1,
+)
+```
+
+On Windows, [run_mobile_van_optimizer.bat](run_mobile_van_optimizer.bat) runs
+the inventory download/reuse, Pareto optimization, CSV export, and map step
+after the weekly mobility files exist. Edit its county, input paths, budget
+range, coverage target, and map row at the top.
+
+For a fresh county, [run_full_mobile_van_pipeline.bat](run_full_mobile_van_pipeline.bat)
+runs the complete population, weekly mobility, validation, facility-download,
+optimizer, and map workflow. Provide the county and state; optional arguments
+set the inclusive van-budget range and coverage target:
+
+```console
+run_full_mobile_van_pipeline.bat "Catron County" NM 1 6 0.95
+```
+
+Its final step writes `mobile_van_pareto_frontier.png` and one interactive
+HTML map for each distinct optimizer solution in the frontier CSV.
+
+For a bounded pilot in a large county, pass a sixth population-size argument:
+
+```console
+run_full_mobile_van_pipeline.bat "Cook County" IL 1 6 0.95 10000
+```

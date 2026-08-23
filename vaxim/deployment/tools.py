@@ -35,6 +35,17 @@ class DeploymentToolRegistry:
                 "mobile_units": {"type": "integer"}, "major_supplier": {"type": "string"},
                 "equity_weight": {"type": "number"}, "planning_horizon_days": {"type": "integer"},
                 "population_sample_size": {"type": "integer"}, "notes": {"type": "string"},
+                "vaccine_name": {"type": "string"}, "eligible_min_age": {"type": "integer"},
+                "coverage_target": {"type": "number"}, "equity_floor": {"type": "number"},
+                "resource_budget": {"type": "number"}, "protected_groups": {"type": "array", "items": {"type": "string"}},
+                "optimizer_data_path": {"type": "string"}, "solver_time_limit_seconds": {"type": "integer"},
+                "solver_seed": {"type": "integer"}, "campaign_start_date": {"type": "string"},
+                "depot_ids": {"type": "array", "items": {"type": "string"}},
+                "required_stop_ids": {"type": "array", "items": {"type": "string"}},
+                "optional_stop_ids": {"type": "array", "items": {"type": "string"}},
+                "desert_coverage_floor": {"type": "number"}, "maximum_equity_gap": {"type": "number"},
+                "maximum_resident_travel_minutes": {"type": "integer"},
+                "maximum_stops_per_van_per_day": {"type": "integer"},
             }),
             _declaration("ask_user", "Pause the workflow and ask one concise question needed to proceed.", {"question": {"type": "string"}}, ["question"]),
             _declaration("validate_location", "Validate the current city and US state before research.", {}),
@@ -74,7 +85,14 @@ class DeploymentToolRegistry:
         # post-report equity or resource refinement inexpensive and resumable.
         if changed & {"city", "state", "outbreak", "population_sample_size"}:
             run.clear_from("research")
-        elif changed & {"mobile_units", "major_supplier", "equity_weight", "planning_horizon_days"}:
+        elif changed & {
+            "mobile_units", "major_supplier", "equity_weight", "planning_horizon_days",
+            "vaccine_name", "eligible_min_age", "coverage_target", "equity_floor",
+            "resource_budget", "protected_groups", "optimizer_data_path",
+            "solver_time_limit_seconds", "solver_seed", "campaign_start_date",
+            "depot_ids", "required_stop_ids", "optional_stop_ids", "desert_coverage_floor",
+            "maximum_equity_gap", "maximum_resident_travel_minutes", "maximum_stops_per_van_per_day",
+        }:
             run.clear_from("optimizer")
         elif changed & {"notes"}:
             run.clear_from("report")

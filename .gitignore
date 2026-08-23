@@ -1,7 +1,11 @@
 .env
 tmp/
-data/
+data/*
+data/validation/*
+!data/validation/chicago_west_side_mobile_campaign.json
 __pycache__/
-tests/
+tests/*
+!tests/test_mobile_van_optimizer.py
 .venv/
 .vaxim/
+output/

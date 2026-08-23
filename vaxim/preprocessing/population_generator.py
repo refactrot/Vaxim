@@ -85,9 +85,9 @@ class _SyntheticAgent:
 
 
 class SyntheticPopulationGenerator:
-    """Create a boundary-constrained synthetic adult population for a US city.
+    """Create a boundary-constrained synthetic adult population for a US county.
 
-    ACS controls are retained only for census tracts intersecting the city's
+    ACS controls are retained only for census tracts intersecting the county's
     administrative polygon. The donor survey and all population counts are for
     adults aged 18 and over.
     """
@@ -127,7 +127,6 @@ class SyntheticPopulationGenerator:
     }
     OUTPUT_COLUMNS = (
         "agent_id",
-        "city",
         "state",
         "county",
         "tract_geoid",
@@ -183,7 +182,7 @@ class SyntheticPopulationGenerator:
 
     def generate(
         self,
-        city: str,
+        county: str,
         state: str,
         population: int | None = None,
         *,
@@ -191,86 +190,54 @@ class SyntheticPopulationGenerator:
     ) -> Path:
         """Generate a CSV and return its path.
 
-        When ``population`` is omitted, the Census ACS API supplies the city's
-        adult (18+) population. In both cases, intersecting city-tract marginals
+        When ``population`` is omitted, summed Census ACS tract controls supply
+        the county adult (18+) population. In both cases, county-tract marginals
         determine the demographic and spatial distribution.
         """
 
-        city = city.strip()
-        if not city:
-            raise ValueError("city must not be empty")
+        county = county.strip()
+        if not county:
+            raise ValueError("county must not be empty")
         state = self._normalize_state(state)
         if population is not None and (isinstance(population, bool) or population < 1):
             raise ValueError("population must be a positive integer")
         if population is not None and int(population) != population:
             raise ValueError("population must be a positive integer")
 
-        print(f"Generating synthetic population for {city}, {state}...", flush=True)
-        print("Loading ACS controls and city geography...", flush=True)
+        print(f"Generating synthetic population for {county}, {state}...", flush=True)
+        print("Loading ACS controls and county geography...", flush=True)
         acs_tables = self._load_acs_tables(state)
-        _, city_boundary, is_point_place = self._load_city_boundary(city, state)
-        tract_geometries = self._load_tract_geometries(city, state)
+        county_name, county_fips = self._match_county(county, acs_tables["B01001"].values())
+        county_boundary = self._load_county_boundary(county, state)
+        tract_geometries = self._load_tract_geometries(county, state)
         selected_geoids = {
             geoid
             for geoid, geometry in tract_geometries.items()
-            if self._geometries_overlap(city_boundary, geometry)
+            if geoid[2:5] == county_fips
+            and self._geometries_overlap(county_boundary, geometry)
         }
         if not selected_geoids:
             raise PopulationGenerationError(
-                f"No census tracts intersect the boundary of {city}, {state}"
+                f"No census tracts intersect the boundary of {county}, {state}"
             )
-        city_equivalent = self._independent_city_county(
-            city, acs_tables["B01001"].values()
+        county_fipses = [county_fips]
+        county_names = {county_fips: county_name}
+        county_tracts = self._build_tract_constraints(
+            acs_tables,
+            state_fips=DatasetDownloader.STATE_FIPS[state],
+            county_fips=county_fips,
         )
-        if city_equivalent is not None:
-            _, city_fips = city_equivalent
-            city_geoids = {
-                geoid for geoid in selected_geoids if geoid[2:5] == city_fips
-            }
-            if city_geoids:
-                selected_geoids = city_geoids
-        county_fipses = sorted({geoid[2:5] for geoid in selected_geoids})
-        county_names = {
-            county_fips: self._county_name_for_fips(
-                county_fips, acs_tables["B01001"].values()
-            )
-            for county_fips in county_fipses
-        }
-        county_tracts = [
-            tract
-            for county_fips in county_fipses
-            for tract in self._build_tract_constraints(
-                acs_tables,
-                state_fips=DatasetDownloader.STATE_FIPS[state],
-                county_fips=county_fips,
-            )
-        ]
         tracts = [
             tract for tract in county_tracts if str(tract["geoid"]) in selected_geoids
         ]
         if not tracts:
             raise PopulationGenerationError(
-                f"No usable adult census tracts intersect the boundary of {city}, {state}"
+                f"No usable adult census tracts intersect the boundary of {county}, {state}"
             )
 
         if population is None:
-            if is_point_place:
-                population = sum(
-                    int(tract["adult_population"]) for tract in tracts
-                )
-                population_source = (
-                    f"{self.year} ACS five-year selected-tract estimate "
-                    "(Nominatim point-place boundary)"
-                )
-                print(
-                    "Using the selected-tract adult-population estimate for "
-                    "this point-mapped place...",
-                    flush=True,
-                )
-            else:
-                print("Fetching the city adult-population estimate...", flush=True)
-                population = self._fetch_city_adult_population(city, state)
-                population_source = f"{self.year} ACS five-year place estimate"
+            population = sum(int(tract["adult_population"]) for tract in tracts)
+            population_source = f"{self.year} ACS five-year selected-tract estimate"
         else:
             population = int(population)
             population_source = "caller supplied"
@@ -286,8 +253,8 @@ class SyntheticPopulationGenerator:
         )
 
         if output_path is None:
-            safe_city = self._safe_name(city)
-            output_path = self.data_dir / f"{safe_city}_{state}_synthetic_population.csv"
+            safe_county = self._safe_name(county)
+            output_path = self.data_dir / f"{safe_county}_{state}_synthetic_population.csv"
         destination = Path(output_path)
         if destination.suffix.casefold() != ".csv":
             raise ValueError("output_path must end in .csv")
@@ -350,7 +317,7 @@ class SyntheticPopulationGenerator:
             enrichment_diagnostics = self._enrich_agents(
                 agents_by_tract,
                 tracts=tracts,
-                city=city,
+                county=county,
                 state=state,
                 county_fipses=set(county_fipses),
                 tract_geometries={
@@ -372,7 +339,6 @@ class SyntheticPopulationGenerator:
                         donor = agent.donor
                         row = {
                             "agent_id": agent.agent_id,
-                            "city": city,
                             "state": state,
                             "county": county_names[geoid[2:5]],
                             "tract_geoid": geoid,
@@ -414,7 +380,7 @@ class SyntheticPopulationGenerator:
             "population": population,
             "population_source": population_source,
             "adult_population": True,
-            "city": city,
+            "requested_county": county,
             "state": state,
             "county": (
                 county_names[county_fipses[0]]
@@ -424,9 +390,9 @@ class SyntheticPopulationGenerator:
             "county_fips": county_fipses[0] if len(county_fipses) == 1 else None,
             "counties": [county_names[fips] for fips in county_fipses],
             "county_fipses": county_fipses,
-            "tract_selection_method": "positive_area_city_boundary_overlap",
+            "tract_selection_method": "positive_area_county_boundary_overlap",
             "county_tracts_considered": len(county_tracts),
-            "city_tracts_selected": len(tracts),
+            "county_tracts_selected": len(tracts),
             "tracts_with_agents": sum(size > 0 for size in tract_sizes.values()),
             "survey_donors": len(donors),
             "nonconverged_tracts": nonconverged,
@@ -599,7 +565,7 @@ class SyntheticPopulationGenerator:
         agents_by_tract: Mapping[str, list[_SyntheticAgent]],
         *,
         tracts: Sequence[Mapping[str, object]],
-        city: str,
+        county: str,
         state: str,
         county_fipses: set[str],
         tract_geometries: Mapping[str, Mapping[str, object]],
@@ -653,7 +619,7 @@ class SyntheticPopulationGenerator:
         print("  Assigning residential buildings...", flush=True)
         home_count, residential_building_count = self._assign_homes(
             agents_by_tract,
-            city=city,
+            county=county,
             state=state,
             tract_geometries=tract_geometries,
             rng=rng,
@@ -669,7 +635,7 @@ class SyntheticPopulationGenerator:
             for geoid, agents in agents_by_tract.items()
         )
         insured_target = min(len(all_agents), max(0, round(expected_insured)))
-        # Conditioning a weighted Bernoulli draw on the city-wide total
+        # Conditioning a weighted Bernoulli draw on the county-wide total
         # avoids severe rounding bias when a small sample spans many tracts.
         if insured_target <= len(all_agents) // 2:
             insurance_rank = heapq.nsmallest(
@@ -863,13 +829,13 @@ class SyntheticPopulationGenerator:
         self,
         agents_by_tract: Mapping[str, list[_SyntheticAgent]],
         *,
-        city: str,
+        county: str,
         state: str,
         tract_geometries: Mapping[str, Mapping[str, object]],
         rng: random.Random,
     ) -> tuple[int, int]:
         buildings_by_tract = self._load_residential_buildings(
-            city, state, tract_geometries
+            county, state, tract_geometries
         )
         all_buildings = [
             building
@@ -910,13 +876,13 @@ class SyntheticPopulationGenerator:
 
     def _load_residential_buildings(
         self,
-        city: str,
+        county: str,
         state: str,
         tract_geometries: Mapping[str, Mapping[str, object]],
     ) -> dict[str, list[_ResidentialBuilding]]:
         path = self._existing_data_path(
             Path("osm")
-            / f"{self._safe_name(f'{city}_{state}')}_residential_buildings.osm.json"
+            / f"{self._safe_name(f'{county}_{state}')}_residential_buildings.osm.json"
         )
         if not path.is_file():
             raise PopulationGenerationError(
@@ -986,7 +952,7 @@ class SyntheticPopulationGenerator:
                     )
                 )
 
-        # A city can contain hundreds of thousands of OSM building footprints.
+        # A county can contain hundreds of thousands of OSM building footprints.
         # Index tract bounding boxes into small lon/lat grid cells so point-in-
         # polygon checks consider only nearby tracts rather than every tract.
         grid_size = 0.01
@@ -1494,21 +1460,19 @@ class SyntheticPopulationGenerator:
             }
         return scaled
 
-    def _load_city_boundary(
-        self, city: str, state: str
-    ) -> tuple[str | None, Mapping[str, object], bool]:
-        relative = Path("osm") / f"{self._safe_name(f'{city}_{state}')}_boundary.json"
+    def _load_county_boundary(
+        self, county: str, state: str
+    ) -> Mapping[str, object]:
+        """Load the administrative polygon for one US county."""
+        relative = Path("osm") / f"{self._safe_name(f'{county}_{state}')}_boundary.json"
         cache_path = self._existing_data_path(relative)
         payload: object | None = None
         if cache_path.is_file():
             payload = json.loads(cache_path.read_text(encoding="utf-8"))
-        if not (
-            self._boundary_result(payload)
-            or self._point_boundary_result(payload, city)
-        ):
+        if not self._boundary_result(payload):
             query = urlencode(
                 {
-                    "q": f"{city}, {state}, United States",
+                    "q": f"{county}, {state}, United States",
                     "format": "jsonv2",
                     "limit": 5,
                     "countrycodes": "us",
@@ -1522,18 +1486,11 @@ class SyntheticPopulationGenerator:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         result = self._boundary_result(payload)
-        is_point_place = result is None
-        if result is None:
-            result = self._point_boundary_result(payload, city)
         if result is None:
             raise PopulationGenerationError(
-                f"Nominatim returned neither a polygon nor a usable point boundary "
-                f"for {city}, {state}"
+                f"Nominatim returned no administrative polygon for {county}, {state}"
             )
-        address = result.get("address", {})
-        county = address.get("county") if isinstance(address, dict) else None
-        county_hint = county.strip() if isinstance(county, str) and county.strip() else None
-        return county_hint, result["geojson"], is_point_place
+        return result["geojson"]
 
     @staticmethod
     def _boundary_result(payload: object) -> Mapping[str, object] | None:
@@ -1605,12 +1562,12 @@ class SyntheticPopulationGenerator:
         return None
 
     def _load_tract_geometries(
-        self, city: str, state: str
+        self, county: str, state: str
     ) -> dict[str, Mapping[str, object]]:
         relative = (
             Path("geography")
             / str(self.year)
-            / f"{self._safe_name(f'{city}_{state}')}_tracts.geojson"
+            / f"{self._safe_name(f'{county}_{state}')}_tracts.geojson"
         )
         path = self._existing_data_path(relative)
         if not path.is_file():
@@ -1680,7 +1637,7 @@ class SyntheticPopulationGenerator:
     ) -> bool:
         """Return whether polygon interiors overlap with positive area.
 
-        Boundary-only contact is excluded so a city does not acquire tracts
+        Boundary-only contact is excluded so a county does not acquire tracts
         from an adjacent county merely because their borders touch.
         """
 
@@ -2250,7 +2207,7 @@ class SyntheticPopulationGenerator:
 
 
 def main(
-    city: str,
+    county: str,
     state: str,
     population: int | None = None,
     *,
@@ -2260,29 +2217,29 @@ def main(
     """Programmatic entry point for synthetic population generation."""
 
     generator = SyntheticPopulationGenerator(data_dir=data_dir, seed=seed)
-    return generator.generate(city, state, population)
+    return generator.generate(county, state, population)
 
 
 def _cli() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Generate a city-boundary synthetic adult population with "
+            "Generate a county-boundary synthetic adult population with "
             "IPF and TRS integerisation."
         )
     )
-    parser.add_argument("city", help="US city name")
+    parser.add_argument("county", help="US county name")
     parser.add_argument("state", help="two-letter state abbreviation")
     parser.add_argument(
         "population",
         nargs="?",
         type=int,
-        help="optional adult population; defaults to the ACS city estimate",
+        help="optional adult population; defaults to the ACS county estimate",
     )
     parser.add_argument("--data-dir", default="data", help="Vaxim data directory")
     parser.add_argument("--seed", type=int, default=123, help="TRS random seed")
     args = parser.parse_args()
     output = main(
-        args.city,
+        args.county,
         args.state,
         args.population,
         data_dir=args.data_dir,

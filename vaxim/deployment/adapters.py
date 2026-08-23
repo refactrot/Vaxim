@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .models import DeploymentPlan, DeploymentRequest, EpidemiologyBrief, SimulationResult
+from .optimizer import optimize_vaccination
 
 
 def vaxim_population_loader(data_dir: str | Path = "data"):
@@ -58,6 +59,21 @@ def development_optimizer(
         ),
     ]
     return plans
+
+
+def production_optimizer(
+    request: DeploymentRequest,
+    epidemiology: EpidemiologyBrief,
+    population_path: Path,
+) -> list[DeploymentPlan]:
+    """Create auditable robust vaccination candidates.
+
+    Supply ``request.optimizer_data_path`` with a cached public-data or local
+    inventory JSON to enable permanent and temporary-site decisions.  Without an
+    inventory, the optimizer will only use synthetic demand and mobile capacity;
+    it never invents clinic capacity.
+    """
+    return optimize_vaccination(request, epidemiology, population_path)
 
 
 def development_simulator(

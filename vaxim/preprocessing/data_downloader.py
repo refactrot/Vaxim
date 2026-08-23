@@ -8,9 +8,12 @@ import os
 import re
 import shutil
 import time
+import csv
+import argparse
+import zipfile
 from datetime import date as calendar_date
 from pathlib import Path
-from typing import BinaryIO, Callable, Iterable
+from typing import Any, BinaryIO, Callable, Iterable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -35,7 +38,20 @@ class DatasetDownloader:
     CDC_COUNTY_URL = "https://data.cdc.gov/resource/8xkx-amqh.csv"
     LODES_BASE_URL = "https://lehd.ces.census.gov/data/lodes/LODES7"
     OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+    OVERPASS_URLS = (
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+    )
     NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+    NPPES_URL = "https://npiregistry.cms.hhs.gov/api/"
+    NHTS_2017_CSV_URL = "https://nhts.ornl.gov/assets/2016/download/Csv.zip"
+    NPPES_MAX_SKIP = 1000
+    NPPES_PAGE_SIZE = 200
+    _PERMANENT_VACCINATION_AMENITIES = {"pharmacy", "clinic", "doctors", "hospital"}
+    _TEMPORARY_VACCINATION_AMENITIES = {
+        "school", "library", "community_centre", "place_of_worship", "stadium",
+        "townhall", "public_building", "civic", "social_centre",
+    }
 
     STATE_FIPS = {
         "AL": "01", "AK": "02", "AZ": "04", "AR": "05", "CA": "06",
@@ -131,6 +147,83 @@ class DatasetDownloader:
             overwrite=overwrite,
         )
 
+    def download_nhts_2017(
+        self,
+        *,
+        county: str,
+        state: str,
+        overwrite: bool = False,
+    ) -> dict[str, Path]:
+        """Download the 2017 NHTS person and trip tables for mobility modeling.
+
+        NHTS is released as one national public-use archive rather than a
+        county endpoint. ``county`` and ``state`` identify the local mobility
+        dataset being assembled; callers later select the appropriate NHTS
+        CBSA when assigning donor diaries.
+        """
+        if not county.strip():
+            raise ValueError("county must not be empty")
+        state = self._normalize_state(state)
+        safe_name = self._safe_name(f"{county}_{state}")
+        archive = self._download(
+            self.NHTS_2017_CSV_URL,
+            self.web_data_dir / "nhts" / "2017" / "Csv.zip",
+            overwrite=overwrite,
+        )
+        destination_dir = self.web_data_dir / "nhts" / "2017" / safe_name
+        people = destination_dir / "perpub.csv"
+        trips = destination_dir / "trippub.csv"
+        if all(self._is_cached(path, overwrite) for path in (people, trips)):
+            return {"nhts_persons": people, "nhts_trips": trips}
+        try:
+            with zipfile.ZipFile(archive) as source:
+                members = {Path(name).name.lower(): name for name in source.namelist()}
+                selected = {"perpub.csv": people, "trippub.csv": trips}
+                if not all(name in members for name in selected):
+                    raise DownloadError("The 2017 NHTS CSV archive lacks perpub.csv or trippub.csv")
+                destination_dir.mkdir(parents=True, exist_ok=True)
+                for filename, destination in selected.items():
+                    partial = destination.with_name(f"{destination.name}.part")
+                    try:
+                        with source.open(members[filename]) as input_handle, partial.open("wb") as output_handle:
+                            shutil.copyfileobj(input_handle, output_handle, length=1024 * 1024)
+                        if partial.stat().st_size == 0:
+                            raise DownloadError(f"NHTS archive member {filename} was empty")
+                        partial.replace(destination)
+                    except Exception:
+                        partial.unlink(missing_ok=True)
+                        raise
+        except (OSError, zipfile.BadZipFile) as exc:
+            raise DownloadError(f"Could not extract 2017 NHTS CSV archive: {archive}") from exc
+        return {"nhts_persons": people, "nhts_trips": trips}
+
+    def download_weekly_mobility_inputs(
+        self,
+        *,
+        county: str,
+        state: str,
+        overwrite: bool = False,
+    ) -> dict[str, Path]:
+        """Download NHTS and real OSM POIs required by the weekly scheduler."""
+        state = self._normalize_state(state)
+        if not county.strip():
+            raise ValueError("county must not be empty")
+        activity = self.download_osm_activity_locations(
+            county=county, state=state, overwrite=overwrite
+        )
+        safe_name = self._safe_name(f"{county}_{state}")
+        pois = self.web_data_dir / "mobility" / f"{safe_name}_pois.csv"
+        if not self._is_cached(pois, overwrite):
+            # Local import avoids coupling population-generation-only users to
+            # mobility code unless they request this convenience method.
+            from vaxim.mobility.weekly_trip_assignment import build_poi_catalog
+            build_poi_catalog(activity, pois)
+        return {
+            **self.download_nhts_2017(county=county, state=state, overwrite=overwrite),
+            "osm_activity_locations": activity,
+            "mobility_pois": pois,
+        }
+
     def download_acs_tract_groups(
         self,
         *,
@@ -225,24 +318,24 @@ class DatasetDownloader:
     def download_census_tract_geometries(
         self,
         *,
-        city: str,
+        county: str,
         state: str,
         year: int = 2021,
         overwrite: bool = False,
     ) -> Path:
-        """Download Census tract GeoJSON intersecting a city's bounding box.
+        """Download Census tract GeoJSON intersecting a county's bounding box.
 
-        The exact city polygon is retained in the companion Nominatim cache.
+        The exact county polygon is retained in the companion Nominatim cache.
         Population generation performs the final polygon intersection locally,
         so the downloaded tract set may safely include nearby tracts.
         """
 
-        if not city.strip():
-            raise ValueError("city must not be empty")
+        if not county.strip():
+            raise ValueError("county must not be empty")
         state = self._normalize_state(state)
         if year < 2005:
             raise ValueError("year must be an ACS five-year release year")
-        safe_name = self._safe_name(f"{city}_{state}")
+        safe_name = self._safe_name(f"{county}_{state}")
         destination = (
             self.web_data_dir
             / "geography"
@@ -253,8 +346,8 @@ class DatasetDownloader:
             return destination
 
         results = self._query_nominatim(
-            f"{city}, {state}, United States",
-            cache_name=f"{city}_{state}_boundary",
+            f"{county}, {state}, United States",
+            cache_name=f"{county}_{state}_boundary",
             overwrite=overwrite,
         )
         bbox = next(
@@ -268,11 +361,11 @@ class DatasetDownloader:
             None,
         )
         if bbox is None:
-            raise DownloadError(f"Nominatim returned no bounding box for {city}, {state}")
+            raise DownloadError(f"Nominatim returned no bounding box for {county}, {state}")
         try:
             south, north, west, east = (float(value) for value in bbox)
         except (TypeError, ValueError) as exc:
-            raise DownloadError(f"Nominatim returned an invalid bounding box for {city}, {state}") from exc
+            raise DownloadError(f"Nominatim returned an invalid bounding box for {county}, {state}") from exc
 
         service_url = self.TIGERWEB_BASE_URL.format(year=year)
         metadata = self._request_json(f"{service_url}?f=json")
@@ -319,7 +412,7 @@ class DatasetDownloader:
             offset += len(page_features)
 
         if not features:
-            raise DownloadError(f"TIGERweb returned no tracts near {city}, {state}")
+            raise DownloadError(f"TIGERweb returned no tracts near {county}, {state}")
         destination.parent.mkdir(parents=True, exist_ok=True)
         partial = destination.with_name(f"{destination.name}.part")
         payload = {
@@ -430,7 +523,7 @@ class DatasetDownloader:
     def download_osm_residential_buildings(
         self,
         *,
-        city: str | None = None,
+        county: str | None = None,
         state: str | None = None,
         south: float | None = None,
         west: float | None = None,
@@ -439,27 +532,27 @@ class DatasetDownloader:
         area_name: str | None = None,
         overwrite: bool = False,
     ) -> Path:
-        """Download residential OSM buildings inside a city's OSM boundary.
+        """Download residential OSM buildings inside a county's OSM boundary.
 
-        ``city`` and ``state`` are the preferred inputs. The legacy bounding
+        ``county`` and ``state`` are the preferred inputs. The legacy bounding
         box arguments remain supported for callers that already have a box,
-        but a box is an approximation and does not follow the city boundary.
+        but a box is an approximation and does not follow the county boundary.
         """
 
-        if city is not None or state is not None:
-            if not city or not state:
-                raise ValueError("city and state must be provided together")
+        if county is not None or state is not None:
+            if not county or not state:
+                raise ValueError("county and state must be provided together")
             state = self._normalize_state(state)
-            safe_name = self._safe_name(f"{city}_{state}")
+            safe_name = self._safe_name(f"{county}_{state}")
             destination = self.web_data_dir / "osm" / f"{safe_name}_residential_buildings.osm.json"
             if self._is_cached(destination, overwrite):
                 return destination
             area_filter = self._resolve_osm_boundary_filter(
-                city, state, overwrite=overwrite
+                county, state, overwrite=overwrite
             )
         else:
             if None in (south, west, north, east, area_name):
-                raise ValueError("provide city and state, or a complete legacy bounding box")
+                raise ValueError("provide county and state, or a complete legacy bounding box")
             if not (-90 <= south < north <= 90):
                 raise ValueError("latitude bounds must satisfy -90 <= south < north <= 90")
             if not (-180 <= west < east <= 180):
@@ -487,43 +580,216 @@ class DatasetDownloader:
     def download_osm_activity_locations(
         self,
         *,
-        city: str,
+        county: str,
         state: str,
         overwrite: bool = False,
     ) -> Path:
-        """Download candidate school and workplace locations from OSM.
+        """Download candidate school, workplace, and daily-activity locations from OSM.
 
         Office, retail, craft, commercial, and industrial features are
         candidate buildings to
         receive synthetic ``work_id`` values after LODES block allocation.
         """
 
-        if not city.strip():
-            raise ValueError("city must not be empty")
+        if not county.strip():
+            raise ValueError("county must not be empty")
         state = self._normalize_state(state)
-        safe_name = self._safe_name(f"{city}_{state}")
+        safe_name = self._safe_name(f"{county}_{state}")
         destination = self.web_data_dir / "osm" / f"{safe_name}_activity_locations.osm.json"
         if self._is_cached(destination, overwrite):
             return destination
         area_filter = self._resolve_osm_boundary_filter(
-            city, state, overwrite=overwrite
+            county, state, overwrite=overwrite
         )
-        query = (
-            "[out:json][timeout:180];("
-            f'nwr["amenity"~"^(school|college|university|kindergarten)$"]{area_filter};'
-            f'nwr["office"]{area_filter};'
-            f'nwr["shop"]{area_filter};'
-            f'nwr["craft"]{area_filter};'
-            f'nwr["building"~"^(office|commercial|retail|industrial)$"]{area_filter};'
-            ");out center tags;"
+        # A single all-activity query routinely exceeds Overpass's response
+        # timeout for counties such as Cook. Requesting activity classes
+        # separately keeps each response bounded and lets us retry a mirror.
+        filters = (
+            ("schools", ('nwr["amenity"~"^(school|college|university|kindergarten)$"]',)),
+            ("restaurants", ('nwr["amenity"~"^(restaurant|cafe|fast_food|food_court)$"]',)),
+            ("errand amenities", ('nwr["amenity"~"^(pharmacy|bank|post_office|marketplace|clinic|doctors)$"]',)),
+            ("errand retail", ('nwr["shop"~"^(supermarket|convenience|department_store|mall|clothes|shoes|hardware|furniture|electronics|beauty|hairdresser|bakery|butcher|greengrocer|variety_store|general|discount)$"]',)),
+            ("recreation", ('nwr["leisure"~"^(park|garden|pitch|sports_centre|fitness_centre|stadium|playground|swimming_pool)$"]',)),
+            ("workplaces", ('nwr["office"]', 'nwr["craft"]')),
         )
-        url = f"{self.OVERPASS_URL}?{urlencode({'data': query})}"
-        return self._download(url, destination, overwrite=overwrite)
+        elements: dict[tuple[str, object], object] = {}
+        for label, activity_filters in filters:
+            print(f"Downloading OSM {label}...", flush=True)
+            clauses = "".join(f"{activity_filter}{area_filter};" for activity_filter in activity_filters)
+            query = f"[out:json][timeout:300];({clauses});out center tags;"
+            payload = self._request_overpass_json(query)
+            if not isinstance(payload, dict):
+                raise DownloadError("Overpass returned an unexpected activity-location payload")
+            for element in payload.get("elements", []):
+                if isinstance(element, dict) and "type" in element and "id" in element:
+                    elements[(str(element["type"]), element["id"])] = element
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        partial = destination.with_name(f"{destination.name}.part")
+        try:
+            partial.write_text(json.dumps({"elements": list(elements.values())}), encoding="utf-8")
+            if partial.stat().st_size == 0:
+                raise DownloadError("Overpass returned no activity-location response")
+            partial.replace(destination)
+        except Exception:
+            partial.unlink(missing_ok=True)
+            raise
+        return destination
+
+    def download_osm_parking_locations(
+        self,
+        *,
+        county: str,
+        state: str,
+        overwrite: bool = False,
+    ) -> Path:
+        """Download non-garage OSM parking locations in a county to CSV.
+
+        The result includes OSM nodes, ways, and relations tagged
+        ``amenity=parking``.  Garage-specific values, multi-storey and
+        underground parking, and ``building=parking`` structures are excluded;
+        these are not suitable mobile-clinic staging locations.
+        """
+
+        return self._download_osm_locations_csv(
+            county=county,
+            state=state,
+            filename_suffix="parking_locations",
+            query_filters=(
+                'nwr["amenity"="parking"]["parking"!="garage"]["parking"!="garage_boxes"]["parking"!="multi-storey"]["parking"!="underground"]["building"!="parking"]',
+            ),
+            overwrite=overwrite,
+        )
+
+    def download_osm_healthcare_locations(
+        self,
+        *,
+        county: str,
+        state: str,
+        overwrite: bool = False,
+    ) -> Path:
+        """Download vaccination-relevant OSM healthcare locations to CSV.
+
+        This includes pharmacies plus clinics, doctors' offices, hospitals,
+        nurses, and community health workers.  It deliberately excludes
+        dentistry, laboratories, and veterinary care, which are not normally
+        vaccination-service locations.
+        """
+
+        return self._download_osm_locations_csv(
+            county=county,
+            state=state,
+            filename_suffix="healthcare_locations",
+            query_filters=(
+                'nwr["amenity"~"^(clinic|doctors|hospital|pharmacy)$"]',
+                'nwr["healthcare"~"^(clinic|doctor|hospital|pharmacy|nurse|community_health_worker)$"]',
+            ),
+            overwrite=overwrite,
+        )
+
+    def _download_osm_locations_csv(
+        self,
+        *,
+        county: str,
+        state: str,
+        filename_suffix: str,
+        query_filters: tuple[str, ...],
+        overwrite: bool,
+    ) -> Path:
+        """Download tagged OSM locations inside a county and normalize to CSV."""
+
+        if not county.strip():
+            raise ValueError("county must not be empty")
+        state = self._normalize_state(state)
+        safe_name = self._safe_name(f"{county}_{state}")
+        destination = self.web_data_dir / "osm" / f"{safe_name}_{filename_suffix}.csv"
+        if self._is_cached(destination, overwrite):
+            return destination
+
+        area_filter = self._resolve_osm_boundary_filter(
+            county, state, overwrite=overwrite
+        )
+        clauses = "".join(f"{query_filter}{area_filter};" for query_filter in query_filters)
+        payload = self._request_overpass_json(
+            f"[out:json][timeout:300];({clauses});out center tags;"
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("elements"), list):
+            raise DownloadError("Overpass returned an unexpected location payload")
+
+        fieldnames = (
+            "source_id", "osm_type", "osm_id", "name", "latitude", "longitude",
+            "amenity", "healthcare", "parking", "address", "operator",
+        )
+        rows: list[dict[str, object]] = []
+        seen: set[tuple[str, object]] = set()
+        for element in payload["elements"]:
+            if not isinstance(element, dict):
+                continue
+            osm_type, osm_id = element.get("type"), element.get("id")
+            if not isinstance(osm_type, str) or osm_id is None:
+                continue
+            key = (osm_type, osm_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            latitude, longitude = self._osm_location_coordinates(element)
+            if latitude is None or longitude is None:
+                continue
+            tags = element.get("tags") if isinstance(element.get("tags"), dict) else {}
+            rows.append({
+                "source_id": f"OSM:{osm_type}/{osm_id}",
+                "osm_type": osm_type,
+                "osm_id": osm_id,
+                "name": tags.get("name", ""),
+                "latitude": latitude,
+                "longitude": longitude,
+                "amenity": tags.get("amenity", ""),
+                "healthcare": tags.get("healthcare", ""),
+                "parking": tags.get("parking", ""),
+                "address": self._osm_address(tags),
+                "operator": tags.get("operator", ""),
+            })
+
+        rows.sort(key=lambda row: (str(row["osm_type"]), str(row["osm_id"])))
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        partial = destination.with_name(f"{destination.name}.part")
+        try:
+            with partial.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+            partial.replace(destination)
+        except Exception:
+            partial.unlink(missing_ok=True)
+            raise
+        return destination
+
+    @staticmethod
+    def _osm_location_coordinates(element: dict[str, object]) -> tuple[float | None, float | None]:
+        """Return a node's coordinates or the center supplied for an OSM area."""
+
+        coordinates = element.get("center")
+        if not isinstance(coordinates, dict):
+            coordinates = element
+        latitude, longitude = coordinates.get("lat"), coordinates.get("lon")
+        if isinstance(latitude, (int, float)) and isinstance(longitude, (int, float)):
+            return float(latitude), float(longitude)
+        return None, None
+
+    @staticmethod
+    def _osm_address(tags: dict[object, object]) -> str:
+        """Format the address tags commonly present in OSM location records."""
+
+        parts = [
+            str(tags[key]).strip()
+            for key in ("addr:housenumber", "addr:street", "addr:city", "addr:state", "addr:postcode")
+            if str(tags.get(key, "")).strip()
+        ]
+        return ", ".join(parts)
 
     def download_all(
         self,
         *,
-        city: str,
+        county: str,
         state: str,
         state_fips: str | None = None,
         year: int = 2021,
@@ -535,9 +801,9 @@ class DatasetDownloader:
         include_osm_activity: bool | None = None,
         overwrite: bool = False,
     ) -> dict[str, object]:
-        """Download all raw inputs for ``city`` and ``state``.
+        """Download all raw inputs for ``county`` and ``state``.
 
-        OSM buildings are automatically limited to the city's administrative
+        OSM buildings are automatically limited to the county administrative
         boundary. ACS/PUMS and LODES add role, commute, and insurance inputs
         used by later stages.
         All web downloads are stored under ``data/web``. That directory is
@@ -567,13 +833,19 @@ class DatasetDownloader:
         tract_geometry = download_with_timing(
             "Census tract geometries",
             lambda: self.download_census_tract_geometries(
-                city=city,
+                county=county,
                 state=state,
                 year=year,
                 overwrite=overwrite,
             ),
         )
-        county_fipses = self._county_fipses_from_tract_geojson(tract_geometry)
+        county_fipses = (
+            self._county_fips_from_acs(
+                county=county,
+                state_fips=state_fips,
+                year=year,
+            ),
+        )
 
         results: dict[str, object] = {
             "nps": download_with_timing(
@@ -602,7 +874,7 @@ class DatasetDownloader:
             results["osm_residential_buildings"] = download_with_timing(
                 "OSM residential buildings",
                 lambda: self.download_osm_residential_buildings(
-                    city=city,
+                    county=county,
                     state=state,
                     overwrite=overwrite,
                 ),
@@ -629,7 +901,7 @@ class DatasetDownloader:
             results["osm_activity_locations"] = download_with_timing(
                 "OSM activity locations",
                 lambda: self.download_osm_activity_locations(
-                    city=city,
+                    county=county,
                     state=state,
                     overwrite=overwrite,
                 ),
@@ -644,37 +916,27 @@ class DatasetDownloader:
 
     def _resolve_osm_boundary_filter(
         self,
-        city: str,
+        county: str,
         state: str,
         *,
         overwrite: bool,
     ) -> str:
-        """Resolve a US city/state to an Overpass area or polygon filter."""
+        """Resolve a US county/state to an Overpass area or polygon filter."""
 
-        city_results = self._query_nominatim(
-            f"{city}, {state}, United States",
-            cache_name=f"{city}_{state}_boundary",
+        county_results = self._query_nominatim(
+            f"{county}, {state}, United States",
+            cache_name=f"{county}_{state}_boundary",
             overwrite=overwrite,
         )
-        county_name, filter_ = self._boundary_filter_from_results(city_results)
+        _, filter_ = self._boundary_filter_from_results(county_results)
         if filter_:
             return filter_
 
-        if county_name:
-            county_results = self._query_nominatim(
-                f"{county_name}, {state}, United States",
-                cache_name=f"{city}_{state}_county_boundary",
-                overwrite=overwrite,
-            )
-            _, filter_ = self._boundary_filter_from_results(county_results)
-            if filter_:
-                return filter_
-
-        bbox_filter = self._bbox_filter_from_results(city_results)
+        bbox_filter = self._bbox_filter_from_results(county_results)
         if bbox_filter:
             return bbox_filter
 
-        raise DownloadError(f"Could not find an OSM boundary for {city}, {state}")
+        raise DownloadError(f"Could not find an OSM boundary for {county}, {state}")
 
     def _require_census_api_key(self) -> None:
         if not self.census_api_key:
@@ -698,6 +960,59 @@ class DatasetDownloader:
         if any(not value.isdigit() or len(value) != 3 for value in normalized):
             raise ValueError("county_fipses must contain three-digit county FIPS codes")
         return normalized
+
+    def _county_fips_from_acs(
+        self,
+        *,
+        county: str,
+        state_fips: str,
+        year: int,
+    ) -> str:
+        """Resolve a county name to its unique Census county FIPS code."""
+
+        self._require_census_api_key()
+        query = urlencode(
+            {
+                "get": "NAME",
+                "for": "county:*",
+                "in": f"state:{state_fips}",
+                "key": self.census_api_key,
+            }
+        )
+        payload = self._request_json(
+            f"{self.ACS_BASE_URL.format(year=year)}?{query}"
+        )
+        if not isinstance(payload, list) or len(payload) < 2:
+            raise DownloadError("Unexpected Census county geography response")
+        header = payload[0]
+        if not isinstance(header, list):
+            raise DownloadError("Malformed Census county geography response")
+        rows = [
+            dict(zip(header, values))
+            for values in payload[1:]
+            if isinstance(values, list)
+        ]
+
+        def normalized(value: str) -> str:
+            value = value.split(",", 1)[0].casefold().replace("city of ", "")
+            value = re.sub(
+                r"\b(county|parish|borough|municipality|census area|city)\b",
+                "",
+                value,
+            )
+            return re.sub(r"[^a-z0-9]+", "", value)
+
+        wanted = normalized(county)
+        matches = [row for row in rows if normalized(str(row.get("NAME", ""))) == wanted]
+        if len(matches) != 1:
+            names = [str(row.get("NAME", "")) for row in matches]
+            raise DownloadError(
+                f"Could not uniquely match county {county!r} in the Census API: {names}"
+            )
+        county_fips = str(matches[0].get("county", "")).zfill(3)
+        if not county_fips.isdigit() or len(county_fips) != 3:
+            raise DownloadError("Census county response omitted a valid county FIPS code")
+        return county_fips
 
     @staticmethod
     def _county_fipses_from_tract_geojson(path: Path) -> tuple[str, ...]:
@@ -982,12 +1297,23 @@ class DatasetDownloader:
             partial.unlink(missing_ok=True)
             raise
 
-    def _request_json(self, url: str) -> object:
+    def _request_overpass_json(self, query: str) -> object:
+        """Request an Overpass query with a longer timeout and mirror fallback."""
+        last_error: DownloadError | None = None
+        for endpoint in self.OVERPASS_URLS:
+            url = f"{endpoint}?{urlencode({'data': query})}"
+            try:
+                return self._request_json(url, timeout=300)
+            except DownloadError as exc:
+                last_error = exc
+        raise DownloadError(f"All Overpass endpoints failed for activity-location query: {last_error}") from last_error
+
+    def _request_json(self, url: str, *, timeout: float | None = None) -> object:
         last_error: Exception | None = None
         for attempt in range(1, self.retries + 1):
             try:
                 request = Request(url, headers={"User-Agent": self.user_agent})
-                with urlopen(request, timeout=self.timeout) as response:
+                with urlopen(request, timeout=timeout or self.timeout) as response:
                     return json.load(response)
             except (HTTPError, URLError, OSError, json.JSONDecodeError) as exc:
                 last_error = exc
@@ -1050,3 +1376,50 @@ class DatasetDownloader:
     @staticmethod
     def _is_cached(destination: Path, overwrite: bool) -> bool:
         return not overwrite and destination.is_file() and destination.stat().st_size > 0
+
+    @staticmethod
+    def _print_progress(label: str, current: int, total: int | None) -> None:
+        """Emit a dependency-free progress bar suitable for the batch runner."""
+        if total and total > 0:
+            fraction = min(current / total, 1.0)
+            width = 24
+            bar = "#" * round(width * fraction) + "-" * (width - round(width * fraction))
+            suffix = f"{current:,}/{total:,} ({fraction:.0%})"
+        else:
+            width = 24
+            filled = min((current // 200) % (width + 1), width)
+            bar = "#" * filled + "-" * (width - filled)
+            suffix = f"{current:,} records"
+        end = "\n" if total is not None and current >= total else "\r"
+        print(f"{label}: [{bar}] {suffix}", end=end, flush=True)
+
+
+def main() -> None:
+    """Run the API-backed POI download/inventory function from a batch file."""
+    parser = argparse.ArgumentParser(description="Download city POIs and build a Vaxim optimizer candidate inventory.")
+    parser.add_argument("--vaccination-pois", action="store_true")
+    parser.add_argument("--city", required=True)
+    parser.add_argument("--state", required=True)
+    parser.add_argument("--base-inventory", required=True)
+    parser.add_argument("--population")
+    parser.add_argument("--coverage-target", type=float, default=0.7)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--data-dir", default="data")
+    parser.add_argument("--permanent-capacity", type=float, default=75.0)
+    parser.add_argument("--temporary-capacity", type=float, default=150.0)
+    parser.add_argument("--refresh", action="store_true")
+    args = parser.parse_args()
+    if not args.vaccination_pois:
+        parser.error("Use --vaccination-pois to run the city POI download.")
+    paths = DatasetDownloader(args.data_dir).download_vaccination_poi_candidates(
+        city=args.city, state=args.state, permanent_capacity_per_day=args.permanent_capacity,
+        temporary_capacity_per_day=args.temporary_capacity, overwrite=args.refresh,
+        base_inventory_path=args.base_inventory, optimizer_inventory_path=args.output,
+        population_path=args.population, coverage_target=args.coverage_target,
+    )
+    print(f"Candidate POIs: {paths['poi_csv']}")
+    print(f"Optimizer inventory: {paths['optimizer_inventory']}")
+
+
+if __name__ == "__main__":
+    main()
