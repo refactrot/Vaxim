@@ -16,6 +16,7 @@ if "%K_MAX%"=="" set "K_MAX=6"
 if "%COVERAGE_TARGET%"=="" set "COVERAGE_TARGET=0.95"
 set "MAX_DISTANCE_PAIRS=10000000"
 set "CLUSTER_RADIUS_KM=0.25"
+set "SOLVER_TIME_LIMIT_SECONDS=30"
 
 set "PYTHON=.venv\Scripts\python.exe"
 set "COUNTY_KEY=%COUNTY: =_%"
@@ -79,8 +80,8 @@ echo [5/7] Generating the NHTS mobility validation figure...
 if errorlevel 1 goto :error
 
 echo.
-echo [6/7] Downloading facility locations and optimizing mobile-van placements...
-"%PYTHON%" -m vaxim.deployment.optimizer --county "%COUNTY%" --state "%STATE%" --trip-legs "%WEEK_OUTPUT%\weekly_trip_legs.csv" --pois "%POI_CSV%" --output "%FRONTIER_CSV%" --k-min %K_MIN% --k-max %K_MAX% --coverage-target %COVERAGE_TARGET% --max-distance-pairs %MAX_DISTANCE_PAIRS% --cluster-radius-km %CLUSTER_RADIUS_KM%
+echo [6/7] Running the routine-path mobile-van optimizer...
+"%PYTHON%" -m vaxim.deployment.optimizer --county "%COUNTY%" --state "%STATE%" --trip-legs "%WEEK_OUTPUT%\weekly_trip_legs.csv" --pois "%POI_CSV%" --output "%FRONTIER_CSV%" --k-min %K_MIN% --k-max %K_MAX% --coverage-target %COVERAGE_TARGET% --max-distance-pairs %MAX_DISTANCE_PAIRS% --disable-clustering --time-limit-seconds %SOLVER_TIME_LIMIT_SECONDS%
 if errorlevel 1 goto :error
 
 echo.

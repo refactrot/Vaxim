@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+from .cbsa import NATIONAL_NHTS_CBSA
+
 
 PURPOSE_TO_CATEGORY = {
     "1": "home", "2": "home", "3": "workplace", "4": "workplace", "8": "schools",
@@ -206,6 +208,9 @@ def load_nhts_donor_days(person_path: str | Path, trip_path: str | Path, cbsa: s
             travel_day = int(_number(row.get("TRAVDAY"), 0))
             day_type = "weekday" if travel_day in WEEKDAY_TRAVEL_DAYS else "weekend"
             donors[key] = (_donor_role(row), max(1.0, _number(row.get("WTPERFIN"), 1)), day_type)
+    if not donors and str(cbsa) != NATIONAL_NHTS_CBSA:
+        print(f"No adult NHTS donors for CBSA {cbsa}; falling back to the national NHTS pool ({NATIONAL_NHTS_CBSA}).", flush=True)
+        return load_nhts_donor_days(person_path, trip_path, NATIONAL_NHTS_CBSA)
     legs_by_donor: dict[tuple[str, str], list[DonorLeg]] = defaultdict(list)
     with Path(trip_path).open(newline="", encoding="latin-1") as handle:
         for row in csv.DictReader(handle):

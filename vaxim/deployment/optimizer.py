@@ -21,6 +21,7 @@ EARTH_RADIUS_KM = 6371.0088
 _COORDINATE_FIELDS = ("longitude", "latitude")
 DEFAULT_MAX_DISTANCE_PAIRS = 10_000_000
 DEFAULT_CLUSTER_RADIUS_KM = 0.25
+RADIUS_SEARCH_TOLERANCE_KM = 0.001
 
 
 class OptimizationError(RuntimeError):
@@ -256,10 +257,45 @@ def remap_client_activities(client_activities: Mapping[str, frozenset[str]], ass
     return {client_id: frozenset(assignment[activity_id] for activity_id in activities) for client_id, activities in client_activities.items()}
 
 
+class SpatialFacilityIndex:
+    """Uniform-grid index for exact-radius queries over county-scale points."""
+
+    def __init__(self, locations: Iterable[Location], *, cell_size_km: float = 1.0):
+        self.locations = tuple(locations)
+        self.cell_size_km = cell_size_km
+        self.reference_latitude = sum(location.latitude for location in self.locations) / len(self.locations) if self.locations else 0.0
+        self._longitude_scale = max(111.32 * math.cos(math.radians(self.reference_latitude)), 0.01)
+        self._grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+        for index, location in enumerate(self.locations):
+            self._grid[self._cell(location)].append(index)
+
+    def _project(self, longitude: float, latitude: float) -> tuple[float, float]:
+        return longitude * self._longitude_scale, latitude * 110.57
+
+    def _cell(self, location: Location) -> tuple[int, int]:
+        x, y = self._project(location.longitude, location.latitude)
+        return math.floor(x / self.cell_size_km), math.floor(y / self.cell_size_km)
+
+    def query_indices(self, location: Location, radius_km: float) -> list[int]:
+        """Return facility indexes that are exactly within ``radius_km``."""
+        if not self.locations:
+            return []
+        cell_x, cell_y = self._cell(location)
+        span = math.ceil(radius_km / self.cell_size_km) + 1
+        matches: list[int] = []
+        for x in range(cell_x - span, cell_x + span + 1):
+            for y in range(cell_y - span, cell_y + span + 1):
+                for index in self._grid.get((x, y), ()):
+                    candidate = self.locations[index]
+                    if geodesic_distance_km(location.longitude, location.latitude, candidate.longitude, candidate.latitude) <= radius_km + 1e-9:
+                        matches.append(index)
+        return matches
+
+
 class MobileVaccinationOptimizer:
     """Cached ClientCover model for one county's mobility and facility data."""
 
-    def __init__(self, client_activities: Mapping[str, frozenset[str]], poi_locations: Mapping[str, Location], parking_sites: Mapping[str, Location], healthcare_sites: Mapping[str, Location], *, verbose: bool = False, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM):
+    def __init__(self, client_activities: Mapping[str, frozenset[str]], poi_locations: Mapping[str, Location], parking_sites: Mapping[str, Location], healthcare_sites: Mapping[str, Location], *, verbose: bool = False, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM, enable_clustering: bool = True):
         if not parking_sites:
             raise OptimizationError("At least one candidate parking location is required")
         self.verbose = verbose
@@ -271,8 +307,9 @@ class MobileVaccinationOptimizer:
         self.parking_sites = tuple(parking_sites.values())
         self.healthcare_sites = tuple(healthcare_sites.values())
         self.cluster_radius_km: float | None = None
+        self.uses_spatial_index = False
         distance_pairs = len(self.poi_locations) * (len(self.parking_sites) + len(self.healthcare_sites))
-        if distance_pairs > max_distance_pairs:
+        if distance_pairs > max_distance_pairs and enable_clustering:
             if self.verbose:
                 print(f"Distance preparation would require {distance_pairs:,} pairs (limit {max_distance_pairs:,}); clustering activity locations within {cluster_radius_km:.3f} km.")
             centers, assignment = cluster_activity_locations(self.poi_locations, cluster_radius_km)
@@ -283,26 +320,37 @@ class MobileVaccinationOptimizer:
             if self.verbose:
                 print(f"Clustered to {len(self.poi_locations):,} activity locations ({clustered_pairs:,} distance pairs).")
             if clustered_pairs > max_distance_pairs:
-                raise OptimizationError(
-                    f"Clustering at {cluster_radius_km:.3f} km still leaves {clustered_pairs:,} distance pairs, "
-                    f"above the configured safety limit of {max_distance_pairs:,}. Refusing to allocate the full "
-                    "distance matrix; increase --cluster-radius-km or choose a larger --max-distance-pairs only "
-                    "when sufficient memory is available."
-                )
+                self.uses_spatial_index = True
+                if self.verbose:
+                    print("Post-clustering pair count remains above the matrix limit; using the spatial index and 1 m radius search.")
+        if distance_pairs > max_distance_pairs and self.cluster_radius_km is None:
+            self.uses_spatial_index = True
+            if self.verbose and not enable_clustering:
+                print("Distance-pair limit exceeded; clustering is disabled, so using the spatial index on original activity locations.")
         if self.verbose:
             print(f"Loaded {len(self.client_ids):,} clients, {len(self.poi_locations):,} visited activity locations, {len(self.parking_sites):,} parking candidates, and {len(self.healthcare_sites):,} healthcare locations.")
-        self.parking_distances = compute_distance_matrix(self.poi_locations, self.parking_sites, progress_label="Preparing activity-to-parking distances" if self.verbose else None)
-        self.healthcare_distances = compute_distance_matrix(self.poi_locations, self.healthcare_sites, progress_label="Preparing activity-to-healthcare distances" if self.verbose else None)
-        if self.verbose:
-            print("Building the sorted unique radius lookup...")
-        self.dist_list = build_distance_lookup(self.parking_distances, self.healthcare_distances)
-        if self.verbose:
-            print(f"Prepared {len(self.dist_list):,} unique radius thresholds.")
+        if self.uses_spatial_index:
+            self.parking_index = SpatialFacilityIndex(self.parking_sites)
+            self.healthcare_index = SpatialFacilityIndex(self.healthcare_sites)
+            self.parking_distances: dict[str, array] = {}
+            self.healthcare_distances: dict[str, array] = {}
+            self.dist_list: list[float] = []
+        else:
+            self.parking_index = None
+            self.healthcare_index = None
+            self.parking_distances = compute_distance_matrix(self.poi_locations, self.parking_sites, progress_label="Preparing activity-to-parking distances" if self.verbose else None)
+            self.healthcare_distances = compute_distance_matrix(self.poi_locations, self.healthcare_sites, progress_label="Preparing activity-to-healthcare distances" if self.verbose else None)
+            if self.verbose:
+                print("Building the sorted unique radius lookup...")
+            self.dist_list = build_distance_lookup(self.parking_distances, self.healthcare_distances)
+            if self.verbose:
+                print(f"Prepared {len(self.dist_list):,} unique radius thresholds.")
 
     @classmethod
-    def from_csv(cls, trip_legs_csv: str | Path, poi_csv: str | Path, parking_csv: str | Path, healthcare_csv: str | Path, *, verbose: bool = False, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM) -> "MobileVaccinationOptimizer":
+    def from_csv(cls, trip_legs_csv: str | Path, poi_csv: str | Path, parking_csv: str | Path, healthcare_csv: str | Path, *, verbose: bool = False, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM, enable_clustering: bool = True, use_existing_healthcare: bool = True) -> "MobileVaccinationOptimizer":
         pois = load_poi_locations(poi_csv)
-        return cls(load_client_activity_locations(trip_legs_csv, pois), pois, load_parking_locations(parking_csv), load_healthcare_locations(healthcare_csv), verbose=verbose, max_distance_pairs=max_distance_pairs, cluster_radius_km=cluster_radius_km)
+        healthcare = load_healthcare_locations(healthcare_csv) if use_existing_healthcare else {}
+        return cls(load_client_activity_locations(trip_legs_csv, pois), pois, load_parking_locations(parking_csv), healthcare, verbose=verbose, max_distance_pairs=max_distance_pairs, cluster_radius_km=cluster_radius_km, enable_clustering=enable_clustering)
 
     def build_coverage_sets(self, radius_km: float) -> tuple[list[set[str]], set[str]]:
         """Return client sets covered by each parking site and fixed healthcare."""
@@ -311,6 +359,24 @@ class MobileVaccinationOptimizer:
             raise ValueError("radius_km must be non-negative")
         candidate_sets = [set() for _ in self.parking_sites]
         healthcare_covered: set[str] = set()
+        if self.uses_spatial_index:
+            assert self.parking_index is not None and self.healthcare_index is not None
+            parking_matches = {activity_id: self.parking_index.query_indices(location, radius_km) for activity_id, location in self.poi_locations.items()}
+            healthcare_matches = {activity_id: bool(self.healthcare_index.query_indices(location, radius_km)) for activity_id, location in self.poi_locations.items()}
+            total, last = len(self.client_activities), -1
+            for client_index, (client_id, activity_ids) in enumerate(self.client_activities.items(), 1):
+                client_sites: set[int] = set()
+                is_healthcare_covered = False
+                for activity_id in activity_ids:
+                    client_sites.update(parking_matches[activity_id])
+                    is_healthcare_covered = is_healthcare_covered or healthcare_matches[activity_id]
+                for site_index in client_sites:
+                    candidate_sets[site_index].add(client_id)
+                if is_healthcare_covered:
+                    healthcare_covered.add(client_id)
+                if self.verbose:
+                    last = _print_progress(f"Building spatial coverage sets at {radius_km:.3f} km", client_index, total, last=last)
+            return candidate_sets, healthcare_covered
         total, last = len(self.client_activities), -1
         for client_index, (client_id, activity_ids) in enumerate(self.client_activities.items(), 1):
             for activity_id in activity_ids:
@@ -344,13 +410,29 @@ class MobileVaccinationOptimizer:
         total_clients = len(self.client_ids)
         target_clients = math.ceil(total_clients * coverage_target)
         uncovered_ids = [client for client in self.client_ids if client not in healthcare_covered]
+        # A candidate whose coverage is empty or a subset of another candidate
+        # can never improve a minimum-cardinality set-cover solution. Removing
+        # it preserves exactness while substantially shrinking dense instances.
+        candidate_specs = [
+            (site_index, covered - healthcare_covered)
+            for site_index, covered in enumerate(coverage_sets)
+            if covered - healthcare_covered
+        ]
+        if len(candidate_specs) <= 2_000:
+            retained: list[tuple[int, set[str]]] = []
+            for site_index, covered in sorted(candidate_specs, key=lambda item: len(item[1]), reverse=True):
+                if any(covered <= retained_covered for _retained_index, retained_covered in retained):
+                    continue
+                retained.append((site_index, covered))
+            candidate_specs = retained
+        if self.verbose:
+            print(f"Set-cover presolve retained {len(candidate_specs):,}/{len(self.parking_sites):,} non-dominated parking candidates.")
         by_client: dict[str, list[int]] = defaultdict(list)
-        for site_index, covered in enumerate(coverage_sets):
+        for model_index, (_site_index, covered) in enumerate(candidate_specs):
             for client_id in covered:
-                if client_id not in healthcare_covered:
-                    by_client[client_id].append(site_index)
+                by_client[client_id].append(model_index)
         model = cp_model.CpModel()
-        sites = [model.NewBoolVar(f"site_{index}") for index in range(len(self.parking_sites))]
+        sites = [model.NewBoolVar(f"site_{index}") for index in range(len(candidate_specs))]
         covered = {client_id: model.NewBoolVar(f"covered_{client_id}") for client_id in uncovered_ids}
         for client_id in uncovered_ids:
             choices = by_client.get(client_id, [])
@@ -372,7 +454,7 @@ class MobileVaccinationOptimizer:
             if self.verbose:
                 print(f"Set-cover status: {status_name}")
             raise OptimizationError(f"Set-cover solver returned {status_name} at radius {radius_km:.6f} km")
-        selected = tuple(site for index, site in enumerate(self.parking_sites) if solver.Value(sites[index]))
+        selected = tuple(self.parking_sites[site_index] for model_index, (site_index, _covered) in enumerate(candidate_specs) if solver.Value(sites[model_index]))
         covered_clients = len(healthcare_covered) + sum(solver.Value(variable) for variable in covered.values())
         result = OptimizationResult(len(selected), radius_km, selected, covered_clients, target_clients, len(healthcare_covered), total_clients, status_name)
         if self.verbose:
@@ -384,6 +466,8 @@ class MobileVaccinationOptimizer:
 
         if budget < 0:
             raise ValueError("budget must be non-negative")
+        if self.uses_spatial_index:
+            return self._find_min_radius_spatial(budget, coverage_target, time_limit_seconds)
         low, high, best = 0, len(self.dist_list) - 1, None
         while low <= high:
             middle = (low + high) // 2
@@ -407,6 +491,43 @@ class MobileVaccinationOptimizer:
         result = OptimizationResult(budget, best.radius_km, best.selected_sites, best.covered_clients, best.target_clients, best.healthcare_covered_clients, best.total_clients, best.solver_status)
         if self.verbose:
             print(f"Budget {budget} complete: minimum radius {result.radius_km:.6f} km using {len(result.selected_sites)} mobile vans.")
+        return result
+
+    def _spatial_search_upper_bound(self) -> float:
+        locations = [*self.poi_locations.values(), *self.parking_sites, *self.healthcare_sites]
+        if len(locations) < 2:
+            return 0.0
+        min_longitude, max_longitude = min(item.longitude for item in locations), max(item.longitude for item in locations)
+        min_latitude, max_latitude = min(item.latitude for item in locations), max(item.latitude for item in locations)
+        return geodesic_distance_km(min_longitude, min_latitude, max_longitude, max_latitude) + RADIUS_SEARCH_TOLERANCE_KM
+
+    def _find_min_radius_spatial(self, budget: int, coverage_target: float, time_limit_seconds: int | None) -> OptimizationResult:
+        """Find a radius to one-meter precision without a full distance matrix."""
+        low, high, best = 0.0, self._spatial_search_upper_bound(), None
+        if self.verbose:
+            print(f"Budget {budget}: spatial radius search from 0 to {high:.3f} km at {RADIUS_SEARCH_TOLERANCE_KM * 1000:.0f} m precision.")
+        while high - low > RADIUS_SEARCH_TOLERANCE_KM:
+            middle = (low + high) / 2
+            if self.verbose:
+                print(f"\nBudget {budget}: spatial binary-search radius {middle:.3f} km.")
+            try:
+                result = self.solve_set_cover(middle, coverage_target, time_limit_seconds)
+            except OptimizationError as exc:
+                if "solver returned INFEASIBLE" not in str(exc):
+                    raise
+                low = middle
+                continue
+            if result.budget <= budget:
+                best, high = result, middle
+            else:
+                low = middle
+        if best is None:
+            best = self.solve_set_cover(high, coverage_target, time_limit_seconds)
+        if best.budget > budget:
+            raise OptimizationError(f"No spatial-index solution meets the coverage target with {budget} mobile vans")
+        result = OptimizationResult(budget, best.radius_km, best.selected_sites, best.covered_clients, best.target_clients, best.healthcare_covered_clients, best.total_clients, best.solver_status)
+        if self.verbose:
+            print(f"Budget {budget} complete: approximately minimal radius {result.radius_km:.6f} km using {len(result.selected_sites)} mobile vans.")
         return result
 
     def pareto_frontier(self, k_min: int, k_max: int, coverage_target: float = 1.0, time_limit_seconds: int | None = None) -> list[OptimizationResult]:
@@ -455,7 +576,58 @@ def write_frontier_csv(results: Iterable[OptimizationResult], output_csv: str | 
     return destination
 
 
-def run_optimizer(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv: str | Path, output_csv: str | Path, data_dir: str | Path = "data", k_min: int = 1, k_max: int = 10, coverage_target: float = 1.0, time_limit_seconds: int | None = None, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM) -> tuple[Path, Path, Path]:
+def coverage_concentration(result: OptimizationResult, optimizer: MobileVaccinationOptimizer) -> dict[str, int]:
+    """Measure how few serviced activity POIs explain client coverage.
+
+    The final field is a greedy set-cover diagnostic: the number of activity
+    POIs needed to account for 95% of the clients covered by this solution.
+    """
+
+    service_sites = [*result.selected_sites, *optimizer.healthcare_sites]
+    if not service_sites:
+        return {"covered_clients": 0, "serviced_activity_pois": 0, "activity_pois_for_95pct_covered_clients": 0}
+    service_index = SpatialFacilityIndex(service_sites)
+    activity_clients: dict[str, set[str]] = defaultdict(set)
+    for client_id, activities in optimizer.client_activities.items():
+        for activity_id in activities:
+            if service_index.query_indices(optimizer.poi_locations[activity_id], result.radius_km):
+                activity_clients[activity_id].add(client_id)
+    covered_clients = set().union(*activity_clients.values()) if activity_clients else set()
+    required = math.ceil(len(covered_clients) * 0.95)
+    remaining = set(covered_clients)
+    selected_pois = 0
+    while remaining:
+        _activity_id, clients = max(activity_clients.items(), key=lambda item: len(item[1] & remaining))
+        newly_covered = clients & remaining
+        if not newly_covered:
+            break
+        remaining.difference_update(newly_covered)
+        selected_pois += 1
+        if len(covered_clients) - len(remaining) >= required:
+            break
+    return {
+        "covered_clients": len(covered_clients),
+        "serviced_activity_pois": len(activity_clients),
+        "activity_pois_for_95pct_covered_clients": selected_pois,
+    }
+
+
+def write_coverage_concentration_csv(scenarios: Iterable[tuple[str, MobileVaccinationOptimizer, Iterable[OptimizationResult]]], output_csv: str | Path) -> Path:
+    """Write coverage-concentration diagnostics for all sensitivity solutions."""
+
+    destination = Path(output_csv)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fields = ("scenario", "solution_id", "budget", "radius_km", "mobile_van_count", "covered_clients", "serviced_activity_pois", "activity_pois_for_95pct_covered_clients")
+    with destination.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        for scenario, optimizer, results in scenarios:
+            for result in results:
+                writer.writerow({"scenario": scenario, "solution_id": result.solution_id, "budget": result.budget, "radius_km": f"{result.radius_km:.9f}", "mobile_van_count": len(result.selected_sites), **coverage_concentration(result, optimizer)})
+    return destination
+
+
+def run_optimizer(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv: str | Path, output_csv: str | Path, data_dir: str | Path = "data", k_min: int = 1, k_max: int = 10, coverage_target: float = 1.0, time_limit_seconds: int | None = None, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM, enable_clustering: bool = True) -> tuple[Path, Path, Path]:
     """Download/reuse facility inventories, solve the frontier, and write it."""
     from vaxim.preprocessing.data_downloader import DatasetDownloader
 
@@ -468,13 +640,40 @@ def run_optimizer(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv
     healthcare_csv = downloader.download_osm_healthcare_locations(county=county, state=state)
     print(f"Healthcare locations ready: {healthcare_csv}")
     print("Loading mobility records and preparing cached distance matrices...")
-    optimizer = MobileVaccinationOptimizer.from_csv(trip_legs_csv, poi_csv, parking_csv, healthcare_csv, verbose=True, max_distance_pairs=max_distance_pairs, cluster_radius_km=cluster_radius_km)
+    optimizer = MobileVaccinationOptimizer.from_csv(trip_legs_csv, poi_csv, parking_csv, healthcare_csv, verbose=True, max_distance_pairs=max_distance_pairs, cluster_radius_km=cluster_radius_km, enable_clustering=enable_clustering)
     print("Searching the mobile-van Pareto frontier...")
     results = optimizer.pareto_frontier(k_min, k_max, coverage_target, time_limit_seconds)
     print("Writing frontier CSV...")
     write_frontier_csv(results, output_csv)
     print(f"Frontier CSV written: {output_csv}")
     return Path(output_csv), parking_csv, healthcare_csv
+
+
+def run_sensitivity_analysis(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv: str | Path, output_csv: str | Path, data_dir: str | Path = "data", k_min: int = 1, k_max: int = 10, coverage_target: float = 0.95, time_limit_seconds: int | None = None, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM, enable_clustering: bool = True) -> dict[str, Path]:
+    """Run routine-path, full-coverage, and no-healthcare sensitivity frontiers."""
+
+    from vaxim.preprocessing.data_downloader import DatasetDownloader
+
+    destination = Path(output_csv)
+    downloader = DatasetDownloader(data_dir)
+    print("Downloading or reusing OSM parking and healthcare inputs once for all sensitivity scenarios...")
+    parking_csv = downloader.download_osm_parking_locations(county=county, state=state)
+    healthcare_csv = downloader.download_osm_healthcare_locations(county=county, state=state)
+    common = dict(verbose=True, max_distance_pairs=max_distance_pairs, cluster_radius_km=cluster_radius_km, enable_clustering=enable_clustering)
+    with_healthcare = MobileVaccinationOptimizer.from_csv(trip_legs_csv, poi_csv, parking_csv, healthcare_csv, **common)
+    without_healthcare = MobileVaccinationOptimizer.from_csv(trip_legs_csv, poi_csv, parking_csv, healthcare_csv, use_existing_healthcare=False, **common)
+    scenarios = (("routine_path", with_healthcare, coverage_target), ("full_coverage", with_healthcare, 1.0), ("without_existing_healthcare", without_healthcare, coverage_target))
+    completed: list[tuple[str, MobileVaccinationOptimizer, list[OptimizationResult]]] = []
+    paths: dict[str, Path] = {"parking": parking_csv, "healthcare": healthcare_csv}
+    for name, optimizer, target in scenarios:
+        print(f"\n=== Sensitivity scenario: {name} (coverage target {target:.0%}) ===")
+        results = optimizer.pareto_frontier(k_min, k_max, target, time_limit_seconds)
+        scenario_output = destination if name == "routine_path" else destination.with_name(f"{destination.stem}_{name}{destination.suffix}")
+        paths[name] = write_frontier_csv(results, scenario_output)
+        completed.append((name, optimizer, results))
+    paths["coverage_concentration"] = write_coverage_concentration_csv(completed, destination.with_name("coverage_concentration.csv"))
+    print(f"Coverage-concentration diagnostics: {paths['coverage_concentration']}")
+    return paths
 
 
 def optimize_vaccination(*_args: object, **_kwargs: object) -> list[object]:
@@ -500,11 +699,18 @@ def main() -> None:
     parser.add_argument("--coverage-target", type=float, default=1.0); parser.add_argument("--time-limit-seconds", type=int)
     parser.add_argument("--max-distance-pairs", type=int, default=DEFAULT_MAX_DISTANCE_PAIRS, help="cluster activity locations only above this pair-count threshold")
     parser.add_argument("--cluster-radius-km", type=float, default=DEFAULT_CLUSTER_RADIUS_KM, help="greedy activity-location clustering radius when the threshold is exceeded")
+    parser.add_argument("--disable-clustering", action="store_true", help="use spatial indexing on original activity locations instead of clustering")
+    parser.add_argument("--sensitivity-analysis", action="store_true", help="also run full-coverage and no-existing-healthcare sensitivity frontiers")
     args = parser.parse_args()
-    output, parking, healthcare = run_optimizer(county=args.county, state=args.state, trip_legs_csv=args.trip_legs, poi_csv=args.pois, output_csv=args.output, data_dir=args.data_dir, k_min=args.k_min, k_max=args.k_max, coverage_target=args.coverage_target, time_limit_seconds=args.time_limit_seconds, max_distance_pairs=args.max_distance_pairs, cluster_radius_km=args.cluster_radius_km)
-    print(f"Parking candidates: {parking}")
-    print(f"Existing healthcare locations: {healthcare}")
-    print(f"Pareto frontier: {output}")
+    if args.sensitivity_analysis:
+        paths = run_sensitivity_analysis(county=args.county, state=args.state, trip_legs_csv=args.trip_legs, poi_csv=args.pois, output_csv=args.output, data_dir=args.data_dir, k_min=args.k_min, k_max=args.k_max, coverage_target=args.coverage_target, time_limit_seconds=args.time_limit_seconds, max_distance_pairs=args.max_distance_pairs, cluster_radius_km=args.cluster_radius_km, enable_clustering=not args.disable_clustering)
+        for name, path in paths.items():
+            print(f"{name}: {path}")
+    else:
+        output, parking, healthcare = run_optimizer(county=args.county, state=args.state, trip_legs_csv=args.trip_legs, poi_csv=args.pois, output_csv=args.output, data_dir=args.data_dir, k_min=args.k_min, k_max=args.k_max, coverage_target=args.coverage_target, time_limit_seconds=args.time_limit_seconds, max_distance_pairs=args.max_distance_pairs, cluster_radius_km=args.cluster_radius_km, enable_clustering=not args.disable_clustering)
+        print(f"Parking candidates: {parking}")
+        print(f"Existing healthcare locations: {healthcare}")
+        print(f"Pareto frontier: {output}")
 
 
 if __name__ == "__main__":

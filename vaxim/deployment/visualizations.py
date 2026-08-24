@@ -106,7 +106,9 @@ def generate_pareto_frontier_plot(
     budgets = [int(row["budget"]) for row in solutions]
     radii = [float(row["radius_km"]) for row in solutions]
     selected = [int(row["mobile_van_count"]) for row in solutions]
-    image = Path(output_path) if output_path else frontier.with_name("mobile_van_pareto_frontier.png")
+    # Keep sensitivity-scenario charts separate when their CSVs share an
+    # output directory.  The baseline name remains the documented default.
+    image = Path(output_path) if output_path else frontier.with_suffix(".png")
     image.parent.mkdir(parents=True, exist_ok=True)
     figure, axis = plt.subplots(figsize=(9, 5.5), constrained_layout=True)
     axis.plot(budgets, radii, color="#b42318", marker="o", linewidth=2)

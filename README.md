@@ -355,6 +355,17 @@ For large counties, the optimizer automatically applies greedy activity-location
 clustering only when the estimated activity-to-facility pair count exceeds
 10 million. The default clustering radius is 250 m; adjust it with
 `--max-distance-pairs` and `--cluster-radius-km` when needed.
+Use `--disable-clustering` to preserve original activity locations while
+letting the spatial index handle large inputs; the full pipeline uses this
+mode by default.
+
+The full pipeline also writes sensitivity frontiers for 100% routine-path
+coverage and for the configured coverage target without fixed healthcare
+coverage. `coverage_concentration.csv` reports, for each solution, how many
+serviced activity POIs greedily account for 95% of physically covered clients.
+The full pipeline sets a 30-second CP-SAT limit for each radius test; a
+`FEASIBLE` status is a valid solution that was not proven minimum within that
+limit, while `OPTIMAL` is proven minimum.
 
 ```console
 python -m vaxim.deployment.optimizer \

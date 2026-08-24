@@ -8,9 +8,9 @@ from pathlib import Path
 from vaxim.deployment.optimizer import (
     Location,
     MobileVaccinationOptimizer,
-    OptimizationError,
     build_distance_lookup,
     cluster_activity_locations,
+    coverage_concentration,
     geodesic_distance_km,
     write_frontier_csv,
 )
@@ -49,16 +49,33 @@ class MobileVanOptimizerTests(unittest.TestCase):
         self.assertEqual(assignment["a"], assignment["b"])
         self.assertNotEqual(assignment["a"], assignment["c"])
 
-    def test_refuses_unsafe_matrix_after_clustering(self) -> None:
-        with self.assertRaises(OptimizationError):
-            MobileVaccinationOptimizer(
-                {"one": frozenset({"a"}), "two": frozenset({"b"})},
-                {"a": Location("a", 0, 0), "b": Location("b", 1, 0)},
-                {"west": Location("west", 0, 0), "east": Location("east", 1, 0)},
-                {},
-                max_distance_pairs=1,
-                cluster_radius_km=0.001,
-            )
+    def test_uses_spatial_index_after_clustering_exceeds_limit(self) -> None:
+        optimizer = MobileVaccinationOptimizer(
+            {"one": frozenset({"a"}), "two": frozenset({"b"})},
+            {"a": Location("a", 0, 0), "b": Location("b", 1, 0)},
+            {"west": Location("west", 0, 0), "east": Location("east", 1, 0)},
+            {},
+            max_distance_pairs=1,
+            cluster_radius_km=0.001,
+        )
+        self.assertTrue(optimizer.uses_spatial_index)
+        coverage, healthcare = optimizer.build_coverage_sets(0.01)
+        self.assertEqual(healthcare, set())
+        self.assertEqual(coverage[0], {"one"})
+        self.assertEqual(coverage[1], {"two"})
+
+    def test_can_disable_clustering_for_spatial_index(self) -> None:
+        optimizer = MobileVaccinationOptimizer(
+            {"one": frozenset({"a"}), "two": frozenset({"b"})},
+            {"a": Location("a", 0, 0), "b": Location("b", 1, 0)},
+            {"west": Location("west", 0, 0), "east": Location("east", 1, 0)},
+            {},
+            max_distance_pairs=1,
+            enable_clustering=False,
+        )
+        self.assertTrue(optimizer.uses_spatial_index)
+        self.assertIsNone(optimizer.cluster_radius_km)
+        self.assertEqual(set(optimizer.poi_locations), {"a", "b"})
 
     def test_fixed_healthcare_and_minimum_radius(self) -> None:
         coverage, healthcare = self.optimizer.build_coverage_sets(0.0)
@@ -73,6 +90,9 @@ class MobileVanOptimizerTests(unittest.TestCase):
         result = self.optimizer.find_min_radius(0, coverage_target=1 / 3)
         self.assertEqual(result.radius_km, 0.0)
         self.assertEqual(result.selected_sites, ())
+        concentration = coverage_concentration(result, self.optimizer)
+        self.assertEqual(concentration["covered_clients"], 1)
+        self.assertEqual(concentration["activity_pois_for_95pct_covered_clients"], 1)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             frontier = write_frontier_csv([result], root / "frontier.csv")
