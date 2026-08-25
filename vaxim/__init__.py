@@ -9,6 +9,16 @@ __all__ = [
     "DownloadError",
     "PopulationGenerationError",
     "SyntheticPopulationGenerator",
+    "Depot",
+    "VaccinationStop",
+    "RoutingOptions",
+    "RoutingPlan",
+    "RoutingError",
+    "NoPathError",
+    "RoadGraph",
+    "load_road_graph",
+    "plan_routes",
+    "shortest_path",
 ]
 
 
@@ -25,4 +35,7 @@ def __getattr__(name: str) -> Any:
             "PopulationGenerationError": PopulationGenerationError,
             "SyntheticPopulationGenerator": SyntheticPopulationGenerator,
         }[name]
+    if name in {"Depot", "VaccinationStop", "RoutingOptions", "RoutingPlan", "RoutingError", "NoPathError", "RoadGraph", "load_road_graph", "plan_routes", "shortest_path"}:
+        from . import routing
+        return getattr(routing, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

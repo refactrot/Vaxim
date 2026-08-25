@@ -6,6 +6,7 @@ import csv
 import json
 from pathlib import Path
 
+from vaxim.deployment.demand_estimation import estimate_mobile_van_demand
 from vaxim.deployment.mua_optimizer import optimize_mua_frontier
 from vaxim.deployment.optimizer import DEFAULT_MIN_VAN_SEPARATION_KM, OptimizationError, run_optimizer
 from vaxim.deployment.visualizations import generate_split_fleet_slider_map
@@ -41,12 +42,27 @@ def optimize_split_fleet(*, county: str, state: str, trip_legs_csv: str | Path, 
         optimize_mua_frontier(county=county, state=state, population_csv=population_csv, output_csv=mua_csv, k_min=mua_vans, k_max=mua_vans, coverage_target=mua_coverage_target, data_dir=data_dir, time_limit_seconds=time_limit_seconds, min_van_separation_km=min_van_separation_km, allow_underfilled=mua_infeasibility_policy == "underfill")
     else:
         mua_csv.write_text("allocation_status\nnot allocated for this total-budget split\n", encoding="utf-8")
+    demand_csv = destination / "site_demand_estimates.csv"
+    sampled_population = Path(trip_legs_csv).with_name("weekly_assignment_population_sample.csv")
+    demand_status = "UNAVAILABLE"
+    if sampled_population.is_file():
+        estimate_mobile_van_demand(
+            trip_legs_csv=trip_legs_csv,
+            poi_csv=poi_csv,
+            sampled_population_csv=sampled_population,
+            routine_solution_csv=routine_csv,
+            mua_solution_csv=mua_csv,
+            output_csv=demand_csv,
+        )
+        demand_status = "MODELED_UNCALIBRATED"
+    else:
+        print(f"Skipping site demand estimates: sampled population file not found at {sampled_population}.")
     summary = destination / "fleet_allocation.json"
     mua_result: dict[str, str] = {}
     if mua_vans:
         with mua_csv.open(newline="", encoding="utf-8-sig") as handle:
             mua_result = next(csv.DictReader(handle), {})
-    summary.write_text(json.dumps({"total_van_budget": total_van_budget, "mua_van_fraction": mua_van_fraction, "routine_van_budget": routine_vans, "mua_van_budget": mua_vans, "routine_coverage_target": routine_coverage_target, "mua_home_coverage_target": mua_coverage_target, "min_van_separation_km": min_van_separation_km, "mua_infeasibility_policy": mua_infeasibility_policy, "mua_allocation_status": mua_result.get("allocation_status", "NOT_ALLOCATED"), "mua_requested_van_count": int(mua_result.get("requested_mobile_van_count") or 0), "mua_placed_van_count": int(mua_result.get("mobile_van_count") or 0), "mua_infeasibility_reason": mua_result.get("infeasibility_reason", ""), "routine_solution_csv": routine_csv.name, "mua_solution_csv": mua_csv.name}, indent=2), encoding="utf-8")
+    summary.write_text(json.dumps({"total_van_budget": total_van_budget, "mua_van_fraction": mua_van_fraction, "routine_van_budget": routine_vans, "mua_van_budget": mua_vans, "routine_coverage_target": routine_coverage_target, "mua_home_coverage_target": mua_coverage_target, "min_van_separation_km": min_van_separation_km, "mua_infeasibility_policy": mua_infeasibility_policy, "mua_allocation_status": mua_result.get("allocation_status", "NOT_ALLOCATED"), "mua_requested_van_count": int(mua_result.get("requested_mobile_van_count") or 0), "mua_placed_van_count": int(mua_result.get("mobile_van_count") or 0), "mua_infeasibility_reason": mua_result.get("infeasibility_reason", ""), "demand_estimation_status": demand_status, "site_demand_estimates_csv": demand_csv.name if demand_status != "UNAVAILABLE" else "", "routine_solution_csv": routine_csv.name, "mua_solution_csv": mua_csv.name}, indent=2), encoding="utf-8")
     return {"routine": routine_csv, "mua": mua_csv, "allocation": summary}
 
 

@@ -591,6 +591,120 @@ class DatasetDownloader:
             overwrite=overwrite,
         )
 
+    def download_osm_road_edges(
+        self,
+        *,
+        county: str,
+        state: str,
+        overwrite: bool = False,
+    ) -> Path:
+        """Download every OSM ``highway`` edge intersecting a county bounding box.
+
+        The output is a directed CSV suitable for constructing a road graph.
+        Two directed rows are emitted for ordinary two-way roads; OSM one-way
+        and roundabout tags emit only their legal direction. The bounding box
+        intentionally preserves useful ingress and egress links for routing.
+        """
+
+        if not county.strip():
+            raise ValueError("county must not be empty")
+        state = self._normalize_state(state)
+        safe_name = self._safe_name(f"{county}_{state}")
+        destination = self.web_data_dir / "osm" / f"{safe_name}_road_edges.csv"
+        if self._is_cached(destination, overwrite):
+            return destination
+
+        results = self._query_nominatim(
+            f"{county}, {state}, United States",
+            cache_name=f"{county}_{state}_boundary",
+            overwrite=overwrite,
+        )
+        bounds = self._bounding_box_from_results(results)
+        if bounds is None:
+            raise DownloadError(f"Nominatim returned no usable bounding box for {county}, {state}")
+        south, west, north, east = bounds
+        payload = self._request_overpass_json(
+            "[out:json][timeout:900];"
+            f'way["highway"]({south},{west},{north},{east});'
+            "out body;>;out skel qt;"
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("elements"), list):
+            raise DownloadError("Overpass returned an unexpected road-edge payload")
+
+        nodes: dict[int, tuple[float, float]] = {}
+        ways: list[dict[str, object]] = []
+        for element in payload["elements"]:
+            if not isinstance(element, dict):
+                continue
+            if element.get("type") == "node":
+                try:
+                    node_id = int(element["id"])
+                    latitude, longitude = float(element["lat"]), float(element["lon"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if -90 <= latitude <= 90 and -180 <= longitude <= 180:
+                    nodes[node_id] = (latitude, longitude)
+            elif element.get("type") == "way" and isinstance(element.get("nodes"), list):
+                ways.append(element)
+
+        fields = (
+            "edge_id", "osm_way_id", "from_node_id", "to_node_id",
+            "from_latitude", "from_longitude", "to_latitude", "to_longitude",
+            "length_meters", "highway", "name", "oneway", "maxspeed",
+            "lanes", "surface", "access", "motor_vehicle",
+        )
+        rows: list[dict[str, object]] = []
+        for way in ways:
+            try:
+                way_id = int(way["id"])
+                way_nodes = [int(node_id) for node_id in way["nodes"]]
+            except (KeyError, TypeError, ValueError):
+                continue
+            tags = way.get("tags") if isinstance(way.get("tags"), dict) else {}
+            if len(way_nodes) < 2 or not str(tags.get("highway", "")).strip():
+                continue
+            oneway = str(tags.get("oneway", "")).strip().casefold()
+            if not oneway and str(tags.get("junction", "")).strip().casefold() == "roundabout":
+                oneway = "yes"
+            for position, (first_id, second_id) in enumerate(zip(way_nodes, way_nodes[1:])):
+                first, second = nodes.get(first_id), nodes.get(second_id)
+                if first is None or second is None or not self._edge_intersects_bounds(first, second, bounds):
+                    continue
+                directions = ((second_id, first_id, second, first, "reverse"),) if oneway == "-1" else ((first_id, second_id, first, second, "forward"),)
+                if oneway not in {"yes", "true", "1", "-1"}:
+                    directions = (*directions, (second_id, first_id, second, first, "reverse"))
+                for from_id, to_id, source, target, direction in directions:
+                    rows.append({
+                        "edge_id": f"OSM:way/{way_id}:{position}:{direction}",
+                        "osm_way_id": way_id,
+                        "from_node_id": from_id,
+                        "to_node_id": to_id,
+                        "from_latitude": f"{source[0]:.8f}",
+                        "from_longitude": f"{source[1]:.8f}",
+                        "to_latitude": f"{target[0]:.8f}",
+                        "to_longitude": f"{target[1]:.8f}",
+                        "length_meters": f"{self._haversine_km(source, target) * 1000:.3f}",
+                        "highway": tags.get("highway", ""), "name": tags.get("name", ""),
+                        "oneway": oneway or "no", "maxspeed": tags.get("maxspeed", ""),
+                        "lanes": tags.get("lanes", ""), "surface": tags.get("surface", ""),
+                        "access": tags.get("access", ""), "motor_vehicle": tags.get("motor_vehicle", ""),
+                    })
+        if not rows:
+            raise DownloadError(f"Overpass returned no usable highway edges for {county}, {state}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        partial = destination.with_name(f"{destination.name}.part")
+        try:
+            with partial.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+            partial.replace(destination)
+        except Exception:
+            partial.unlink(missing_ok=True)
+            raise
+        print(f"Road edges: {len(rows):,} directed OSM highway segments in the {county}, {state} bounding box.")
+        return destination
+
     def download_osm_activity_locations(
         self,
         *,
@@ -1474,6 +1588,47 @@ class DatasetDownloader:
         except (TypeError, ValueError):
             return None
         return f"({south},{west},{north},{east})"
+
+    @staticmethod
+    def _bounding_box_from_results(results: list[dict[str, object]]) -> tuple[float, float, float, float] | None:
+        """Return ``(south, west, north, east)`` from the first valid result."""
+
+        for result in results:
+            bbox = result.get("boundingbox")
+            if not isinstance(bbox, list) or len(bbox) != 4:
+                continue
+            try:
+                south, north, west, east = (float(value) for value in bbox)
+            except (TypeError, ValueError):
+                continue
+            if -90 <= south < north <= 90 and -180 <= west < east <= 180:
+                return south, west, north, east
+        return None
+
+    @staticmethod
+    def _edge_intersects_bounds(
+        first: tuple[float, float],
+        second: tuple[float, float],
+        bounds: tuple[float, float, float, float],
+    ) -> bool:
+        """Conservatively retain an OSM segment whose envelope meets a bbox."""
+
+        south, west, north, east = bounds
+        return not (
+            max(first[0], second[0]) < south
+            or min(first[0], second[0]) > north
+            or max(first[1], second[1]) < west
+            or min(first[1], second[1]) > east
+        )
+
+    @staticmethod
+    def _haversine_km(first: tuple[float, float], second: tuple[float, float]) -> float:
+        """Return the great-circle distance between two ``(latitude, longitude)`` points."""
+
+        latitude_a, longitude_a, latitude_b, longitude_b = map(math.radians, (*first, *second))
+        value = math.sin((latitude_b - latitude_a) / 2) ** 2
+        value += math.cos(latitude_a) * math.cos(latitude_b) * math.sin((longitude_b - longitude_a) / 2) ** 2
+        return 2 * 6371.0088 * math.asin(min(1.0, math.sqrt(value)))
 
     def _download_acs_tract_group(
         self,

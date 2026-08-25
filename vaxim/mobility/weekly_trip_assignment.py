@@ -278,6 +278,92 @@ def _population_count(path: str | Path, limit: int | None) -> int:
     return min(total, limit) if limit is not None else total
 
 
+def _sampling_stratum(row: dict[str, str]) -> tuple[str, str, str, str]:
+    """Return a stable, policy-relevant stratum for mobility sampling."""
+
+    return (
+        row.get("tract_geoid", ""),
+        row.get("age_group", ""),
+        row.get("sex", ""),
+        row.get("race_ethnicity", ""),
+    )
+
+
+def vaccine_probability(row: dict[str, str]) -> float:
+    """Return modeled vaccine uptake propensity for an eligible campaign.
+
+    This is a transparent starting propensity, not a clinical prediction or a
+    calibrated forecast. It must be calibrated against local uptake data before
+    being presented as an expected number of vaccinations.
+    """
+
+    score = -0.35
+    text = lambda field: (row.get(field) or "").strip().lower()
+    if text("vaccinated") in {"1", "true", "yes"}:
+        score += 0.80
+    if text("health_insured") in {"1", "true", "yes"}:
+        score += 0.35
+    score += {
+        "18-29": -0.20, "30-49": 0.0, "50-64": 0.25,
+        "65_plus": 0.45, "65+": 0.45,
+    }.get(text("age_group"), 0.0)
+    if text("household_income") in {"under_50000", "under_50k", "less_than_50000"}:
+        score -= 0.15
+    safety = text("survey_COV35")
+    if "very safe" in safety:
+        score += 0.45
+    elif "somewhat safe" in safety:
+        score += 0.20
+    elif "not too confident" in safety:
+        score -= 0.30
+    elif "not at all" in safety or "very unsafe" in safety:
+        score -= 0.60
+    probability = 1 / (1 + math.exp(-score))
+    return round(min(0.98, max(0.02, probability)), 6)
+
+
+def stratified_population_sample(path: str | Path, sample_size: int | None, *, seed: int) -> list[dict[str, str | float]]:
+    """Randomly sample agents and attach inverse-probability demand weights.
+
+    Sampling preserves tract, age, sex, and race/ethnicity composition. The
+    selected ``population_weight`` values sum to the full synthetic population.
+    """
+
+    with Path(path).open(newline="", encoding="utf-8") as handle:
+        population = list(csv.DictReader(handle))
+    if not population:
+        raise ValueError(f"Synthetic population {path} contains no agents")
+    target = len(population) if sample_size is None else min(len(population), max(1, sample_size))
+    strata: dict[tuple[str, str, str, str], list[dict[str, str]]] = defaultdict(list)
+    for row in population:
+        strata[_sampling_stratum(row)].append(row)
+    allocations = {key: 1 if target >= len(strata) else 0 for key in strata}
+    remaining = target - sum(allocations.values())
+    while remaining > 0:
+        eligible = [key for key in strata if allocations[key] < len(strata[key])]
+        if not eligible:
+            raise ValueError("Unable to allocate the requested stratified sample")
+        key = max(
+            eligible,
+            key=lambda value: (
+                target * len(strata[value]) / len(population) - allocations[value],
+                len(strata[value]), value,
+            ),
+        )
+        allocations[key] += 1
+        remaining -= 1
+    rng = random.Random(seed)
+    selected: list[dict[str, str | float]] = []
+    for key in sorted(strata):
+        rows, count = strata[key], allocations[key]
+        if not count:
+            continue
+        weight = len(rows) / count
+        for row in rng.sample(rows, count):
+            selected.append({**row, "population_weight": weight, "vaccine_probability": vaccine_probability(row)})
+    return sorted(selected, key=lambda row: str(row.get("agent_id", "")))
+
+
 def _print_assignment_progress(current: int, total: int) -> None:
     width = 30
     fraction = current / total if total else 1.0
@@ -290,21 +376,27 @@ def assign_weekly_trip_chains(population_path: str | Path, poi_path: str | Path,
     """Write seven NHTS-donor days and real-POI legs for each existing agent."""
     pois = {category: PoiIndex.build(values) for category, values in read_pois(poi_path).items()}
     pools = load_nhts_donor_days(person_path, trip_path, cbsa)
-    total_agents = _population_count(population_path, population_limit)
+    sampled_population = stratified_population_sample(population_path, population_limit, seed=seed)
+    total_agents = len(sampled_population)
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    paths = {"legs": output / "weekly_trip_legs.csv", "visits": output / "weekly_visits.csv", "chains": output / "weekly_trip_chains.csv", "anchors": output / "weekly_anchor_assignments.csv", "summary": output / "weekly_assignment_summary.json"}
+    paths = {"legs": output / "weekly_trip_legs.csv", "visits": output / "weekly_visits.csv", "chains": output / "weekly_trip_chains.csv", "anchors": output / "weekly_anchor_assignments.csv", "sample": output / "weekly_assignment_population_sample.csv", "summary": output / "weekly_assignment_summary.json"}
+    with paths["sample"].open("w", newline="", encoding="utf-8") as sample_handle:
+        sample_writer = csv.DictWriter(sample_handle, fieldnames=tuple(sampled_population[0]))
+        sample_writer.writeheader(); sample_writer.writerows(sampled_population)
     with paths["legs"].open("w", newline="", encoding="utf-8") as leg_handle, paths["visits"].open("w", newline="", encoding="utf-8") as visit_handle, paths["chains"].open("w", newline="", encoding="utf-8") as chain_handle, paths["anchors"].open("w", newline="", encoding="utf-8") as anchor_handle:
-        leg_writer = csv.DictWriter(leg_handle, fieldnames=("agent_id", "day_index", "day_type", "trip_number", "donor_id", "origin_poi_id", "destination_poi_id", "origin_category", "destination_category", "departure_minute", "arrival_minute", "distance_km", "estimated_travel_minutes"))
-        visit_writer = csv.DictWriter(visit_handle, fieldnames=("agent_id", "day_index", "day_type", "visit_number", "donor_id", "poi_id", "category", "arrival_minute", "departure_minute", "duration_minutes"))
-        chain_writer = csv.DictWriter(chain_handle, fieldnames=("agent_id", "day_index", "day_type", "donor_id", "trip_count", "complete_chain"))
-        anchor_writer = csv.DictWriter(anchor_handle, fieldnames=("agent_id", "anchor_category", "poi_id", "longitude", "latitude", "name", "population_work_id", "assignment_method"))
+        agent_fields = ("population_weight", "vaccine_probability")
+        leg_writer = csv.DictWriter(leg_handle, fieldnames=("agent_id", *agent_fields, "day_index", "day_type", "trip_number", "donor_id", "origin_poi_id", "destination_poi_id", "origin_category", "destination_category", "departure_minute", "arrival_minute", "distance_km", "estimated_travel_minutes"))
+        visit_writer = csv.DictWriter(visit_handle, fieldnames=("agent_id", *agent_fields, "day_index", "day_type", "visit_number", "donor_id", "poi_id", "category", "arrival_minute", "departure_minute", "duration_minutes"))
+        chain_writer = csv.DictWriter(chain_handle, fieldnames=("agent_id", *agent_fields, "day_index", "day_type", "donor_id", "trip_count", "complete_chain"))
+        anchor_writer = csv.DictWriter(anchor_handle, fieldnames=("agent_id", *agent_fields, "anchor_category", "poi_id", "longitude", "latitude", "name", "population_work_id", "assignment_method"))
         leg_writer.writeheader(); visit_writer.writeheader(); chain_writer.writeheader(); anchor_writer.writeheader()
         agent_count = leg_count = 0
         _print_assignment_progress(0, total_agents)
-        for row in _population_rows(population_path, population_limit):
+        for row in sampled_population:
             agent_count += 1
             agent_id = row["agent_id"]
+            agent_values = {"population_weight": row["population_weight"], "vaccine_probability": row["vaccine_probability"]}
             home = Poi(f"home:{row.get('home_id', agent_id)}", "home", _number(row.get("home_longitude")), _number(row.get("home_latitude")), "", 1)
             role = _agent_role(row.get("role", ""))
             rng = random.Random(f"{seed}:{agent_id}")
@@ -312,7 +404,7 @@ def assign_weekly_trip_chains(population_path: str | Path, poi_path: str | Path,
             for category in (("workplace",) if role == "worker" else ("schools",) if role == "student" else ("workplace", "schools") if role == "student_worker" else ()):
                 anchors[category] = _choose_poi(home, pois[category], 8.0, rng, candidate_count)
                 anchor = anchors[category]
-                anchor_writer.writerow({"agent_id": agent_id, "anchor_category": category, "poi_id": anchor.poi_id, "longitude": anchor.longitude, "latitude": anchor.latitude, "name": anchor.name, "population_work_id": row.get("work_id", ""), "assignment_method": "gravity_from_home"})
+                anchor_writer.writerow({"agent_id": agent_id, **agent_values, "anchor_category": category, "poi_id": anchor.poi_id, "longitude": anchor.longitude, "latitude": anchor.latitude, "name": anchor.name, "population_work_id": row.get("work_id", ""), "assignment_method": "gravity_from_home"})
             for day_index, day_type in enumerate(("weekday", "weekday", "weekday", "weekday", "weekday", "weekend", "weekend")):
                 # A role can appear in the NHTS extract only on the opposite
                 # day type; an empty specific pool must fall back as well.
@@ -330,16 +422,16 @@ def assign_weekly_trip_chains(population_path: str | Path, poi_path: str | Path,
                     else:
                         destination = _choose_poi(current, pois[destination_category], leg.distance_miles, rng, candidate_count)
                     distance_km = _haversine_km(current.longitude, current.latitude, destination.longitude, destination.latitude)
-                    leg_writer.writerow({"agent_id": agent_id, "day_index": day_index, "day_type": day_type, "trip_number": trip_number, "donor_id": donor.donor_id, "origin_poi_id": current.poi_id, "destination_poi_id": destination.poi_id, "origin_category": current.category, "destination_category": destination.category, "departure_minute": leg.departure_minute, "arrival_minute": leg.arrival_minute, "distance_km": round(distance_km, 4), "estimated_travel_minutes": round(distance_km / 35 * 60, 2)})
+                    leg_writer.writerow({"agent_id": agent_id, **agent_values, "day_index": day_index, "day_type": day_type, "trip_number": trip_number, "donor_id": donor.donor_id, "origin_poi_id": current.poi_id, "destination_poi_id": destination.poi_id, "origin_category": current.category, "destination_category": destination.category, "departure_minute": leg.departure_minute, "arrival_minute": leg.arrival_minute, "distance_km": round(distance_km, 4), "estimated_travel_minutes": round(distance_km / 35 * 60, 2)})
                     next_departure = donor.legs[trip_number].departure_minute if trip_number < len(donor.legs) else 1440
                     departure = max(leg.arrival_minute, next_departure)
-                    visit_writer.writerow({"agent_id": agent_id, "day_index": day_index, "day_type": day_type, "visit_number": trip_number, "donor_id": donor.donor_id, "poi_id": destination.poi_id, "category": destination_category, "arrival_minute": leg.arrival_minute, "departure_minute": departure, "duration_minutes": departure - leg.arrival_minute})
+                    visit_writer.writerow({"agent_id": agent_id, **agent_values, "day_index": day_index, "day_type": day_type, "visit_number": trip_number, "donor_id": donor.donor_id, "poi_id": destination.poi_id, "category": destination_category, "arrival_minute": leg.arrival_minute, "departure_minute": departure, "duration_minutes": departure - leg.arrival_minute})
                     current = destination; categories.append(destination_category); leg_count += 1
-                chain_writer.writerow({"agent_id": agent_id, "day_index": day_index, "day_type": day_type, "donor_id": donor.donor_id, "trip_count": len(donor.legs), "complete_chain": "->".join(categories)})
+                chain_writer.writerow({"agent_id": agent_id, **agent_values, "day_index": day_index, "day_type": day_type, "donor_id": donor.donor_id, "trip_count": len(donor.legs), "complete_chain": "->".join(categories)})
             if agent_count % 1_000 == 0 or agent_count == total_agents:
                 _print_assignment_progress(agent_count, total_agents)
         print()
-    paths["summary"].write_text(json.dumps({"agents": agent_count, "days": agent_count * 7, "trip_legs": leg_count, "method": "weighted NHTS donor-day assignment with gravity POI pairing; no calibration"}, indent=2), encoding="utf-8")
+    paths["summary"].write_text(json.dumps({"agents": agent_count, "represented_population": sum(float(row["population_weight"]) for row in sampled_population), "days": agent_count * 7, "trip_legs": leg_count, "sampling": "random stratified sample by tract, age group, sex, and race/ethnicity with inverse-probability weights", "vaccine_probability": "modeled uptake propensity; not calibrated demand", "method": "weighted NHTS donor-day assignment with gravity POI pairing; no calibration"}, indent=2), encoding="utf-8")
     return paths
 
 

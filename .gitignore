@@ -6,6 +6,8 @@ data/validation/*
 __pycache__/
 tests/*
 !tests/test_mobile_van_optimizer.py
+!tests/test_routing.py
+!tests/test_data_downloader.py
 .venv/
 .vaxim/
 output/

@@ -52,6 +52,41 @@ print(reply)
 run, reply = chatbot.continue_run(run.run_id, "Use a 30-day horizon.")
 ```
 
+## Operational vehicle routing
+
+`vaxim.routing` turns operator-approved stops into a dated van schedule. It is
+separate from the county-scale placement optimizer: every supplied stop is
+scheduled once in the requested horizon, or is returned with an explicit reason
+when it cannot fit. Vans return to a provided depot to reload between trips.
+
+```python
+from vaxim.routing import Depot, RoutingOptions, VaccinationStop, plan_routes
+
+plan = plan_routes(
+    "2026-09-01", 14, 3,
+    [Depot("hospital-a", 47.61, -122.34)],
+    [VaccinationStop("library", 47.60, -122.31, doses_required=75, service_minutes=120)],
+    RoutingOptions(van_dose_capacity=100, daily_route_minutes=480),
+    travel_minutes={"hospital-a|library": 12, "library|hospital-a": 12},
+)
+```
+
+Use directed ``"from|to"`` (or ``(from, to)``) minute entries for road-routing
+data. Missing entries fall back to a clearly labelled Haversine/speed estimate.
+The OR-Tools result is a fast best-feasible schedule, not a proof of global
+optimality.
+
+To obtain an auditable local road graph, use
+`DatasetDownloader("data").download_osm_road_edges(county="King County", state="WA")`.
+It caches directed OSM `highway` edges for the county's Nominatim bounding box;
+these edge geometries still need a road-router or speed model to become a
+travel-time matrix.
+
+For a graph path between two ``(latitude, longitude)`` points, call
+`shortest_path(edges_csv, start_latlon, end_latlon)` from `vaxim.routing`.
+It snaps both coordinates to the nearest graph nodes and returns the ordered
+directed OSM node IDs using A* with `length_meters` as cost.
+
 ## Mobile vaccination campaign inventory
 
 `DatasetDownloader` is the single API-backed acquisition module. It caches ACS,

@@ -8,6 +8,7 @@ from pathlib import Path
 from vaxim.deployment.optimizer import (
     Location,
     MobileVaccinationOptimizer,
+    OptimizationResult,
     OptimizationError,
     build_distance_lookup,
     cluster_activity_locations,
@@ -196,6 +197,23 @@ class MobileVanOptimizerTests(unittest.TestCase):
         self.assertEqual(caught.exception.maximum_feasible_vans, 1)
         self.assertEqual(caught.exception.reason, "INSUFFICIENT_MUA_PARKING_MATCHES")
         self.assertEqual(caught.exception.feasible_sites[0].location_id, "only-site")
+
+    def test_local_coverage_refinement_uses_spare_vans_in_new_activity_areas(self) -> None:
+        optimizer = MobileVaccinationOptimizer(
+            {"west-client": frozenset({"west-poi"}), "east-client": frozenset({"east-poi"})},
+            {"west-poi": Location("west-poi", 0, 0), "east-poi": Location("east-poi", 0.1, 0)},
+            {"west-site": Location("west-site", 0, 0), "east-site": Location("east-site", 0.1, 0)},
+            {},
+        )
+        base = optimizer.solve_set_cover(0.01, coverage_target=0.5)
+        two_van_budget = OptimizationResult(
+            2, base.radius_km, base.selected_sites, base.covered_clients,
+            base.target_clients, base.healthcare_covered_clients, base.total_clients,
+            base.solver_status,
+        )
+        refined = optimizer._refine_for_local_coverage(two_van_budget, 0.5, None)
+        self.assertEqual({site.location_id for site in refined.selected_sites}, {"west-site", "east-site"})
+        self.assertTrue(refined.solver_status.endswith("_LOCAL_EQUITY"))
 
     def test_partial_coverage_and_csv_map_export(self) -> None:
         result = self.optimizer.find_min_radius(0, coverage_target=1 / 3)

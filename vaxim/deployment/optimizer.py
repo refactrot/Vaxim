@@ -25,6 +25,9 @@ DEFAULT_CLUSTER_RADIUS_KM = 0.25
 DEFAULT_HEALTHCARE_EXCLUSION_KM = 1.0
 DEFAULT_MIN_VAN_SEPARATION_KM = 0.0
 RADIUS_SEARCH_TOLERANCE_KM = 0.001
+# Fixed internal geography for the routine-equity refinement.  This is not a
+# user-facing tuning parameter: it provides a stable definition of "local".
+LOCAL_EQUITY_CELL_KM = 5.0
 
 
 class OptimizationError(RuntimeError):
@@ -577,6 +580,140 @@ class MobileVaccinationOptimizer:
             print(f"Set-cover status: {status_name}; {len(selected)} mobile vans cover {covered_clients:,}/{total_clients:,} clients ({len(healthcare_covered):,} via existing healthcare).")
         return result
 
+    def _refine_for_local_coverage(self, result: OptimizationResult, coverage_target: float, time_limit_seconds: int | None) -> OptimizationResult:
+        """Use spare fleet capacity to improve geographically local POI access.
+
+        The primary search has already fixed the smallest radius that meets
+        countywide client coverage.  This second model preserves that result's
+        radius and coverage target, then maximizes the number of 5 km activity
+        cells reached by a facility before maximizing activity demand reached.
+        It is deliberately an objective, rather than another feasibility rule.
+        """
+
+        if result.budget <= len(result.selected_sites):
+            return result
+        try:
+            from ortools.sat.python import cp_model
+        except ImportError as exc:  # pragma: no cover - environment dependent
+            raise OptimizationError("OR-Tools is required; install requirements.txt") from exc
+
+        client_sets, healthcare_covered = self.build_coverage_sets(result.radius_km)
+        activity_demand: dict[str, int] = defaultdict(int)
+        for activity_ids in self.client_activities.values():
+            for activity_id in activity_ids:
+                activity_demand[activity_id] += 1
+        active_activity_ids = tuple(activity_demand)
+        if not active_activity_ids:
+            return result
+
+        local_sets = [set() for _site in self.parking_sites]
+        healthcare_local: set[str] = set()
+        if self.uses_spatial_index:
+            assert self.parking_index is not None and self.healthcare_index is not None
+            for activity_id in active_activity_ids:
+                location = self.poi_locations[activity_id]
+                for site_index in self.parking_index.query_indices(location, result.radius_km):
+                    local_sets[site_index].add(activity_id)
+                if self.healthcare_index.query_indices(location, result.radius_km):
+                    healthcare_local.add(activity_id)
+        else:
+            for activity_id in active_activity_ids:
+                for site_index, distance in enumerate(self.parking_distances[activity_id]):
+                    if distance <= result.radius_km + 1e-9:
+                        local_sets[site_index].add(activity_id)
+                if any(distance <= result.radius_km + 1e-9 for distance in self.healthcare_distances[activity_id]):
+                    healthcare_local.add(activity_id)
+
+        candidate_specs = [
+            (site_index, client_sets[site_index] - healthcare_covered, local_sets[site_index])
+            for site_index in range(len(self.parking_sites))
+            if client_sets[site_index] - healthcare_covered or local_sets[site_index]
+        ]
+        if not candidate_specs:
+            return result
+        model = cp_model.CpModel()
+        sites = [model.NewBoolVar(f"equity_site_{index}") for index in range(len(candidate_specs))]
+        model.Add(sum(sites) <= result.budget)
+        if self.min_van_separation_km > 0:
+            for right, (right_site_index, _right_clients, _right_local) in enumerate(candidate_specs):
+                right_site = self.parking_sites[right_site_index]
+                for left, (left_site_index, _left_clients, _left_local) in enumerate(candidate_specs[:right]):
+                    left_site = self.parking_sites[left_site_index]
+                    if geodesic_distance_km(
+                        left_site.longitude, left_site.latitude,
+                        right_site.longitude, right_site.latitude,
+                    ) < self.min_van_separation_km - 1e-9:
+                        model.Add(sites[left] + sites[right] <= 1)
+
+        by_client: dict[str, list[int]] = defaultdict(list)
+        by_activity: dict[str, list[int]] = defaultdict(list)
+        for model_index, (_site_index, covered_clients, covered_activities) in enumerate(candidate_specs):
+            for client_id in covered_clients:
+                by_client[client_id].append(model_index)
+            for activity_id in covered_activities:
+                by_activity[activity_id].append(model_index)
+        covered_clients = {client_id: model.NewBoolVar(f"equity_client_{client_id}") for client_id in self.client_ids if client_id not in healthcare_covered}
+        for client_id, variable in covered_clients.items():
+            choices = by_client.get(client_id, [])
+            if choices:
+                model.Add(variable <= sum(sites[index] for index in choices))
+            else:
+                model.Add(variable == 0)
+        model.Add(len(healthcare_covered) + sum(covered_clients.values()) >= math.ceil(len(self.client_ids) * coverage_target))
+
+        cell_for_activity: dict[str, tuple[int, int]] = {}
+        reference_latitude = sum(self.poi_locations[activity_id].latitude for activity_id in active_activity_ids) / len(active_activity_ids)
+        latitude_step = LOCAL_EQUITY_CELL_KM / 111.32
+        longitude_step = LOCAL_EQUITY_CELL_KM / max(111.32 * math.cos(math.radians(reference_latitude)), 1e-6)
+        for activity_id in active_activity_ids:
+            location = self.poi_locations[activity_id]
+            cell_for_activity[activity_id] = (math.floor(location.latitude / latitude_step), math.floor(location.longitude / longitude_step))
+        activities_by_cell: dict[tuple[int, int], list[str]] = defaultdict(list)
+        for activity_id, cell in cell_for_activity.items():
+            activities_by_cell[cell].append(activity_id)
+
+        local_covered: dict[str, object] = {}
+        for activity_id in active_activity_ids:
+            if activity_id in healthcare_local:
+                continue
+            variable = model.NewBoolVar(f"equity_activity_{activity_id}")
+            choices = by_activity.get(activity_id, [])
+            if choices:
+                model.Add(variable <= sum(sites[index] for index in choices))
+            else:
+                model.Add(variable == 0)
+            local_covered[activity_id] = variable
+        served_cells = []
+        for cell, activity_ids in activities_by_cell.items():
+            if any(activity_id in healthcare_local for activity_id in activity_ids):
+                continue
+            choices = [local_covered[activity_id] for activity_id in activity_ids if activity_id in local_covered]
+            if not choices:
+                continue
+            variable = model.NewBoolVar(f"equity_cell_{cell[0]}_{cell[1]}")
+            model.Add(variable <= sum(choices))
+            served_cells.append(variable)
+        total_activity_demand = sum(activity_demand.values())
+        # One newly reached local cell outweighs all additional activity demand
+        # in already reached cells, avoiding another high-level tradeoff knob.
+        model.Maximize((total_activity_demand + 1) * sum(served_cells) + sum(activity_demand[activity_id] * variable for activity_id, variable in local_covered.items()))
+        solver = cp_model.CpSolver()
+        if time_limit_seconds:
+            solver.parameters.max_time_in_seconds = time_limit_seconds
+        solver.parameters.num_search_workers = 1
+        status = solver.Solve(model)
+        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            return result
+        selected_indexes = [site_index for model_index, (site_index, _clients, _activities) in enumerate(candidate_specs) if solver.Value(sites[model_index])]
+        selected_sites = tuple(self.parking_sites[site_index] for site_index in selected_indexes)
+        actually_covered = set(healthcare_covered)
+        for site_index in selected_indexes:
+            actually_covered.update(client_sets[site_index])
+        refined = OptimizationResult(result.budget, result.radius_km, selected_sites, len(actually_covered), result.target_clients, len(healthcare_covered), result.total_clients, f"{solver.StatusName(status)}_LOCAL_EQUITY")
+        if self.verbose:
+            print(f"Budget {result.budget}: local-coverage refinement selected {len(selected_sites)} vans across {len(served_cells):,} candidate activity cells.")
+        return refined
+
     def find_min_radius(self, budget: int, coverage_target: float = 1.0, time_limit_seconds: int | None = None) -> OptimizationResult:
         """Binary-search the smallest distance threshold feasible within ``budget`` vans."""
 
@@ -605,6 +742,7 @@ class MobileVaccinationOptimizer:
         if best is None:
             raise OptimizationError(f"No solution meets the coverage target with {budget} mobile vans")
         result = OptimizationResult(budget, best.radius_km, best.selected_sites, best.covered_clients, best.target_clients, best.healthcare_covered_clients, best.total_clients, best.solver_status)
+        result = self._refine_for_local_coverage(result, coverage_target, time_limit_seconds)
         if self.verbose:
             print(f"Budget {budget} complete: minimum radius {result.radius_km:.6f} km using {len(result.selected_sites)} mobile vans.")
         return result
@@ -642,6 +780,7 @@ class MobileVaccinationOptimizer:
         if best.budget > budget:
             raise OptimizationError(f"No spatial-index solution meets the coverage target with {budget} mobile vans")
         result = OptimizationResult(budget, best.radius_km, best.selected_sites, best.covered_clients, best.target_clients, best.healthcare_covered_clients, best.total_clients, best.solver_status)
+        result = self._refine_for_local_coverage(result, coverage_target, time_limit_seconds)
         if self.verbose:
             print(f"Budget {budget} complete: approximately minimal radius {result.radius_km:.6f} km using {len(result.selected_sites)} mobile vans.")
         return result
