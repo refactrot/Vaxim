@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import csv
 import heapq
+import json
 import math
 from array import array
 from collections import defaultdict
@@ -21,6 +22,8 @@ EARTH_RADIUS_KM = 6371.0088
 _COORDINATE_FIELDS = ("longitude", "latitude")
 DEFAULT_MAX_DISTANCE_PAIRS = 10_000_000
 DEFAULT_CLUSTER_RADIUS_KM = 0.25
+DEFAULT_HEALTHCARE_EXCLUSION_KM = 1.0
+DEFAULT_MIN_VAN_SEPARATION_KM = 0.0
 RADIUS_SEARCH_TOLERANCE_KM = 0.001
 
 
@@ -122,9 +125,45 @@ def load_parking_locations(path: str | Path) -> dict[str, Location]:
     return _read_locations(path, id_field="source_id", label="parking")
 
 
-def load_healthcare_locations(path: str | Path) -> dict[str, Location]:
-    """Load existing OSM healthcare facilities keyed by ``source_id``."""
-    return _read_locations(path, id_field="source_id", label="healthcare", allow_empty=True)
+def load_healthcare_locations(
+    path: str | Path,
+    *,
+    include_limited_access: bool = False,
+) -> dict[str, Location]:
+    """Load healthcare, optionally retaining school-based limited-access sites."""
+
+    locations = _read_locations(path, id_field="source_id", label="healthcare", allow_empty=True)
+    if include_limited_access:
+        return locations
+    return {
+        location_id: location
+        for location_id, location in locations.items()
+        if (location.metadata or {}).get("general_public", "true").casefold() != "false"
+    }
+
+
+def exclude_parking_near_healthcare(
+    parking_sites: Mapping[str, Location],
+    healthcare_sites: Mapping[str, Location],
+    *,
+    exclusion_km: float = DEFAULT_HEALTHCARE_EXCLUSION_KM,
+) -> dict[str, Location]:
+    """Retain parking candidates outside the existing-healthcare buffer."""
+
+    if exclusion_km < 0:
+        raise ValueError("exclusion_km must be non-negative")
+    if not healthcare_sites or exclusion_km == 0:
+        return dict(parking_sites)
+    healthcare = tuple(healthcare_sites.values())
+    return {
+        site_id: site
+        for site_id, site in parking_sites.items()
+        if all(
+            geodesic_distance_km(site.longitude, site.latitude, facility.longitude, facility.latitude)
+            > exclusion_km + 1e-9
+            for facility in healthcare
+        )
+    }
 
 
 def load_client_activity_locations(trip_legs_csv: str | Path, poi_locations: Mapping[str, Location]) -> dict[str, frozenset[str]]:
@@ -155,6 +194,53 @@ def load_client_activity_locations(trip_legs_csv: str | Path, poi_locations: Map
     if not result:
         raise OptimizationError("No trip-leg POI IDs matched the supplied POI catalog")
     return result
+
+
+def _point_in_ring(longitude: float, latitude: float, ring: list[object]) -> bool:
+    inside = False
+    for left, right in zip(ring, ring[1:] + ring[:1]):
+        try:
+            x1, y1 = float(left[0]), float(left[1]); x2, y2 = float(right[0]), float(right[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if (y1 > latitude) != (y2 > latitude) and longitude < (x2 - x1) * (latitude - y1) / (y2 - y1) + x1:
+            inside = not inside
+    return inside
+
+
+def _point_in_geojson(longitude: float, latitude: float, geometry: object) -> bool:
+    if not isinstance(geometry, dict): return False
+    coordinates = geometry.get("coordinates")
+    polygons = [coordinates] if geometry.get("type") == "Polygon" else coordinates if geometry.get("type") == "MultiPolygon" else []
+    for polygon in polygons or []:
+        if isinstance(polygon, list) and polygon and _point_in_ring(longitude, latitude, polygon[0]) and not any(_point_in_ring(longitude, latitude, hole) for hole in polygon[1:]):
+            return True
+    return False
+
+
+def load_mua_resident_homes(population_csv: str | Path, mua_geojson: str | Path, client_ids: Iterable[str], *, progress_label: str | None = None) -> dict[str, Location]:
+    """Return optimizer clients whose synthetic homes fall in an HRSA MUA/P polygon."""
+    with Path(mua_geojson).open(encoding="utf-8") as handle:
+        features = json.load(handle).get("features", [])
+    geometries = [feature.get("geometry") for feature in features if isinstance(feature, dict)]
+    wanted, homes = set(client_ids), {}
+    with Path(population_csv).open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        required = {"agent_id", "home_longitude", "home_latitude"}
+        if missing := required - set(reader.fieldnames or ()):
+            raise OptimizationError(f"Population CSV is missing columns: {', '.join(sorted(missing))}")
+        last, processed = -1, 0
+        for row in reader:
+            client = (row.get("agent_id") or "").strip()
+            if client not in wanted: continue
+            processed += 1
+            try: longitude, latitude = float(row["home_longitude"]), float(row["home_latitude"])
+            except (TypeError, ValueError): continue
+            if any(_point_in_geojson(longitude, latitude, geometry) for geometry in geometries):
+                homes[client] = Location(f"home:{client}", longitude, latitude)
+            if progress_label:
+                last = _print_progress(progress_label, processed, len(wanted), last=last)
+    return homes
 
 
 def _print_progress(label: str, current: int, total: int, *, last: int = -1) -> int:
@@ -295,12 +381,15 @@ class SpatialFacilityIndex:
 class MobileVaccinationOptimizer:
     """Cached ClientCover model for one county's mobility and facility data."""
 
-    def __init__(self, client_activities: Mapping[str, frozenset[str]], poi_locations: Mapping[str, Location], parking_sites: Mapping[str, Location], healthcare_sites: Mapping[str, Location], *, verbose: bool = False, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM, enable_clustering: bool = True):
+    def __init__(self, client_activities: Mapping[str, frozenset[str]], poi_locations: Mapping[str, Location], parking_sites: Mapping[str, Location], healthcare_sites: Mapping[str, Location], *, verbose: bool = False, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM, enable_clustering: bool = True, min_van_separation_km: float = DEFAULT_MIN_VAN_SEPARATION_KM):
         if not parking_sites:
             raise OptimizationError("At least one candidate parking location is required")
         self.verbose = verbose
         if max_distance_pairs < 1:
             raise ValueError("max_distance_pairs must be at least 1")
+        if min_van_separation_km < 0:
+            raise ValueError("min_van_separation_km must be non-negative")
+        self.min_van_separation_km = min_van_separation_km
         self.client_activities = dict(client_activities)
         self.client_ids = tuple(sorted(client_activities))
         self.poi_locations = {poi_id: poi_locations[poi_id] for pois in client_activities.values() for poi_id in pois}
@@ -347,10 +436,21 @@ class MobileVaccinationOptimizer:
                 print(f"Prepared {len(self.dist_list):,} unique radius thresholds.")
 
     @classmethod
-    def from_csv(cls, trip_legs_csv: str | Path, poi_csv: str | Path, parking_csv: str | Path, healthcare_csv: str | Path, *, verbose: bool = False, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM, enable_clustering: bool = True, use_existing_healthcare: bool = True) -> "MobileVaccinationOptimizer":
+    def from_csv(cls, trip_legs_csv: str | Path, poi_csv: str | Path, parking_csv: str | Path, healthcare_csv: str | Path, *, verbose: bool = False, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM, enable_clustering: bool = True, use_existing_healthcare: bool = True, min_van_separation_km: float = DEFAULT_MIN_VAN_SEPARATION_KM) -> "MobileVaccinationOptimizer":
         pois = load_poi_locations(poi_csv)
         healthcare = load_healthcare_locations(healthcare_csv) if use_existing_healthcare else {}
-        return cls(load_client_activity_locations(trip_legs_csv, pois), pois, load_parking_locations(parking_csv), healthcare, verbose=verbose, max_distance_pairs=max_distance_pairs, cluster_radius_km=cluster_radius_km, enable_clustering=enable_clustering)
+        parking = load_parking_locations(parking_csv)
+        if use_existing_healthcare:
+            filtered_parking = exclude_parking_near_healthcare(parking, healthcare)
+            if verbose:
+                print(
+                    f"Excluded {len(parking) - len(filtered_parking):,}/{len(parking):,} parking candidates "
+                    f"within {DEFAULT_HEALTHCARE_EXCLUSION_KM:g} km of existing healthcare."
+                )
+            parking = filtered_parking
+        if not parking:
+            raise OptimizationError("No parking candidates remain after excluding sites near existing healthcare")
+        return cls(load_client_activity_locations(trip_legs_csv, pois), pois, parking, healthcare, verbose=verbose, max_distance_pairs=max_distance_pairs, cluster_radius_km=cluster_radius_km, enable_clustering=enable_clustering, min_van_separation_km=min_van_separation_km)
 
     def build_coverage_sets(self, radius_km: float) -> tuple[list[set[str]], set[str]]:
         """Return client sets covered by each parking site and fixed healthcare."""
@@ -418,7 +518,9 @@ class MobileVaccinationOptimizer:
             for site_index, covered in enumerate(coverage_sets)
             if covered - healthcare_covered
         ]
-        if len(candidate_specs) <= 2_000:
+        # With a separation rule, a dominated candidate can be the only one
+        # far enough from another selected site. Retain all nonempty options.
+        if self.min_van_separation_km == 0 and len(candidate_specs) <= 2_000:
             retained: list[tuple[int, set[str]]] = []
             for site_index, covered in sorted(candidate_specs, key=lambda item: len(item[1]), reverse=True):
                 if any(covered <= retained_covered for _retained_index, retained_covered in retained):
@@ -433,6 +535,20 @@ class MobileVaccinationOptimizer:
                 by_client[client_id].append(model_index)
         model = cp_model.CpModel()
         sites = [model.NewBoolVar(f"site_{index}") for index in range(len(candidate_specs))]
+        if self.min_van_separation_km > 0:
+            conflict_count = 0
+            for right, (right_site_index, _right_covered) in enumerate(candidate_specs):
+                right_site = self.parking_sites[right_site_index]
+                for left, (left_site_index, _left_covered) in enumerate(candidate_specs[:right]):
+                    left_site = self.parking_sites[left_site_index]
+                    if geodesic_distance_km(
+                        left_site.longitude, left_site.latitude,
+                        right_site.longitude, right_site.latitude,
+                    ) < self.min_van_separation_km - 1e-9:
+                        model.Add(sites[left] + sites[right] <= 1)
+                        conflict_count += 1
+            if self.verbose:
+                print(f"Applied {conflict_count:,} candidate conflicts for {self.min_van_separation_km:g} km minimum van separation.")
         covered = {client_id: model.NewBoolVar(f"covered_{client_id}") for client_id in uncovered_ids}
         for client_id in uncovered_ids:
             choices = by_client.get(client_id, [])
@@ -627,7 +743,7 @@ def write_coverage_concentration_csv(scenarios: Iterable[tuple[str, MobileVaccin
     return destination
 
 
-def run_optimizer(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv: str | Path, output_csv: str | Path, data_dir: str | Path = "data", k_min: int = 1, k_max: int = 10, coverage_target: float = 1.0, time_limit_seconds: int | None = None, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM, enable_clustering: bool = True) -> tuple[Path, Path, Path]:
+def run_optimizer(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv: str | Path, output_csv: str | Path, data_dir: str | Path = "data", k_min: int = 1, k_max: int = 10, coverage_target: float = 1.0, time_limit_seconds: int | None = None, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM, enable_clustering: bool = True, min_van_separation_km: float = DEFAULT_MIN_VAN_SEPARATION_KM) -> tuple[Path, Path, Path]:
     """Download/reuse facility inventories, solve the frontier, and write it."""
     from vaxim.preprocessing.data_downloader import DatasetDownloader
 
@@ -640,7 +756,7 @@ def run_optimizer(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv
     healthcare_csv = downloader.download_osm_healthcare_locations(county=county, state=state)
     print(f"Healthcare locations ready: {healthcare_csv}")
     print("Loading mobility records and preparing cached distance matrices...")
-    optimizer = MobileVaccinationOptimizer.from_csv(trip_legs_csv, poi_csv, parking_csv, healthcare_csv, verbose=True, max_distance_pairs=max_distance_pairs, cluster_radius_km=cluster_radius_km, enable_clustering=enable_clustering)
+    optimizer = MobileVaccinationOptimizer.from_csv(trip_legs_csv, poi_csv, parking_csv, healthcare_csv, verbose=True, max_distance_pairs=max_distance_pairs, cluster_radius_km=cluster_radius_km, enable_clustering=enable_clustering, min_van_separation_km=min_van_separation_km)
     print("Searching the mobile-van Pareto frontier...")
     results = optimizer.pareto_frontier(k_min, k_max, coverage_target, time_limit_seconds)
     print("Writing frontier CSV...")
@@ -699,6 +815,7 @@ def main() -> None:
     parser.add_argument("--coverage-target", type=float, default=1.0); parser.add_argument("--time-limit-seconds", type=int)
     parser.add_argument("--max-distance-pairs", type=int, default=DEFAULT_MAX_DISTANCE_PAIRS, help="cluster activity locations only above this pair-count threshold")
     parser.add_argument("--cluster-radius-km", type=float, default=DEFAULT_CLUSTER_RADIUS_KM, help="greedy activity-location clustering radius when the threshold is exceeded")
+    parser.add_argument("--min-van-separation-km", type=float, default=DEFAULT_MIN_VAN_SEPARATION_KM, help="minimum distance between selected routine vans; set 0 to disable")
     parser.add_argument("--disable-clustering", action="store_true", help="use spatial indexing on original activity locations instead of clustering")
     parser.add_argument("--sensitivity-analysis", action="store_true", help="also run full-coverage and no-existing-healthcare sensitivity frontiers")
     args = parser.parse_args()
@@ -707,7 +824,7 @@ def main() -> None:
         for name, path in paths.items():
             print(f"{name}: {path}")
     else:
-        output, parking, healthcare = run_optimizer(county=args.county, state=args.state, trip_legs_csv=args.trip_legs, poi_csv=args.pois, output_csv=args.output, data_dir=args.data_dir, k_min=args.k_min, k_max=args.k_max, coverage_target=args.coverage_target, time_limit_seconds=args.time_limit_seconds, max_distance_pairs=args.max_distance_pairs, cluster_radius_km=args.cluster_radius_km, enable_clustering=not args.disable_clustering)
+        output, parking, healthcare = run_optimizer(county=args.county, state=args.state, trip_legs_csv=args.trip_legs, poi_csv=args.pois, output_csv=args.output, data_dir=args.data_dir, k_min=args.k_min, k_max=args.k_max, coverage_target=args.coverage_target, time_limit_seconds=args.time_limit_seconds, max_distance_pairs=args.max_distance_pairs, cluster_radius_km=args.cluster_radius_km, enable_clustering=not args.disable_clustering, min_van_separation_km=args.min_van_separation_km)
         print(f"Parking candidates: {parking}")
         print(f"Existing healthcare locations: {healthcare}")
         print(f"Pareto frontier: {output}")
