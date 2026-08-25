@@ -384,24 +384,37 @@ def _order_stops(depot: Depot, stops: Sequence[VaccinationStop], matrix: "_Trave
 
 
 def _assign_trips(candidates: Sequence[_TripCandidate], start: date, horizon_days: int, van_count: int, daily_limit: int) -> tuple[list[VanTrip], list[str]]:
-    """Pack completed trips into the least-loaded feasible van-day slots."""
+    """Pack trips into slots without sending two vans to one site on one day."""
 
     slots = [
         {"date": start + timedelta(days=day), "van_id": f"van-{van + 1}", "minutes": 0, "trip_count": 0}
         for day in range(horizon_days) for van in range(van_count)
     ]
+    locations_by_date: dict[date, set[tuple[float, float]]] = {}
     result: list[VanTrip] = []
     overflow: list[str] = []
     for candidate in sorted(candidates, key=lambda item: (-item.total_minutes, -item.doses, tuple(stop.stop_id for stop in item.ordered_stops))):
-        feasible_slots = [slot for slot in slots if slot["minutes"] + candidate.total_minutes <= daily_limit]
+        candidate_locations = {_location_key(stop) for stop in candidate.stops}
+        feasible_slots = [
+            slot for slot in slots
+            if slot["minutes"] + candidate.total_minutes <= daily_limit
+            and not candidate_locations.intersection(locations_by_date.get(slot["date"], set()))
+        ]
         if not feasible_slots:
             overflow.extend(stop.stop_id for stop in candidate.stops)
             continue
         slot = min(feasible_slots, key=lambda item: (item["minutes"], item["date"], item["van_id"]))
         slot["minutes"] += candidate.total_minutes
         slot["trip_count"] += 1
+        locations_by_date.setdefault(slot["date"], set()).update(candidate_locations)
         result.append(VanTrip(slot["date"], slot["van_id"], slot["trip_count"], candidate.depot.depot_id, tuple(RouteStop(stop.stop_id, stop.latitude, stop.longitude, stop.doses_required, stop.service_minutes) for stop in candidate.ordered_stops), candidate.doses, candidate.doses, candidate.travel_minutes, candidate.service_minutes))
     return sorted(result, key=lambda item: (item.date, item.van_id, item.trip_number)), overflow
+
+
+def _location_key(stop: VaccinationStop) -> tuple[float, float]:
+    """Return a stable physical-site identity, independent of visit suffixes."""
+
+    return (round(stop.latitude, 6), round(stop.longitude, 6))
 
 
 class _TravelTimes:

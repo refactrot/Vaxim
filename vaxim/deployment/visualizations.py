@@ -324,21 +324,41 @@ def generate_vaccination_route_map(
         source_id = (row.get("source_id") or "").strip()
         if source_id:
             depots[f"depot:{source_id}"] = (float(row["latitude"]), float(row["longitude"]))
+    ordered_trips = sorted(
+        trips,
+        key=lambda item: (
+            str(item.get("date", "")),
+            str(item.get("van_id", "")),
+            int(item.get("trip_number", 0)),
+        ),
+    )
+    print(f"Routes: [{'-' * 24}] 0/{len(ordered_trips)}", end="\r", flush=True)
     graph = load_road_graph(edge_path)
     routes: dict[str, dict[str, object]] = {}
+    day_dates = sorted({str(trip.get("date", "")) for trip in trips if isinstance(trip, dict)})
+    day_indices = {date: index for index, date in enumerate(day_dates)}
+    day_clocks: dict[tuple[str, str], float] = {}
     all_points: list[dict[str, float]] = []
-    for raw_trip in sorted(trips, key=lambda item: (str(item.get("date", "")), str(item.get("van_id", "")), int(item.get("trip_number", 0)))):
+    for trip_index, raw_trip in enumerate(ordered_trips, 1):
         if not isinstance(raw_trip, dict):
             raise ValueError("schedule JSON trips must be objects")
         van_id, depot_id = str(raw_trip.get("van_id", "")), str(raw_trip.get("depot_id", ""))
         if not van_id or depot_id not in depots:
             raise ValueError(f"Trip has no usable van/depot reference: {raw_trip!r}")
+        date = str(raw_trip.get("date", ""))
         stops = raw_trip.get("stops")
         if not isinstance(stops, list) or not stops:
+            filled = round(24 * trip_index / len(ordered_trips))
+            print(
+                f"    Routes: [{'#' * filled}{'-' * (24 - filled)}] "
+                f"{trip_index}/{len(ordered_trips)}",
+                end="\r",
+                flush=True,
+            )
             continue
         route = routes.setdefault(
             van_id,
-            {"van_id": van_id, "segments": [], "stops": [], "trips": [], "last_depot_id": None},
+            {"van_id": van_id, "segments": [], "stops": [], "trips": [], "animation": [], "last_depot_id": None},
         )
         visit_stops: list[dict[str, object]] = []
         for stop in stops:
@@ -355,31 +375,82 @@ def generate_vaccination_route_map(
         # that repositioning leg so the displayed route is continuous in the
         # same order as the van's schedule.
         previous_depot_id = route["last_depot_id"]
+        reposition_path: list[list[float]] | None = None
+        reposition_meters = 0.0
         if isinstance(previous_depot_id, str) and previous_depot_id != depot_id:
             origin, destination = depots[previous_depot_id], depots[depot_id]
             try:
-                node_ids, _meters = graph.shortest_path(origin, destination)
+                node_ids, reposition_meters = graph.shortest_path(origin, destination)
             except NoPathError as exc:
                 raise NoPathError(
                     f"{van_id} has no directed A* repositioning path from {origin} to {destination}"
                 ) from exc
-            route["segments"].append([[graph.nodes[node_id][0], graph.nodes[node_id][1]] for node_id in node_ids])
+            reposition_path = [[graph.nodes[node_id][0], graph.nodes[node_id][1]] for node_id in node_ids]
+            route["segments"].append(reposition_path)
 
         points = [depots[depot_id], *((stop["lat"], stop["lon"]) for stop in visit_stops), depots[depot_id]]
+        trip_paths: list[tuple[list[list[float]], float]] = []
         for origin, destination in zip(points, points[1:]):
             try:
-                node_ids, _meters = graph.shortest_path(origin, destination)
+                node_ids, meters = graph.shortest_path(origin, destination)
             except NoPathError as exc:
                 raise NoPathError(f"{van_id} has no directed A* path from {origin} to {destination}") from exc
-            route["segments"].append([[graph.nodes[node_id][0], graph.nodes[node_id][1]] for node_id in node_ids])
+            path = [[graph.nodes[node_id][0], graph.nodes[node_id][1]] for node_id in node_ids]
+            route["segments"].append(path)
+            trip_paths.append((path, meters))
         route["stops"].append({
             "id": depot_id, "lat": depots[depot_id][0], "lon": depots[depot_id][1],
-            "number": len(route["stops"]) + 1, "kind": "depot_start",
+            "number": len(route["stops"]) + 1, "kind": "depot_start", "day": day_indices[date],
         })
         stop_offset = len(route["stops"])
         for number, stop in enumerate(visit_stops, stop_offset + 1):
-            route["stops"].append({**stop, "number": number})
+            route["stops"].append({**stop, "number": number, "day": day_indices[date]})
             all_points.append({"lat": stop["lat"], "lon": stop["lon"]})
+
+        clock_key = (van_id, date)
+        first_trip_of_day = clock_key not in day_clocks
+        clock = day_clocks.setdefault(clock_key, 8 * 60.0)
+        if first_trip_of_day:
+            parked_depot_id = previous_depot_id if isinstance(previous_depot_id, str) else depot_id
+            parked_stop = next(
+                (stop for stop in reversed(route["stops"]) if stop["id"] == parked_depot_id),
+                route["stops"][0],
+            )
+            route["animation"].append({
+                "day": day_indices[date], "start": 0, "end": clock,
+                "kind": "dwell", "lat": parked_stop["lat"], "lon": parked_stop["lon"],
+                "number": parked_stop["number"], "stop_id": parked_depot_id, "at_depot": True,
+            })
+        total_meters = sum(meters for _path, meters in trip_paths)
+        travel_minutes = float(raw_trip.get("travel_minutes", 0))
+        if reposition_path is not None:
+            reposition_minutes = max(
+                1.0,
+                travel_minutes * reposition_meters / max(total_meters, 1.0),
+            )
+            route["animation"].append({
+                "day": day_indices[date], "start": clock,
+                "end": clock + reposition_minutes, "kind": "reposition",
+                "path": reposition_path,
+            })
+            clock += reposition_minutes
+        for leg_index, (path, meters) in enumerate(trip_paths):
+            duration = travel_minutes * (meters / total_meters) if total_meters else travel_minutes / len(trip_paths)
+            route["animation"].append({
+                "day": day_indices[date], "start": clock, "end": clock + duration,
+                "kind": "travel", "path": path,
+            })
+            clock += duration
+            if leg_index < len(visit_stops):
+                stop = visit_stops[leg_index]
+                dwell = float(stop["service_minutes"])
+                route["animation"].append({
+                    "day": day_indices[date], "start": clock, "end": clock + dwell,
+                    "kind": "dwell", "lat": stop["lat"], "lon": stop["lon"],
+                    "number": stop_offset + leg_index + 1, "stop_id": stop["id"],
+                })
+                clock += dwell
+        day_clocks[clock_key] = clock
         route["trips"].append({
             "date": str(raw_trip.get("date", "")), "trip_number": int(raw_trip.get("trip_number", 0)),
             "depot_id": depot_id, "depot_lat": depots[depot_id][0], "depot_lon": depots[depot_id][1],
@@ -388,12 +459,64 @@ def generate_vaccination_route_map(
         })
         route["stops"].append({
             "id": depot_id, "lat": depots[depot_id][0], "lon": depots[depot_id][1],
-            "number": len(route["stops"]) + 1, "kind": "depot_return",
+            "number": len(route["stops"]) + 1, "kind": "depot_return", "day": day_indices[date],
         })
         route["last_depot_id"] = depot_id
         all_points.append({"lat": depots[depot_id][0], "lon": depots[depot_id][1]})
+        filled = round(24 * trip_index / len(ordered_trips))
+        print(
+            f"    Routes: [{'#' * filled}{'-' * (24 - filled)}] "
+            f"{trip_index}/{len(ordered_trips)}",
+            end="\r",
+            flush=True,
+        )
     if not routes:
         raise ValueError("schedule JSON has no trips with stops")
+    # Fill each midnight-to-midnight day so every van remains visible and
+    # parked at a depot outside its scheduled travel and service windows.
+    for route in routes.values():
+        route_stops = route["stops"]
+        assert isinstance(route_stops, list)
+        animation = route["animation"]
+        assert isinstance(animation, list)
+        for day_index in range(len(day_dates)):
+            day_events = [event for event in animation if event["day"] == day_index]
+            if not day_events:
+                prior_stops = [
+                    stop for stop in route_stops if int(stop["day"]) <= day_index
+                ]
+                home_stop = prior_stops[-1] if prior_stops else route_stops[0]
+                animation.append({
+                    "day": day_index, "start": 0, "end": 1440, "kind": "dwell",
+                    "lat": home_stop["lat"], "lon": home_stop["lon"],
+                    "number": home_stop["number"], "stop_id": home_stop["id"], "at_depot": True,
+                })
+                continue
+            last_event = max(day_events, key=lambda event: event["end"])
+            if last_event["kind"] == "dwell":
+                parked = last_event
+            else:
+                latitude, longitude = last_event["path"][-1]
+                day_stops = [
+                    stop for stop in route_stops if int(stop["day"]) == day_index
+                ]
+                parked = min(
+                    day_stops,
+                    # A depot may appear more than once in a route.  On an
+                    # exact coordinate tie, retain its latest visit number so
+                    # the animated stop labels never move backward.
+                    key=lambda stop: (
+                        (float(stop["lat"]) - latitude) ** 2
+                        + (float(stop["lon"]) - longitude) ** 2,
+                        -int(stop["number"]),
+                    ),
+                )
+            if last_event["end"] < 1440:
+                animation.append({
+                    "day": day_index, "start": last_event["end"], "end": 1440,
+                    "kind": "dwell", "lat": parked["lat"], "lon": parked["lon"],
+                    "number": parked["number"], "stop_id": parked["id"], "at_depot": True,
+                })
     mua_data: object = {"type": "FeatureCollection", "features": []}
     if mua_geojson and Path(mua_geojson).is_file():
         mua_data = json.loads(Path(mua_geojson).read_text(encoding="utf-8"))
@@ -403,7 +526,7 @@ def generate_vaccination_route_map(
         if isinstance(records, list) and records and isinstance(records[0], dict):
             boundary = records[0].get("geojson")
     center = (sum(point["lat"] for point in all_points) / len(all_points), sum(point["lon"] for point in all_points) / len(all_points))
-    payload = json.dumps({"routes": list(routes.values()), "health": healthcare, "mua": mua_data, "boundary": boundary}, separators=(",", ":")).replace("</", "<\\/")
+    payload = json.dumps({"routes": list(routes.values()), "dates": day_dates, "health": healthcare, "mua": mua_data, "boundary": boundary}, separators=(",", ":")).replace("</", "<\\/")
     output = Path(output_path) if output_path else schedule_path.with_name("vaccination_route_map.html")
     output.parent.mkdir(parents=True, exist_ok=True)
     """
@@ -440,7 +563,52 @@ def generate_vaccination_route_map(
         "line.on('click',()=>line.openPopup());",
         "routeLines.push(line);routeStops.push(stops);line.on('click',()=>line.openPopup());line.on('mouseover',()=>{routeLines.forEach(other=>other.setStyle({opacity:other===line ? .82 : 0}));routeStops.forEach(other=>{if(other!==stops&&map.hasLayer(other))map.removeLayer(other)})});line.on('mouseout',()=>{routeLines.forEach(other=>other.setStyle({opacity:.82}));routeStops.forEach(other=>{if(!map.hasLayer(other))other.addTo(map)})});",
     )
+    document = r'''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vaccination van routes</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+body{margin:0;font-family:system-ui,sans-serif}#map{height:100vh}.leaflet-popup-content button{margin-top:8px}
+.mode-toggle{position:fixed;z-index:1000;top:16px;left:50%;transform:translateX(-50%);display:flex;width:250px;padding:6px;border-radius:999px;background:#8d3ff0;box-shadow:0 4px 16px #0004}.mode-toggle button{flex:1;border:0;border-radius:999px;padding:10px 15px;background:transparent;color:#fff;font:600 15px system-ui;cursor:pointer}.mode-toggle button.active{background:#fff;color:#8d3ff0;box-shadow:0 1px 5px #0002}
+#animation-controls{position:fixed;z-index:1000;right:16px;top:16px;width:340px;padding:12px;border-radius:12px;background:#fffffff2;box-shadow:0 4px 18px #0003;display:none}.timeline-top{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;font-weight:650}.timeline-buttons{display:flex;align-items:center;gap:5px;margin-top:9px}.timeline-buttons button,.timeline-buttons select,#clear-isolation{border:1px solid #d0d5dd;border-radius:7px;background:#fff;padding:6px 9px;font:inherit;cursor:pointer}.timeline-buttons button{font-size:16px;line-height:1}#timeline{width:100%;accent-color:#8d3ff0;margin:10px 0 3px}.time-row{display:flex;justify-content:space-between;color:#475467;font-size:12px}.skip-night{display:block;margin-top:9px;color:#344054;font-size:12px;font-weight:600}.skip-night input{accent-color:#8d3ff0}.van-marker{background:transparent;border:0}.depot-badge{position:absolute;left:50%;top:29px;transform:translateX(-50%);white-space:nowrap;border-radius:999px;background:#172b4d;color:#fff;padding:2px 5px;font:600 9px system-ui;box-shadow:0 1px 3px #0005}.stop-marker{background:transparent;border:0}.isolation{margin-top:8px;font-size:12px;color:#344054}.legend{background:#fff;padding:8px;line-height:1.35}
+</style></head><body>
+<div id="map" aria-label="Vaccination van routes map"></div>
+<div class="mode-toggle" role="group" aria-label="Route display"><button id="map-mode" class="active">Map</button><button id="animation-mode">Animation</button></div>
+<section id="animation-controls" aria-label="Animation controls"><div class="timeline-top"><span id="date-label"></span><strong id="clock-label"></strong></div><input id="timeline" type="range" min="0" value="480" aria-label="Scrubbable campaign timeline"><div class="time-row"><span id="timeline-start"></span><span id="timeline-end"></span></div><div class="timeline-buttons"><button id="previous-day" title="Previous day">◀ Day</button><button id="play" title="Play animation">▶</button><button id="next-day" title="Next day">Day ▶</button><select id="speed" aria-label="Animation speed"><option value="0.25">¼×</option><option value="1" selected>1×</option><option value="4">4×</option><option value="16">16×</option></select></div><label class="skip-night"><input id="skip-night" type="checkbox"> Skip night (1 hr)</label><div id="isolation" class="isolation" hidden>Showing one van <button id="clear-isolation">Show all</button></div></section>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script src="https://unpkg.com/@turf/turf@6.5.0/turf.min.js"></script><script>
+const data=__PAYLOAD__,map=L.map('map').setView([__LAT__,__LON__],10),colors=['#175cd3','#c4320a','#7a3e9d','#087443','#b42318','#026aa2'];
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
+const esc=value=>String(value).replace(/[&<>"']/g,character=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
+const muaLayer=L.geoJSON(null,{style:{color:'#7a3e9d',weight:2,fillColor:'#b65fcf',fillOpacity:.16}}).addTo(map);if(data.boundary){const county={type:'Feature',properties:{},geometry:data.boundary};data.mua.features.forEach(feature=>{try{const clipped=turf.intersect(feature,county);if(clipped)muaLayer.addData(clipped)}catch(error){console.warn('Unable to clip MUA feature',error)}});L.geoJSON(data.boundary,{style:{color:'#000',weight:3,fillOpacity:0}}).addTo(map)}else muaLayer.addData(data.mua);data.health.forEach(location=>L.circleMarker([+location.latitude,+location.longitude],{radius:3,color:'#18794e',fillOpacity:.75}).addTo(map).bindPopup('Healthcare/depot: '+esc(location.name||location.source_id)));
+const staticRoutes=L.layerGroup().addTo(map),animationVans=L.layerGroup(),animationStops=L.layerGroup();
+const routeById=new Map(data.routes.map((route,index)=>[route.van_id,{route,color:colors[index%colors.length]}]));let animationMode=false,playing=false,campaignMinute=480,isolateId=null,lastFrame=null;
+const modeMap=document.querySelector('#map-mode'),modeAnimation=document.querySelector('#animation-mode'),controls=document.querySelector('#animation-controls'),slider=document.querySelector('#timeline'),dateLabel=document.querySelector('#date-label'),clockLabel=document.querySelector('#clock-label'),isolation=document.querySelector('#isolation'),timelineStart=document.querySelector('#timeline-start'),timelineEnd=document.querySelector('#timeline-end'),skipNight=document.querySelector('#skip-night');timelineStart.textContent=data.dates[0]||'Start';timelineEnd.textContent=data.dates.at(-1)||'End';
+function numberedPin(number,color){return L.divIcon({className:'stop-marker',iconSize:[30,42],iconAnchor:[15,42],html:`<svg width="30" height="42" viewBox="0 0 24 34" xmlns="http://www.w3.org/2000/svg"><path d="M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z" fill="${color}" stroke="#fff" stroke-width="1.4"/><circle cx="12" cy="12" r="6" fill="#fff"/><text x="12" y="15" text-anchor="middle" font-family="system-ui" font-size="7" font-weight="700">${number}</text></svg>`})}
+function vanIcon(color,atDepot=false){return L.divIcon({className:'van-marker',iconSize:[34,30],iconAnchor:[17,15],popupAnchor:[0,-13],html:`${atDepot?'<span class="depot-badge">At depot</span>':''}<svg width="34" height="30" viewBox="0 0 34 30" xmlns="http://www.w3.org/2000/svg"><rect x="3" y="7" width="23" height="14" rx="3" fill="${color}" stroke="#fff" stroke-width="2"/><path d="M26 11h4l3 4v6h-7z" fill="${color}" stroke="#fff" stroke-width="2"/><circle cx="10" cy="23" r="3" fill="#172b4d"/><circle cx="27" cy="23" r="3" fill="#172b4d"/></svg>`})}
+function mapsUrl(trip){const depot=`${trip.depot_lat},${trip.depot_lon}`,waypoints=trip.stops.map(stop=>`${stop.lat},${stop.lon}`).join('|'),params=new URLSearchParams({api:'1',origin:depot,destination:depot,travelmode:'driving'});if(waypoints)params.set('waypoints',waypoints);return `https://www.google.com/maps/dir/?${params}`}
+function staticPopup(route){let body=`<b>${esc(route.van_id)}</b><br>${route.trips.length} scheduled trip${route.trips.length===1?'':'s'}<details><summary>Google Maps directions</summary><ol>`;route.trips.forEach(trip=>{body+=`<li><a href="${esc(mapsUrl(trip))}" target="_blank" rel="noopener">${esc(trip.date)} · Trip ${trip.trip_number}</a><br>${trip.travel_minutes} travel min · ${trip.service_minutes} service min</li>`});return body+'</ol></details>'}
+const mapRouteLayers=[];data.routes.forEach((route,index)=>{const color=colors[index%colors.length],routeLayer=L.layerGroup().addTo(staticRoutes),line=L.polyline(route.segments,{color,weight:5,opacity:.82}).addTo(routeLayer).bindPopup(staticPopup(route));route.stops.forEach(stop=>L.marker([stop.lat,stop.lon],{icon:numberedPin(stop.number,color)}).addTo(routeLayer).bindPopup(`<b>${esc(route.van_id)} · Stop ${stop.number}</b><br>${esc(stop.id)}`));mapRouteLayers.push(routeLayer);line.on('click',()=>line.openPopup());line.on('mouseover',()=>mapRouteLayers.forEach(other=>{if(other!==routeLayer)staticRoutes.removeLayer(other)}));line.on('mouseout',()=>mapRouteLayers.forEach(other=>{if(other!==routeLayer)staticRoutes.addLayer(other)}))});
+function locate(path,fraction){if(path.length===1)return path[0];const lengths=[];let total=0;for(let index=1;index<path.length;index++){const dx=path[index][0]-path[index-1][0],dy=path[index][1]-path[index-1][1],length=Math.hypot(dx,dy);lengths.push(length);total+=length}let remaining=fraction*total;for(let index=1;index<path.length;index++){const length=lengths[index-1];if(remaining<=length||index===path.length-1){const share=length?remaining/length:0;return [path[index-1][0]+(path[index][0]-path[index-1][0])*share,path[index-1][1]+(path[index][1]-path[index-1][1])*share]}remaining-=length}return path[path.length-1]}
+function separateCoincidentVans(position,occupied){const key=`${position[0].toFixed(6)},${position[1].toFixed(6)}`,index=occupied.get(key)||0;occupied.set(key,index+1);if(!index)return position;const angle=index*2.399963229728653,radius=.00018*Math.ceil(index/6);return [position[0]+Math.sin(angle)*radius,position[1]+Math.cos(angle)*radius/Math.max(.2,Math.cos(position[0]*Math.PI/180))]}
+function formatClock(value){const hour=Math.floor(value/60)%24,minutes=Math.floor(value%60);return `${hour%12||12}:${String(minutes).padStart(2,'0')} ${hour<12?'AM':'PM'}`}
+function overnightWindows(){const work=Array.from({length:data.dates.length},()=>null);data.routes.forEach(route=>(route.animation||[]).forEach(event=>{if(event.kind!=='travel'&&event.kind!=='reposition')return;const window=work[event.day]||(work[event.day]={start:Infinity,end:-Infinity});window.start=Math.min(window.start,event.start);window.end=Math.max(window.end,event.end)}));const windows=[];for(let day=0;day<work.length-1;day++){if(!work[day]||!work[day+1])continue;const start=day*1440+work[day].end,end=(day+1)*1440+work[day+1].start;if(end>start)windows.push({start,end})}return windows}
+function sliderMinute(actual){let removed=0;for(const window of skipNight.checked?overnightWindows():[]){const visibleStart=window.start-removed,duration=window.end-window.start;if(actual<=window.start)break;if(actual<window.end)return visibleStart+(actual-window.start)*60/duration;removed+=duration-60}return actual-removed}
+function campaignTime(value){let removed=0;for(const window of skipNight.checked?overnightWindows():[]){const visibleStart=window.start-removed,visibleEnd=visibleStart+60,duration=window.end-window.start;if(value<=visibleStart)break;if(value<visibleEnd)return window.start+(value-visibleStart)*duration/60;removed+=duration-60}return value+removed}
+function playbackMultiplier(){for(const window of skipNight.checked?overnightWindows():[]){if(campaignMinute>window.start&&campaignMinute<window.end)return (window.end-window.start)/60}return 1}
+function updateTimelineScale(){slider.max=Math.max(0,sliderMinute(data.dates.length*1440-1));slider.value=sliderMinute(campaignMinute)}
+function currentTime(){return {day:Math.floor(campaignMinute/1440),minute:campaignMinute%1440}}
+function activeEvent(route){const time=currentTime(),events=(route.animation||[]).filter(event=>event.day===time.day);return events.find(event=>time.minute>=event.start&&time.minute<=event.end)||events.find(event=>event.at_depot)}
+function isolateVan(vanId){isolateId=vanId;isolation.hidden=!vanId;renderAnimation()}
+function renderAnimation(){const time=currentTime(),occupied=new Map();updateTimelineScale();dateLabel.textContent=data.dates[time.day]||`Day ${time.day+1}`;clockLabel.textContent=formatClock(time.minute);animationVans.clearLayers();animationStops.clearLayers();for(const [vanId,entry] of routeById){if(isolateId&&vanId!==isolateId)continue;let event=activeEvent(entry.route);if(!event){const depots=entry.route.stops.filter(stop=>stop.kind&&stop.day<=time.day),depot=depots.at(-1)||entry.route.stops[0];event={kind:'dwell',lat:depot.lat,lon:depot.lon,number:depot.number,at_depot:true}}let position;if(event.kind==='travel'||event.kind==='reposition'){position=locate(event.path,(time.minute-event.start)/Math.max(event.end-event.start,.001))}else position=[event.lat,event.lon];const displayPosition=separateCoincidentVans(position,occupied);if(event.kind==='dwell')L.marker(displayPosition,{icon:numberedPin(event.number,entry.color),interactive:false}).addTo(animationStops);const marker=L.marker(displayPosition,{icon:vanIcon(entry.color,event.at_depot)}).addTo(animationVans);marker.bindPopup(`<b>${esc(vanId)}</b><br>${event.at_depot?'At depot · refilling':event.kind==='dwell'?`Parked at stop ${event.number}`:event.kind==='reposition'?'Relocating to depot':'Travelling'}<br><button data-isolate="${esc(vanId)}">Isolate van</button>`);marker.on('popupopen',popup=>{const button=popup.popup.getElement().querySelector('[data-isolate]');if(button)button.onclick=()=>{isolateVan(vanId);map.closePopup()}})}if(!map.hasLayer(animationVans))animationVans.addTo(map);if(!map.hasLayer(animationStops))animationStops.addTo(map)}
+function setMode(animate){animationMode=animate;modeMap.classList.toggle('active',!animate);modeAnimation.classList.toggle('active',animate);controls.style.display=animate?'block':'none';if(animate){map.removeLayer(staticRoutes);renderAnimation()}else{playing=false;document.querySelector('#play').textContent='▶';map.removeLayer(animationVans);map.removeLayer(animationStops);staticRoutes.addTo(map)}}
+function moveDay(delta){campaignMinute=Math.max(0,Math.min(data.dates.length*1440-1,campaignMinute+delta*1440));renderAnimation()}
+modeMap.onclick=()=>setMode(false);modeAnimation.onclick=()=>setMode(true);slider.oninput=()=>{campaignMinute=campaignTime(Number(slider.value));renderAnimation()};skipNight.onchange=renderAnimation;document.querySelector('#previous-day').onclick=()=>moveDay(-1);document.querySelector('#next-day').onclick=()=>moveDay(1);document.querySelector('#clear-isolation').onclick=()=>isolateVan(null);
+document.querySelector('#play').onclick=()=>{playing=!playing;document.querySelector('#play').textContent=playing?'❚❚':'▶';lastFrame=null;if(playing)requestAnimationFrame(tick)};
+function tick(timestamp){if(!playing)return;if(lastFrame!==null){const speed=Number(document.querySelector('#speed').value),elapsed=(timestamp-lastFrame)/1000;campaignMinute+=elapsed*60*speed*playbackMultiplier();if(campaignMinute>data.dates.length*1440-1){campaignMinute=data.dates.length*1440-1;playing=false;document.querySelector('#play').textContent='▶'}renderAnimation()}lastFrame=timestamp;if(playing)requestAnimationFrame(tick)}
+const legend=L.control({position:'bottomleft'});legend.onAdd=()=>{const box=L.DomUtil.create('div','legend');box.innerHTML='<b>Vaccination routes</b><br>Map: colored routes and numbered stops<br>Animation: colored vans follow uncolored paths<br>Green: healthcare/depot<br>Purple: MUA/P';return box};legend.addTo(map);
+</script></body></html>'''
     output.write_text(document.replace("__PAYLOAD__", payload).replace("__LAT__", f"{center[0]:.6f}").replace("__LON__", f"{center[1]:.6f}"), encoding="utf-8")
+    print(f"    Routes: [{'#' * 24}] {len(ordered_trips)}/{len(ordered_trips)}", flush=True)
     return output
 
 

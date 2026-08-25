@@ -1,0 +1,37 @@
+# Edit these scenario constants directly or pass a copied config file to the CLI.
+seed: 42
+simulation_days: 7
+tick_minutes: 5
+
+# Movement and daily schedule (minutes after midnight).
+wake_minute_min: 360
+wake_minute_max: 480
+bedtime_minute: 1380
+mandatory_start_minute: 480
+mandatory_duration_minutes: 480
+effective_speed_kph: 35.0
+candidate_radius_km: 15.0
+candidate_counts: {restaurants: 10, recreation: 10, errands: 20}
+zipf_exponent: 1.0
+need_threshold: 1.0
+need_rates_per_hour: {restaurants: 0.01, recreation: 0.014, errands: 0.033}
+dwell_minutes: {restaurants: 60, recreation: 90, errands: 45}
+stay_home_probability: 0.04
+flexible_activity_day_probability: 0.76
+work_attendance_probability: 0.85
+school_participation_probability: 0.12
+mandatory_return_home_probability: 0.25
+flexible_return_home_probability: 0.25
+retain_excess_need: true
+
+# Co-location disease dynamics. Probabilities are per possible contact per tick.
+infectious_start_rate: 0.0169
+infection_chance: 0.01
+infection_chance_with_vaccine: 0.005
+reinfection_chance: 0.005
+reinfection_chance_with_vaccine: 0.0025
+exposed_duration_days: [1.0, 2.0]
+infection_duration_days: [1.0, 5.0]
+immunity_duration_days: [10.0, 20.0]
+# Vaxim source CSVs use adult age_group labels; these values are editable scenario assumptions.
+mortality_probabilities: {18-29: 0.00004, 30-49: 0.001, 50-64: 0.0075, 65+: 0.0283, 65_plus: 0.0283}

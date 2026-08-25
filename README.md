@@ -367,6 +367,54 @@ The CLI writes `weekly_trip_legs.csv`, `weekly_visits.csv`, `weekly_trip_chains.
 `--population-limit`; expect large output files because it writes every
 person-day and individual trip explicitly.
 
+## Need-based ABM
+
+`vaxim.abm` is an independent, non-generative alternative to the weekly NHTS
+diary sidecar. It rebuilds each simulated day from fixed home/work/school
+anchors and accumulating restaurant, recreation, and errand needs, then
+replays the trips through a co-location disease model. It does not replace the
+weekly mobility pipeline or the deployment workflow's simulator.
+
+Use a Vaxim synthetic-population CSV and the real-OSM POI catalog created by
+the mobility downloader. Homes come from the population coordinates; worker
+and student anchors are assigned once from nearby workplace and school POIs.
+The catalog must contain restaurants, recreation, and errands; workplace and
+school categories are optional for populations without those roles.
+
+```console
+python -m vaxim.abm.runner data/chicago_il_synthetic_population.csv data/web/mobility/Cook_County_IL_pois.csv --output output/chicago_need_abm --days 30
+```
+
+Copy and edit [need_mobility.yaml](vaxim/abm/config/need_mobility.yaml) for
+scenario constants, then pass it with `--config`. The runner writes
+`need_trip_legs.csv`, `need_trip_chains.csv` (one row per agent-day, including
+stay-home days), `need_agent_ticks.csv` (a representative 1,000-agent fixed-tick
+disease/location trace by default), and `need_seird_counts.csv` (full-population
+SEIRD counts at every tick). Set `--trace-agent-count 0` only when a complete
+per-agent trace is genuinely needed. `vaxim.abm.decision_maker` also exposes `shelter_in_place(agent)` and
+`vaccinate(agent)` placeholders, each returning `0.5`; v1 intentionally does
+not invoke them so they do not alter the calibrated mobility behavior.
+
+Generate the road-routed interactive WebGL viewer after a simulation by passing
+the tick trace and Vaxim's directed OSM road-edge CSV. It animates agents along
+shortest road paths, supports selecting/following an agent, and includes a
+click-scrubbable SEIRD chart. Keep the generated HTML and JSON together and
+serve their directory over HTTP; the viewer loads MapLibre, deck.gl, and map
+tiles from the internet.
+
+```console
+python -m vaxim.abm.visualization output/chicago_need_abm/need_agent_ticks.csv data/web/osm/Cook_County_IL_road_edges.csv --population data/chicago_il_synthetic_population.csv --output output/chicago_need_abm/need_webgl.html
+python -m http.server --directory output/chicago_need_abm
+```
+
+The viewer defaults to a 1,000-agent display sample. With `--population`, it
+uses deterministic stratified sampling across tract, age group, sex, and
+race/ethnicity; pass `--seed` to reproduce or vary that display sample.
+
+On Windows, [run_need_based_abm.bat](run_need_based_abm.bat) runs the complete
+population-to-WebGL workflow. Edit its scenario section to choose matching
+population, POI catalog, road-edge, output, and optional YAML config paths.
+
 On Windows, [run_weekly_mobility.bat](run_weekly_mobility.bat) performs the
 download, seven-day assignment, and NHTS validation figure in one run. Edit
 `COUNTY`, `STATE`, and `POPULATION_CSV` at the top of the file. It resolves

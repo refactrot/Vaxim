@@ -35,6 +35,15 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(plan.solver_status, "PARTIAL")
         self.assertEqual(plan.unscheduled_stops[0].reason, "demand exceeds van dose capacity")
 
+    def test_does_not_assign_two_vans_to_the_same_physical_site_on_one_day(self) -> None:
+        stops = (
+            VaccinationStop("site#visit-001", 47.61, -122.33, 10, 15),
+            VaccinationStop("site#visit-002", 47.61, -122.33, 10, 15),
+        )
+        plan = plan_routes("2026-09-01", 2, 2, self.depots, stops, self.options)
+        self.assertEqual(len(plan.trips), 2)
+        self.assertEqual({trip.date for trip in plan.trips}, {plan.start_date, plan.start_date.fromordinal(plan.start_date.toordinal() + 1)})
+
     def test_uses_a_complete_supplied_travel_matrix(self) -> None:
         stop = VaccinationStop("a", 47.61, -122.33, 2, 15)
         matrix = {
