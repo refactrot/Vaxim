@@ -59,7 +59,7 @@ class RoutingOptions:
     van_dose_capacity: int
     daily_route_minutes: int = 480
     estimated_speed_kph: float = 40.0
-    solver_time_limit_seconds: int = 2
+    solver_time_limit_seconds: float = 2.0
 
 
 @dataclass(frozen=True)
@@ -138,6 +138,33 @@ class RoadGraph:
             key=lambda node_id: (_haversine_km(latitude, longitude, *self.nodes[node_id]), node_id),
         )
 
+    def shortest_path(self, start_latlon: tuple[float, float], end_latlon: tuple[float, float]) -> tuple[list[str], float]:
+        """Return an A* node path and its edge-length cost in meters."""
+
+        start, target = self.nearest_node(start_latlon), self.nearest_node(end_latlon)
+        if start == target:
+            return [start], 0.0
+        queue: list[tuple[float, float, str]] = [(0.0, 0.0, start)]
+        best_cost = {start: 0.0}
+        predecessor: dict[str, str] = {}
+        while queue:
+            _priority, cost, node = heapq.heappop(queue)
+            if cost != best_cost.get(node):
+                continue
+            if node == target:
+                return _reconstruct_path(predecessor, target), cost
+            for neighbour, edge_cost in self.adjacency.get(node, ()):
+                next_cost = cost + edge_cost
+                if next_cost >= best_cost.get(neighbour, math.inf):
+                    continue
+                best_cost[neighbour] = next_cost
+                predecessor[neighbour] = node
+                latitude, longitude = self.nodes[neighbour]
+                target_latitude, target_longitude = self.nodes[target]
+                heuristic = _haversine_km(latitude, longitude, target_latitude, target_longitude) * 1000
+                heapq.heappush(queue, (next_cost + heuristic, next_cost, neighbour))
+        raise NoPathError(f"no directed path exists from snapped node {start!r} to {target!r}")
+
 
 def load_road_graph(edge_csv: str | Path) -> RoadGraph:
     """Load the directed edge CSV written by ``download_osm_road_edges``."""
@@ -196,29 +223,7 @@ def shortest_path(
     """
 
     graph = load_road_graph(edge_csv)
-    start, target = graph.nearest_node(start_latlon), graph.nearest_node(end_latlon)
-    if start == target:
-        return [start]
-    queue: list[tuple[float, float, str]] = [(0.0, 0.0, start)]
-    best_cost = {start: 0.0}
-    predecessor: dict[str, str] = {}
-    while queue:
-        _priority, cost, node = heapq.heappop(queue)
-        if cost != best_cost.get(node):
-            continue
-        if node == target:
-            return _reconstruct_path(predecessor, target)
-        for neighbour, edge_cost in graph.adjacency.get(node, ()):
-            next_cost = cost + edge_cost
-            if next_cost >= best_cost.get(neighbour, math.inf):
-                continue
-            best_cost[neighbour] = next_cost
-            predecessor[neighbour] = node
-            latitude, longitude = graph.nodes[neighbour]
-            target_latitude, target_longitude = graph.nodes[target]
-            heuristic = _haversine_km(latitude, longitude, target_latitude, target_longitude) * 1000
-            heapq.heappush(queue, (next_cost + heuristic, next_cost, neighbour))
-    raise NoPathError(f"no directed path exists from snapped node {start!r} to {target!r}")
+    return graph.shortest_path(start_latlon, end_latlon)[0]
 
 
 @dataclass(frozen=True)
@@ -299,25 +304,38 @@ def _build_trip(
     matrix: "_TravelTimes",
     options: RoutingOptions,
 ) -> _TripCandidate | None:
-    """Build a compact capacity-feasible trip, checking each insertion by routing."""
+    """Build a compact trip with cheap insertions, then optimize it once."""
 
     chosen: list[VaccinationStop] = []
-    best: _TripCandidate | None = None
     while True:
-        additions: list[_TripCandidate] = []
-        used_ids = {stop.stop_id for stop in chosen}
         used_doses = sum(stop.doses_required for stop in chosen)
+        additions: list[tuple[int, VaccinationStop]] = []
         for stop in available:
-            if stop.stop_id in used_ids or used_doses + stop.doses_required > options.van_dose_capacity:
+            if stop in chosen or used_doses + stop.doses_required > options.van_dose_capacity:
                 continue
-            candidate = _best_depot_route([*chosen, stop], depots, matrix, options)
-            if candidate is not None and candidate.total_minutes <= options.daily_route_minutes:
-                additions.append(candidate)
+            estimate = _append_trip_estimate([*chosen, stop], depots, matrix)
+            service = sum(item.service_minutes for item in chosen) + stop.service_minutes
+            if estimate + service <= options.daily_route_minutes:
+                additions.append((estimate, stop))
         if not additions:
-            return best
-        # Prefer the largest practical load; route time breaks ties.
-        best = min(additions, key=lambda item: (-item.doses, item.total_minutes, item.depot.depot_id, tuple(stop.stop_id for stop in item.ordered_stops)))
-        chosen = list(best.stops)
+            break
+        _estimate, selected = min(additions, key=lambda item: (item[0], -item[1].doses_required, item[1].stop_id))
+        chosen.append(selected)
+    if not chosen:
+        return None
+    return _best_depot_route(chosen, depots, matrix, options)
+
+
+def _append_trip_estimate(
+    stops: Sequence[VaccinationStop], depots: Sequence[Depot], matrix: "_TravelTimes",
+) -> int:
+    """Upper-bound a depot tour by appending stops in their current order."""
+
+    best = math.inf
+    for depot in depots:
+        nodes = [depot.depot_id, *(stop.stop_id for stop in stops), depot.depot_id]
+        best = min(best, sum(matrix.minutes(origin, destination) for origin, destination in zip(nodes, nodes[1:])))
+    return int(best)
 
 
 def _best_depot_route(
@@ -349,8 +367,6 @@ def _order_stops(depot: Depot, stops: Sequence[VaccinationStop], matrix: "_Trave
     routing.SetArcCostEvaluatorOfAllVehicles(transit)
     search = pywrapcp.DefaultRoutingSearchParameters()
     search.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
-    search.local_search_metaheuristic = routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
-    search.time_limit.seconds = max(1, options.solver_time_limit_seconds)
     solution = routing.SolveWithParameters(search)
     if solution is None:
         raise RoutingError("OR-Tools could not order a nonempty depot trip")
@@ -446,7 +462,7 @@ def _validate_inputs(horizon_days: int, van_count: int, depots: Sequence[Depot],
         raise RoutingError("horizon_days and van_count must be positive integers")
     if not depots:
         raise RoutingError("at least one depot is required")
-    if options.van_dose_capacity < 1 or options.daily_route_minutes < 1 or options.estimated_speed_kph <= 0 or options.solver_time_limit_seconds < 1:
+    if options.van_dose_capacity < 1 or options.daily_route_minutes < 1 or options.estimated_speed_kph <= 0 or options.solver_time_limit_seconds <= 0:
         raise RoutingError("van capacity, daily limit, speed, and solver time limit must be positive")
     ids: set[str] = set()
     for item in [*depots, *stops]:

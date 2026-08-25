@@ -8,6 +8,8 @@ tests/*
 !tests/test_mobile_van_optimizer.py
 !tests/test_routing.py
 !tests/test_data_downloader.py
+!tests/test_route_visualization.py
+!tests/test_picture_tint.py
 .venv/
 .vaxim/
 output/

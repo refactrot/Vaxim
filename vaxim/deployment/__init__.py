@@ -15,6 +15,7 @@ from .visualizations import (
     generate_optimizer_visualizations,
     generate_pareto_frontier_plot,
     generate_split_fleet_slider_map,
+    generate_vaccination_route_map,
 )
 from .workflow_models import WorkflowRun
 
@@ -49,6 +50,6 @@ __all__ = [
     "EpidemiologyBrief", "GeminiLLM", "GeminiGroundedResearcher", "WorkflowRun",
     "WorkflowRunStore", "generate_nhts_mobility_validation", "generate_optimizer_map",
     "generate_all_optimizer_maps", "generate_optimizer_slider_map", "generate_optimizer_visualizations",
-    "generate_pareto_frontier_plot", "generate_split_fleet_slider_map",
+    "generate_pareto_frontier_plot", "generate_split_fleet_slider_map", "generate_vaccination_route_map",
     *_OPTIMIZER_EXPORTS, *_ADAPTER_EXPORTS, "ToolCallingDeploymentWorkflow",
 ]
