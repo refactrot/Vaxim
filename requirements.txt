@@ -14,3 +14,4 @@ PyYAML>=6.0
 numpy>=1.26
 scipy>=1.11
 pyproj>=3.6
+alive-progress>=3.2

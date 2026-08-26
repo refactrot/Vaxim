@@ -10,6 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import yaml
+import numpy as np
 
 from .model import Agent, Building, Leg, NeedScheduler, _haversine_km, _role, assign_candidates, write_legs, write_trip_chains
 from .sampling import representative_agent_ids
@@ -105,30 +106,41 @@ def read_agents(population_path: str | Path, poi_path: str | Path, config: dict,
 
 
 def write_ticks(path: str | Path, agents: list[Agent], legs: list[Leg], buildings: dict[str, Building], days: int, config: dict, *, trace_agent_ids: set[str] | None = None, seird_path: str | Path | None = None) -> None:
-    """Replay legs at fixed ticks and simulate ASSIP-style co-location disease transmission."""
+    """Replay mobility using event queues and compact array-backed disease state."""
     tick_minutes, rng = int(config["tick_minutes"]), random.Random(int(config["seed"]))
     total_ticks = days * 1440 // tick_minutes
     print(f"Replaying mobility and disease transmission across {total_ticks:,} ticks...", flush=True)
-    order = {agent.id: index for index, agent in enumerate(agents)}
+    # Integer agent positions and NumPy arrays avoid repeated per-agent object
+    # and dictionary lookups in the fixed-tick transmission loop.
+    index_by_id = {agent.id: index for index, agent in enumerate(agents)}
+    agent_ids = np.asarray([agent.id for agent in agents], dtype=np.int64)
+    vaccinated = np.asarray([agent.vaccinated for agent in agents], dtype=np.bool_)
+    mortality = np.asarray([agent.mortality_probability for agent in agents], dtype=np.float64)
+    susceptible, exposed, infectious, recovered, dead = range(5)
+    labels = ("Susceptible", "Exposed", "Infectious", "Recovered", "Dead")
     events: dict[int, list[Leg]] = defaultdict(list)
     for leg in legs:
         events[math.ceil(leg.arrive_absolute_minute / tick_minutes) * tick_minutes].append(leg)
-    states = {agent.id: "Susceptible" for agent in agents}; ends: dict[int, float | None] = dict.fromkeys(states)
-    infected, previous = dict.fromkeys(states, 0), dict.fromkeys(states, False)
-    state_counts = {"Susceptible": len(agents), "Exposed": 0, "Infectious": 0, "Recovered": 0, "Dead": 0}
-    by_id, current = {agent.id: agent for agent in agents}, {agent.id: (agent.home_id, "home") for agent in agents}
+    states = np.full(len(agents), susceptible, dtype=np.int8)
+    ends = np.full(len(agents), np.inf, dtype=np.float64)
+    infected_counts = np.zeros(len(agents), dtype=np.int32)
+    previously_infected = np.zeros(len(agents), dtype=np.bool_)
+    state_counts = [len(agents), 0, 0, 0, 0]
+    current_location = [agent.home_id for agent in agents]
+    current_activity = ["home"] * len(agents)
     occupants: dict[str, set[int]] = defaultdict(set)
-    for agent in agents: occupants[agent.home_id].add(agent.id)
-    for agent in rng.sample(agents, min(round(len(agents) * float(config["infectious_start_rate"])), len(agents))):
-        states[agent.id], previous[agent.id], ends[agent.id] = "Infectious", True, rng.uniform(*config["infection_duration_days"]) * 1440
-        state_counts["Susceptible"] -= 1; state_counts["Infectious"] += 1
+    for index, agent in enumerate(agents): occupants[agent.home_id].add(index)
+    infectious_ids: set[int] = set()
+    for index in rng.sample(range(len(agents)), min(round(len(agents) * float(config["infectious_start_rate"])), len(agents))):
+        states[index], previously_infected[index], ends[index] = infectious, True, rng.uniform(*config["infection_duration_days"]) * 1440
+        infectious_ids.add(index); state_counts[susceptible] -= 1; state_counts[infectious] += 1
     progress: dict[int, list[int]] = defaultdict(list)
-    def schedule(agent_id: int) -> None:
-        if ends[agent_id] is not None: progress[math.ceil(ends[agent_id] / tick_minutes) * tick_minutes].append(agent_id)
-    for agent_id in states:
-        if states[agent_id] == "Infectious": schedule(agent_id)
+    def schedule(index: int) -> None:
+        if math.isfinite(ends[index]): progress[math.ceil(ends[index] / tick_minutes) * tick_minutes].append(index)
+    for index in infectious_ids: schedule(index)
     fields = ["tick", "agent_id", "disease_state", "lat", "lon", "n_infected", "agents_contacted", "needs", "location_category"]
     trace_ids = None if trace_agent_ids is None else {str(agent_id) for agent_id in trace_agent_ids}
+    traced_indexes = list(range(len(agents))) if trace_ids is None else [index for index, agent_id in enumerate(agent_ids) if str(agent_id) in trace_ids]
     if trace_ids is None:
         print("Writing detailed tick traces for every simulated agent...", flush=True)
     else:
@@ -139,41 +151,50 @@ def write_ticks(path: str | Path, agents: list[Agent], legs: list[Leg], building
         if seird_path is not None:
             seird_writer.writeheader()
         for tick_number, absolute in enumerate(range(0, days * 1440, tick_minutes), 1):
-            for agent_id in sorted(progress.pop(absolute, []), key=order.__getitem__):
-                if states[agent_id] == "Exposed":
-                    state_counts["Exposed"] -= 1; state_counts["Infectious"] += 1
-                    states[agent_id], ends[agent_id] = "Infectious", absolute + rng.uniform(*config["infection_duration_days"]) * 1440; schedule(agent_id)
-                elif states[agent_id] == "Infectious":
-                    if rng.random() < by_id[agent_id].mortality_probability:
-                        location = current.pop(agent_id)[0]; occupants[location].remove(agent_id); states[agent_id], ends[agent_id] = "Dead", None
-                        state_counts["Infectious"] -= 1; state_counts["Dead"] += 1
+            for index in sorted(progress.pop(absolute, [])):
+                if states[index] == exposed:
+                    state_counts[exposed] -= 1; state_counts[infectious] += 1
+                    states[index], ends[index] = infectious, absolute + rng.uniform(*config["infection_duration_days"]) * 1440; infectious_ids.add(index); schedule(index)
+                elif states[index] == infectious:
+                    infectious_ids.remove(index)
+                    if rng.random() < mortality[index]:
+                        occupants[current_location[index]].remove(index); states[index], ends[index] = dead, np.inf
+                        state_counts[infectious] -= 1; state_counts[dead] += 1
                     else:
-                        states[agent_id], ends[agent_id] = "Recovered", absolute + rng.uniform(*config["immunity_duration_days"]) * 1440; schedule(agent_id)
-                        state_counts["Infectious"] -= 1; state_counts["Recovered"] += 1
+                        states[index], ends[index] = recovered, absolute + rng.uniform(*config["immunity_duration_days"]) * 1440; schedule(index)
+                        state_counts[infectious] -= 1; state_counts[recovered] += 1
                 else:
-                    states[agent_id], ends[agent_id] = "Susceptible", None
-                    state_counts["Recovered"] -= 1; state_counts["Susceptible"] += 1
+                    states[index], ends[index] = susceptible, np.inf
+                    state_counts[recovered] -= 1; state_counts[susceptible] += 1
             for leg in events.pop(absolute, []):
-                if states[leg.agent_id] != "Dead":
-                    old = current[leg.agent_id][0]; occupants[old].remove(leg.agent_id); occupants[leg.destination_id].add(leg.agent_id); current[leg.agent_id] = (leg.destination_id, leg.destination_kind)
+                index = index_by_id[leg.agent_id]
+                if states[index] != dead:
+                    occupants[current_location[index]].remove(index); occupants[leg.destination_id].add(index)
+                    current_location[index], current_activity[index] = leg.destination_id, leg.destination_kind
             contacts: dict[int, list[int]] = defaultdict(list); exposures: list[tuple[int, int]] = []
-            for agent_id in sorted((item for item, state in states.items() if state == "Infectious"), key=order.__getitem__):
-                people = sorted(occupants[current[agent_id][0]] - {agent_id}, key=order.__getitem__)
-                for other_id in rng.sample(people, min(int(math.log2(len(people) + 1)), len(people))):
-                    contacts[agent_id].append(other_id); contacts[other_id].append(agent_id)
-                    if states[other_id] == "Susceptible":
-                        key = ("reinfection_chance_with_vaccine" if by_id[other_id].vaccinated else "reinfection_chance") if previous[other_id] else ("infection_chance_with_vaccine" if by_id[other_id].vaccinated else "infection_chance")
-                        if rng.random() < float(config[key]): exposures.append((agent_id, other_id))
+            for index in sorted(infectious_ids):
+                people = sorted(occupants[current_location[index]] - {index})
+                contact_cap = min(int(math.log2(len(people) + 1)), len(people))
+                multiplier = max(1, int(config.get("contact_opportunity_multiplier", 1)))
+                # A longer tick represents repeated former contact intervals.
+                # Draw with replacement between batches, since the same pair
+                # could meet in more than one five-minute interval.
+                draws = rng.sample(people, contact_cap) if multiplier == 1 else [rng.choice(people) for _ in range(contact_cap * multiplier)]
+                for other in draws:
+                    contacts[index].append(other); contacts[other].append(index)
+                    if states[other] == susceptible:
+                        key = ("reinfection_chance_with_vaccine" if vaccinated[other] else "reinfection_chance") if previously_infected[other] else ("infection_chance_with_vaccine" if vaccinated[other] else "infection_chance")
+                        if rng.random() < float(config[key]): exposures.append((index, other))
             for source, target in exposures:
-                if states[target] == "Susceptible":
-                    states[target], previous[target], ends[target] = "Exposed", True, absolute + rng.uniform(*config["exposed_duration_days"]) * 1440; infected[source] += 1; schedule(target)
-                    state_counts["Susceptible"] -= 1; state_counts["Exposed"] += 1
+                if states[target] == susceptible:
+                    states[target], previously_infected[target], ends[target] = exposed, True, absolute + rng.uniform(*config["exposed_duration_days"]) * 1440; infected_counts[source] += 1; schedule(target)
+                    state_counts[susceptible] -= 1; state_counts[exposed] += 1
             if seird_path is not None:
-                seird_writer.writerow({"tick": absolute // tick_minutes, "minute": absolute, **{key.casefold(): value for key, value in state_counts.items()}})
-            for agent in agents:
-                if states[agent.id] == "Dead" or (trace_ids is not None and str(agent.id) not in trace_ids): continue
-                location, activity = current[agent.id]; building = buildings[location]
-                writer.writerow({"tick": absolute // tick_minutes, "agent_id": agent.id, "disease_state": states[agent.id], "lat": f"{building.latitude:.8f}", "lon": f"{building.longitude:.8f}", "n_infected": infected[agent.id], "agents_contacted": json.dumps(sorted(set(contacts[agent.id]))), "needs": json.dumps({key: round(value, 4) for key, value in agent.needs.items()}, sort_keys=True), "location_category": activity})
+                seird_writer.writerow({"tick": absolute // tick_minutes, "minute": absolute, "susceptible": state_counts[susceptible], "exposed": state_counts[exposed], "infectious": state_counts[infectious], "recovered": state_counts[recovered], "dead": state_counts[dead]})
+            for index in traced_indexes:
+                if states[index] == dead: continue
+                agent, building = agents[index], buildings[current_location[index]]
+                writer.writerow({"tick": absolute // tick_minutes, "agent_id": agent_ids[index], "disease_state": labels[states[index]], "lat": f"{building.latitude:.8f}", "lon": f"{building.longitude:.8f}", "n_infected": int(infected_counts[index]), "agents_contacted": json.dumps([int(agent_ids[other]) for other in sorted(set(contacts[index]))]), "needs": json.dumps({key: round(value, 4) for key, value in agent.needs.items()}, sort_keys=True), "location_category": current_activity[index]})
             _progress("Disease ticks", tick_number, total_ticks)
 
 

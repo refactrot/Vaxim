@@ -8,8 +8,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import importlib.util
 import json
 import math
+import os
+import sys
+import types
+from contextlib import contextmanager
 from collections import defaultdict
 from pathlib import Path
 
@@ -40,6 +45,136 @@ def _number(value: object) -> float | None:
         return result if math.isfinite(result) else None
     except (TypeError, ValueError):
         return None
+
+
+def _assip_script_modules():
+    """Load the unmodified ASSIP-26 path builder and WebGL renderer."""
+    root = Path(os.environ.get("ASSIP_26_ROOT", Path(__file__).resolve().parents[3] / "ASSIP-26"))
+    scripts = root / "scripts"
+    if not (scripts / "render_tick_webgl.py").is_file():
+        raise FileNotFoundError("ASSIP-26 renderer was not found; set ASSIP_26_ROOT to its repository path")
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    # The exact renderer uses alive-progress only for terminal cosmetics. Keep
+    # it runnable in an existing Vaxim environment before dependencies refresh.
+    if "alive_progress" not in sys.modules:
+        try:
+            import alive_progress  # noqa: F401
+        except ModuleNotFoundError:
+            fallback = types.ModuleType("alive_progress")
+            @contextmanager
+            def alive_bar(_total, *args, **kwargs):
+                yield lambda: None
+            fallback.alive_bar = alive_bar
+            sys.modules["alive_progress"] = fallback
+    def load(name: str):
+        spec = importlib.util.spec_from_file_location(name, scripts / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        # ASSIP asks csv for ``sys.maxsize`` at import time.  On Windows that
+        # value exceeds the C-long accepted by csv.field_size_limit, so retain
+        # ASSIP's behaviour with the platform's largest accepted value.
+        original_field_size_limit = csv.field_size_limit
+
+        def windows_safe_field_size_limit(limit=None):
+            try:
+                return original_field_size_limit(limit)
+            except OverflowError:
+                return original_field_size_limit(2**31 - 1)
+
+        sys.modules[name] = module
+        csv.field_size_limit = windows_safe_field_size_limit
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            csv.field_size_limit = original_field_size_limit
+        return module
+    return load("generate_agent_paths_fast"), load("render_tick_webgl")
+
+
+def _assip_network_files(road_edges_path: Path, output: Path) -> tuple[Path, Path]:
+    """Adapt Vaxim road edges to the exact CSV contract ASSIP's router reads."""
+    nodes: dict[str, tuple[str, str]] = {}
+    edges_path, nodes_path = output / "need_webgl_edges.csv", output / "need_webgl_nodes.csv"
+    with road_edges_path.open(newline="", encoding="utf-8-sig") as source, edges_path.open("w", newline="", encoding="utf-8") as destination:
+        reader = csv.DictReader(source); writer = csv.DictWriter(destination, fieldnames=["from_node", "to_node", "length_m"]); writer.writeheader()
+        for row in reader:
+            origin, target = row["from_node_id"], row["to_node_id"]
+            nodes.setdefault(origin, (row["from_longitude"], row["from_latitude"]))
+            nodes.setdefault(target, (row["to_longitude"], row["to_latitude"]))
+            writer.writerow({"from_node": origin, "to_node": target, "length_m": row["length_meters"]})
+    with nodes_path.open("w", newline="", encoding="utf-8") as destination:
+        writer = csv.DictWriter(destination, fieldnames=["node_id", "lon", "lat"]); writer.writeheader()
+        writer.writerows({"node_id": node_id, "lon": lon, "lat": lat} for node_id, (lon, lat) in nodes.items())
+    return nodes_path, edges_path
+
+
+def _representative_tick_trace(ticks_path: Path, population_path: Path, output: Path, max_agents: int, seed: int) -> Path:
+    """Stream just the representative Vaxim agents into an ASSIP-ready trace."""
+    selected = representative_agent_ids(population_path, max_agents, seed)
+    sampled_path = output / "need_webgl_sample_ticks.csv"
+    with ticks_path.open(newline="", encoding="utf-8-sig") as source, sampled_path.open("w", newline="", encoding="utf-8") as destination:
+        reader = csv.DictReader(source)
+        if not reader.fieldnames or "agent_id" not in reader.fieldnames:
+            raise ValueError(f"{ticks_path} must contain an agent_id column")
+        writer = csv.DictWriter(destination, fieldnames=reader.fieldnames)
+        writer.writeheader()
+        for row in reader:
+            if str(row.get("agent_id") or "").strip() in selected:
+                writer.writerow(row)
+    return sampled_path
+
+
+def _yes_no(value: object) -> str:
+    return "Yes" if str(value or "").strip().lower() in {"1", "1.0", "true", "yes"} else "No"
+
+
+def _read_vaxim_card_demographics(population_path: Path, agent_ids: set[str]) -> dict[str, list[str]]:
+    """Translate Vaxim population fields into the compact ASSIP click-card payload."""
+    demographics: dict[str, list[str]] = {}
+    with population_path.open(newline="", encoding="utf-8-sig") as source:
+        reader = csv.DictReader(source)
+        if "agent_id" not in (reader.fieldnames or []):
+            raise ValueError(f"{population_path} is missing required column: agent_id")
+        for row in reader:
+            agent_id = str(row.get("agent_id") or "").strip()
+            if agent_id not in agent_ids:
+                continue
+            sex = str(row.get("sex") or "Unknown").strip().replace("_", " ").title() or "Unknown"
+            race = str(row.get("race_ethnicity") or "Unknown").strip().replace("_", " ").title() or "Unknown"
+            age = str(row.get("age_group") or "Unknown").strip() or "Unknown"
+            education = str(row.get("education") or "").strip().lower()
+            income = str(row.get("household_income") or "Unknown").strip().replace("_", " ").title() or "Unknown"
+            demographics[agent_id] = [
+                _yes_no(row.get("vaccinated")),
+                sex,
+                race,
+                age,
+                "Yes" if "bachelor" in education or "graduate" in education else "No",
+                income,
+                _yes_no(row.get("health_insured")),
+            ]
+            if len(demographics) == len(agent_ids):
+                break
+    return demographics
+
+
+def _apply_vaxim_card_demographics(output: Path, population_path: Path) -> None:
+    """Keep ASSIP's card UI while supplying Vaxim's actual demographic values."""
+    data_path = output.with_suffix(".json")
+    payload = json.loads(data_path.read_text(encoding="utf-8"))
+    agent_ids = {str(agent[0]) for agent in payload.get("agents", [])}
+    payload["demographics"] = _read_vaxim_card_demographics(population_path, agent_ids)
+    data_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+
+    source = """['Vaccine', 'Depression', 'Sex', 'Race', 'Age bracket', \"Bachelor's\", 'Income', 'Health insured']
+          .forEach((label, index) => addAgentRow(rows, label, values[index]));"""
+    replacement = """[['Vaccine', 0], ['Sex', 1], ['Race', 2], ['Age bracket', 3], [\"Bachelor's\", 4], ['Income', 5], ['Health insured', 6]]
+          .forEach(([label, index]) => addAgentRow(rows, label, values[index]));"""
+    html = output.read_text(encoding="utf-8")
+    if source not in html:
+        raise RuntimeError("Could not locate the ASSIP demographic-card rows to adapt")
+    output.write_text(html.replace(source, replacement, 1), encoding="utf-8")
 
 
 def _load_ticks(path: Path, max_agents: int | None, tick_minutes: int, selected_agent_ids: set[str] | None = None) -> tuple[dict[str, list[dict]], list[list[int]]]:
@@ -145,36 +280,27 @@ fetch(DATA_URL).then(r=>r.json()).then(d=>{{data=d;document.querySelector('#time
 
 
 def generate_webgl_visualization(ticks_path: str | Path, road_edges_path: str | Path, output_html: str | Path, *, population_path: str | Path | None = None, seird_path: str | Path | None = None, tick_minutes: int = 5, max_agents: int | None = 1_000, seed: int = 42) -> dict[str, Path]:
-    """Route ABM movements along roads and write an interactive WebGL viewer."""
-    print("Loading ABM tick trace and aggregating SEIRD counts...", flush=True)
-    selected = None
-    if population_path is not None and max_agents is not None:
-        print(f"Selecting a representative {max_agents:,}-agent display sample...", flush=True)
-        selected = representative_agent_ids(population_path, max_agents, seed)
-    elif max_agents is not None:
-        print(f"Using the first {max_agents:,} tick-trace agents; pass --population for representative sampling.", flush=True)
-    ticks, series = _load_ticks(Path(ticks_path), max_agents, tick_minutes, selected)
-    if seird_path is not None:
-        print(f"Loading full-population SEIRD counts: {seird_path}", flush=True)
-        series = load_seird_counts(seird_path)
-    print(f"Loading road graph: {road_edges_path}", flush=True)
-    graph = load_road_graph(road_edges_path)
-    print(f"Routing {len(ticks):,} displayed agents along road paths...", flush=True)
-    agents = {}
-    for index, (agent_id, values) in enumerate(ticks.items(), 1):
-        agents[agent_id] = _route_agent_ticks(graph, values)
-        _progress("Road routing", index, len(ticks))
-    points = [point for agent in agents.values() for point in agent["path"]]
-    center = [sum(point[0] for point in points) / len(points), sum(point[1] for point in points) / len(points)]
-    tick_values = [value["tick"] for values in ticks.values() for value in values]
+    """Use ASSIP-26's unmodified path router and WebGL renderer."""
     output = Path(output_html); output.parent.mkdir(parents=True, exist_ok=True)
-    payload = output.with_suffix(".json")
-    print(f"Writing viewer payload: {payload}", flush=True)
-    payload.write_text(json.dumps({"agents": agents, "seirdSeries": series, "tickRange": [min(tick_values), max(tick_values)]}, separators=(",", ":")), encoding="utf-8")
-    print(f"Writing WebGL viewer: {output}", flush=True)
-    output.write_text(_html(payload.name, center), encoding="utf-8")
-    print("WebGL viewer generation complete.", flush=True)
-    return {"html": output, "data": payload}
+    path_builder, renderer = _assip_script_modules()
+    print("Normalizing Vaxim road edges for the ASSIP router...", flush=True)
+    nodes_path, edges_path = _assip_network_files(Path(road_edges_path), output.parent)
+    trace_path = Path(ticks_path)
+    if population_path is not None and max_agents is not None:
+        print(f"Selecting {max_agents:,} representative agents for the animation...", flush=True)
+        trace_path = _representative_tick_trace(trace_path, Path(population_path), output.parent, max_agents, seed)
+    print("Loading temporal ABM ticks and full SEIRD series...", flush=True)
+    ticks, nodes, series = path_builder.load_temporal_inputs(trace_path, nodes_path, max_agents=None if trace_path != Path(ticks_path) else max_agents, tick_minutes=tick_minutes)
+    if seird_path is not None:
+        series = load_seird_counts(seird_path)
+    paths_path = output.with_name("need_agent_paths_temporal.csv")
+    print("Routing observed mobility changes on the road network...", flush=True)
+    path_builder.generate_temporal_paths(ticks, nodes, edges_path, paths_path, 8, max_agents, 16)
+    print("Rendering the original ASSIP-26 WebGL viewer...", flush=True)
+    renderer.make_html(paths_path, output, "agent_id", "path", "disease_states", 45.0, max_agents, 30.0, 1, 200, series, None)
+    if population_path is not None:
+        _apply_vaxim_card_demographics(output, Path(population_path))
+    return {"html": output, "data": output.with_suffix(".json"), "paths": paths_path}
 
 
 def main() -> None:

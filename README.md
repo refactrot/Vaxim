@@ -395,6 +395,13 @@ per-agent trace is genuinely needed. `vaxim.abm.decision_maker` also exposes `sh
 `vaccinate(agent)` placeholders, each returning `0.5`; v1 intentionally does
 not invoke them so they do not alter the calibrated mobility behavior.
 
+The default profile now uses 60-minute ticks for practical county-scale runs.
+Its infection and reinfection probabilities compound the former 5-minute
+values over an hour, while it uses one bounded contact batch per hour. This is
+a performance-oriented approximation:
+arrivals and disease transitions are visible hourly, so validate outcomes
+against the original 5-minute profile before using it for calibration.
+
 Generate the road-routed interactive WebGL viewer after a simulation by passing
 the tick trace and Vaxim's directed OSM road-edge CSV. It animates agents along
 shortest road paths, supports selecting/following an agent, and includes a

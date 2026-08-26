@@ -1,7 +1,10 @@
 # Edit these scenario constants directly or pass a copied config file to the CLI.
 seed: 42
 simulation_days: 7
-tick_minutes: 5
+# Hourly replay is substantially faster than the original 5-minute profile.
+# Probabilities below compound 12 five-minute opportunities. The hourly model
+# intentionally uses one contact batch rather than twelve for speed.
+tick_minutes: 60
 
 # Movement and daily schedule (minutes after midnight).
 wake_minute_min: 360
@@ -24,12 +27,16 @@ mandatory_return_home_probability: 0.25
 flexible_return_home_probability: 0.25
 retain_excess_need: true
 
-# Co-location disease dynamics. Probabilities are per possible contact per tick.
+# Co-location disease dynamics. Probabilities are per possible contact per
+# 60-minute tick, compounded from the former 5-minute values.
 infectious_start_rate: 0.0169
-infection_chance: 0.01
-infection_chance_with_vaccine: 0.005
-reinfection_chance: 0.005
-reinfection_chance_with_vaccine: 0.0025
+infection_chance: 0.113615
+infection_chance_with_vaccine: 0.058378
+reinfection_chance: 0.058378
+reinfection_chance_with_vaccine: 0.029594
+# One batch per hour is the performance-oriented approximation. Raising this
+# toward 12 increases fidelity to the former contact count but also runtime.
+contact_opportunity_multiplier: 1
 exposed_duration_days: [1.0, 2.0]
 infection_duration_days: [1.0, 5.0]
 immunity_duration_days: [10.0, 20.0]
