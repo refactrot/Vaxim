@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import html
 import json
+import math
 import re
 from pathlib import Path
 from typing import Iterable
@@ -16,6 +17,8 @@ import matplotlib.pyplot as plt
 
 from vaxim.mobility.weekly_validation import validate_weekly_assignment
 from vaxim.routing import NoPathError, load_road_graph
+from .mua_optimizer import _load_mua_geometries
+from .optimizer import Location, _point_in_geojson, geodesic_distance_km, load_client_activity_locations, load_poi_locations
 
 
 _HEX_COLOR = re.compile(r"^#?[0-9a-fA-F]{6}$")
@@ -177,6 +180,302 @@ def generate_pareto_frontier_plot(
     return image
 
 
+def generate_split_triangle_tradeoff_plots(
+    split_triangle_csv: str | Path,
+    *,
+    output_dir: str | Path | None = None,
+) -> dict[str, Path]:
+    """Write fleet, routine-radius, and MUA-radius tradeoff plots."""
+
+    source = Path(split_triangle_csv)
+    if not source.is_file():
+        raise FileNotFoundError(f"Split-triangle CSV was not found: {source}")
+    with source.open(newline="", encoding="utf-8-sig") as handle:
+        grouped: dict[str, dict[str, str]] = {}
+        for row in csv.DictReader(handle):
+            if row.get("profile_id"):
+                grouped.setdefault(row["profile_id"], row)
+    if not grouped:
+        raise ValueError(f"Split-triangle CSV has no profile rows: {source}")
+    records: list[dict[str, float | str | None]] = []
+    for profile_id, row in sorted(grouped.items()):
+        try:
+            records.append({
+                "profile": profile_id,
+                "vans": float(row["fleet_cap"]),
+                "routine_radius": float(row["routine_radius_km"]) if row.get("routine_radius_km") else None,
+                "mua_radius": float(row["mua_radius_km"]) if row.get("mua_radius_km") else None,
+                "routine_target": float(row.get("routine_coverage_target") or 0),
+                "mua_target": float(row.get("mua_coverage_target") or 0),
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not records:
+        raise ValueError("No usable split-triangle profile metrics were found")
+    destination = Path(output_dir) if output_dir else source.parent
+    destination.mkdir(parents=True, exist_ok=True)
+    def radius_label(target_key: str, name: str) -> str:
+        targets = {float(record[target_key]) for record in records if float(record[target_key]) > 0}
+        return f"{next(iter(targets)):.0%} {name} coverage radius (km)" if len(targets) == 1 else f"{name} coverage radius (km)"
+
+    routine_label = radius_label("routine_target", "routine")
+    mua_label = radius_label("mua_target", "MUA/P home-resident")
+
+    def draw(x_key: str, y_key: str, x_label: str, y_label: str, name: str) -> Path:
+        plotted = [record for record in records if record[x_key] is not None and record[y_key] is not None]
+        if not plotted:
+            raise ValueError(f"No profiles contain both {x_key} and {y_key}")
+        image = destination / name
+        figure, axis = plt.subplots(figsize=(7.5, 5.2), constrained_layout=True)
+        xs = [float(record[x_key]) for record in plotted]
+        ys = [float(record[y_key]) for record in plotted]
+        axis.scatter(xs, ys, color="#175cd3", s=52, zorder=2)
+        for record, x, y in zip(plotted, xs, ys):
+            axis.annotate(str(record["profile"]), (x, y), textcoords="offset points", xytext=(5, 5), fontsize=8)
+        axis.set_xlabel(x_label)
+        axis.set_ylabel(y_label)
+        axis.grid(alpha=0.3, zorder=0)
+        figure.savefig(image, dpi=180, bbox_inches="tight")
+        plt.close(figure)
+        return image
+
+    return {
+        "vans_by_routine_radius": draw("routine_radius", "vans", routine_label, "Mobile-van fleet cap", "split_triangle_vans_by_routine_radius.png"),
+        "vans_by_mua_radius": draw("mua_radius", "vans", mua_label, "Mobile-van fleet cap", "split_triangle_vans_by_mua_radius.png"),
+        "routine_radius_by_mua_radius": draw("mua_radius", "routine_radius", mua_label, routine_label, "split_triangle_routine_radius_by_mua_radius.png"),
+    }
+
+
+def generate_split_triangle_priority_plot(
+    split_triangle_csv: str | Path,
+    fleet_cap: int,
+    *,
+    output_path: str | Path | None = None,
+) -> Path:
+    """Plot coverage versus desert priorities for one fixed total fleet size."""
+
+    source = Path(split_triangle_csv)
+    with source.open(newline="", encoding="utf-8-sig") as handle:
+        profiles: dict[str, dict[str, str]] = {}
+        for row in csv.DictReader(handle):
+            if row.get("profile_id"):
+                profiles.setdefault(row["profile_id"], row)
+    points = []
+    for profile_id, row in sorted(profiles.items()):
+        try:
+            if int(row["fleet_cap"]) == fleet_cap:
+                points.append((profile_id, float(row["coverage_weight"]), float(row["desert_weight"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not points:
+        raise ValueError(f"No split-triangle profiles have fleet cap K={fleet_cap}")
+    destination = Path(output_path) if output_path else source.with_name(f"split_triangle_k{fleet_cap}_desert_vs_coverage.png")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    figure, axis = plt.subplots(figsize=(6.5, 5.2), constrained_layout=True)
+    axis.plot([coverage for _profile, coverage, _desert in points], [desert for _profile, _coverage, desert in points], color="#175cd3", linewidth=1.5, zorder=1)
+    axis.scatter([coverage for _profile, coverage, _desert in points], [desert for _profile, _coverage, desert in points], color="#175cd3", s=60, zorder=2)
+    for profile, coverage, desert in points:
+        axis.annotate(profile, (coverage, desert), textcoords="offset points", xytext=(5, 5), fontsize=8)
+    axis.set_title(f"K={fleet_cap}: coverage versus desert allocation priority")
+    axis.set_xlabel("Coverage priority weight")
+    axis.set_ylabel("Desert priority weight")
+    axis.set_xlim(-.05, 1.05); axis.set_ylim(-.05, 1.05)
+    axis.set_aspect("equal", adjustable="box")
+    axis.grid(alpha=.3)
+    figure.savefig(destination, dpi=180, bbox_inches="tight")
+    plt.close(figure)
+    return destination
+
+
+def generate_split_triangle_radius_tradeoff_plot(
+    split_triangle_csv: str | Path,
+    fleet_cap: int,
+    *,
+    output_path: str | Path | None = None,
+) -> Path:
+    """Plot achieved routine and MUA/P service radii for one fleet cap."""
+
+    source = Path(split_triangle_csv)
+    with source.open(newline="", encoding="utf-8-sig") as handle:
+        profiles: dict[str, dict[str, str]] = {}
+        for row in csv.DictReader(handle):
+            if row.get("profile_id"):
+                profiles.setdefault(row["profile_id"], row)
+    points: list[tuple[str, float, float]] = []
+    omitted: list[str] = []
+    for profile_id, row in sorted(profiles.items()):
+        try:
+            if int(row["fleet_cap"]) != fleet_cap:
+                continue
+            points.append((profile_id, float(row["mua_radius_km"]), float(row["routine_radius_km"])))
+        except (KeyError, TypeError, ValueError):
+            omitted.append(profile_id)
+    if not points:
+        raise ValueError(f"No K={fleet_cap} profiles have both a routine and MUA/P service radius")
+    destination = Path(output_path) if output_path else source.with_name(f"split_triangle_k{fleet_cap}_mua_vs_routine_radius.png")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    figure, axis = plt.subplots(figsize=(6.8, 5.2), constrained_layout=True)
+    axis.plot([mua for _profile, mua, _routine in points], [routine for _profile, _mua, routine in points], color="#175cd3", linewidth=1.5, zorder=1)
+    axis.scatter([mua for _profile, mua, _routine in points], [routine for _profile, _mua, routine in points], color="#175cd3", s=60, zorder=2)
+    for profile, mua, routine in points:
+        axis.annotate(profile, (mua, routine), textcoords="offset points", xytext=(5, 5), fontsize=8)
+    axis.set_title(f"K={fleet_cap}: MUA/P versus routine access tradeoff")
+    axis.set_xlabel("MUA/P 95% home-resident coverage radius (km)")
+    axis.set_ylabel("Routine 95% activity-path coverage radius (km)")
+    axis.grid(alpha=.3)
+    if omitted:
+        axis.text(.02, .02, "Not plotted (one radius undefined): " + ", ".join(omitted), transform=axis.transAxes, fontsize=8, va="bottom")
+    figure.savefig(destination, dpi=180, bbox_inches="tight")
+    plt.close(figure)
+    return destination
+
+
+def generate_split_triangle_all_van_radius_tradeoff_plot(
+    split_triangle_csv: str | Path,
+    trip_legs_csv: str | Path,
+    poi_csv: str | Path,
+    population_csv: str | Path,
+    mua_geojson: str | Path,
+    fleet_cap: int,
+    *,
+    quantile: float = .99,
+    output_path: str | Path | None = None,
+) -> Path:
+    """Plot routine and MUA/P access radii to the nearest van of either type."""
+
+    if not 0 < quantile <= 1:
+        raise ValueError("quantile must be in (0, 1]")
+    source = Path(split_triangle_csv)
+    with source.open(newline="", encoding="utf-8-sig") as handle:
+        grouped: dict[str, list[dict[str, str]]] = {}
+        for row in csv.DictReader(handle):
+            if row.get("profile_id"):
+                grouped.setdefault(row["profile_id"], []).append(row)
+    pois = load_poi_locations(poi_csv)
+    client_activities = load_client_activity_locations(trip_legs_csv, pois)
+    geometries, _cache_key, _cached = _load_mua_geometries(mua_geojson)
+    wanted_clients = set(client_activities)
+    mua_homes: list[Location] = []
+    with Path(population_csv).open(newline="", encoding="utf-8-sig") as handle:
+        for row in csv.DictReader(handle):
+            client_id = (row.get("agent_id") or "").strip()
+            if client_id not in wanted_clients:
+                continue
+            try:
+                longitude, latitude = float(row["home_longitude"]), float(row["home_latitude"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if any(min_lon <= longitude <= max_lon and min_lat <= latitude <= max_lat and _point_in_geojson(longitude, latitude, geometry) for geometry, (min_lon, min_lat, max_lon, max_lat) in geometries):
+                mua_homes.append(Location(f"home:{client_id}", longitude, latitude))
+
+    def percentile(values: list[float]) -> float:
+        values.sort()
+        return values[max(0, math.ceil(len(values) * quantile) - 1)]
+
+    points: list[tuple[str, float, float]] = []
+    for profile_id, rows in sorted(grouped.items()):
+        common = rows[0]
+        try:
+            if int(common["fleet_cap"]) != fleet_cap:
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        vans = [Location(row["site_id"], float(row["longitude"]), float(row["latitude"])) for row in rows if row.get("row_type") in {"routine_van", "mua_van", "mobile_van"} and row.get("longitude") and row.get("latitude")]
+        if not vans:
+            continue
+        routine_distances = [
+            min(geodesic_distance_km(pois[activity_id].longitude, pois[activity_id].latitude, van.longitude, van.latitude) for activity_id in activities for van in vans)
+            for activities in client_activities.values()
+        ]
+        mua_distances = [
+            min(geodesic_distance_km(home.longitude, home.latitude, van.longitude, van.latitude) for van in vans)
+            for home in mua_homes
+        ]
+        if mua_distances:
+            points.append((profile_id, percentile(mua_distances), percentile(routine_distances)))
+    if not points:
+        raise ValueError(f"No K={fleet_cap} profiles have selected vans and MUA/P homes")
+    destination = Path(output_path) if output_path else source.with_name(f"split_triangle_k{fleet_cap}_all_van_mua_vs_routine_radius.png")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    label = f"{quantile:.0%} access radius to nearest selected van (km)"
+    figure, axis = plt.subplots(figsize=(6.8, 5.2), constrained_layout=True)
+    axis.plot([mua for _profile, mua, _routine in points], [routine for _profile, _mua, routine in points], color="#175cd3", linewidth=1.5, zorder=1)
+    axis.scatter([mua for _profile, mua, _routine in points], [routine for _profile, _mua, routine in points], color="#175cd3", s=60, zorder=2)
+    for profile, mua, routine in points:
+        axis.annotate(profile, (mua, routine), textcoords="offset points", xytext=(5, 5), fontsize=8)
+    axis.set_title(f"K={fleet_cap}: all-van MUA/P versus routine access")
+    axis.set_xlabel(f"MUA/P-home {label}")
+    axis.set_ylabel(f"Routine-path {label}")
+    axis.grid(alpha=.3)
+    figure.savefig(destination, dpi=180, bbox_inches="tight")
+    plt.close(figure)
+    return destination
+
+
+def write_all_van_access_frontier(
+    allocation_csv: str | Path,
+    trip_legs_csv: str | Path,
+    poi_csv: str | Path,
+    population_csv: str | Path,
+    mua_geojson: str | Path,
+    *,
+    quantile: float = .90,
+) -> tuple[Path, Path]:
+    """Evaluate all allocation plans on shared all-van access metrics and filter dominance."""
+
+    source = Path(allocation_csv)
+    with source.open(newline="", encoding="utf-8-sig") as handle:
+        grouped: dict[str, list[dict[str, str]]] = {}
+        for row in csv.DictReader(handle):
+            if row.get("profile_id"):
+                grouped.setdefault(row["profile_id"], []).append(row)
+    pois = load_poi_locations(poi_csv)
+    activities = load_client_activity_locations(trip_legs_csv, pois)
+    geometries, _cache_key, _cached = _load_mua_geometries(mua_geojson)
+    homes: list[Location] = []
+    with Path(population_csv).open(newline="", encoding="utf-8-sig") as handle:
+        for row in csv.DictReader(handle):
+            if (row.get("agent_id") or "").strip() not in activities:
+                continue
+            try: longitude, latitude = float(row["home_longitude"]), float(row["home_latitude"])
+            except (KeyError, TypeError, ValueError): continue
+            if any(a <= longitude <= c and b <= latitude <= d and _point_in_geojson(longitude, latitude, geometry) for geometry, (a, b, c, d) in geometries):
+                homes.append(Location("mua_home", longitude, latitude))
+    if not homes:
+        raise ValueError("No MUA/P homes matched the supplied evaluation population")
+    def percentile(values: list[float]) -> float:
+        return sorted(values)[math.ceil(len(values) * quantile) - 1]
+    metrics: list[dict[str, object]] = []
+    for profile_id, rows in sorted(grouped.items()):
+        vans = [Location(row["site_id"], float(row["longitude"]), float(row["latitude"])) for row in rows if row.get("row_type") in {"routine_van", "mua_van", "mobile_van"} and row.get("longitude") and row.get("latitude")]
+        if not vans: continue
+        routine = percentile([min(geodesic_distance_km(pois[a].longitude, pois[a].latitude, van.longitude, van.latitude) for a in client_activities for van in vans) for client_activities in activities.values()])
+        mua = percentile([min(geodesic_distance_km(home.longitude, home.latitude, van.longitude, van.latitude) for van in vans) for home in homes])
+        first = rows[0]
+        metrics.append({"profile_id": profile_id, "routine_vans": first.get("routine_van_count", ""), "mua_vans": first.get("mua_van_count", ""), "routine_radius_km": routine, "mua_home_radius_km": mua})
+    for record in metrics:
+        dominators = [other["profile_id"] for other in metrics if other is not record and other["routine_radius_km"] <= record["routine_radius_km"] and other["mua_home_radius_km"] <= record["mua_home_radius_km"] and (other["routine_radius_km"] < record["routine_radius_km"] or other["mua_home_radius_km"] < record["mua_home_radius_km"])]
+        record["pareto_optimal"] = not dominators
+        record["dominated_by"] = ";".join(str(value) for value in dominators)
+    metrics_csv = source.with_name("all_van_access_metrics.csv")
+    with metrics_csv.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=("profile_id", "routine_vans", "mua_vans", "routine_radius_km", "mua_home_radius_km", "pareto_optimal", "dominated_by")); writer.writeheader(); writer.writerows(metrics)
+    figure, axis = plt.subplots(figsize=(7, 5.4), constrained_layout=True)
+    for record in metrics:
+        color = "#175cd3" if record["pareto_optimal"] else "#98a2b3"
+        axis.scatter(record["mua_home_radius_km"], record["routine_radius_km"], color=color, s=60, zorder=2)
+        axis.annotate(str(record["profile_id"]), (record["mua_home_radius_km"], record["routine_radius_km"]), textcoords="offset points", xytext=(5, 5), fontsize=8)
+    frontier = sorted((record for record in metrics if record["pareto_optimal"]), key=lambda record: float(record["mua_home_radius_km"]))
+    axis.plot([record["mua_home_radius_km"] for record in frontier], [record["routine_radius_km"] for record in frontier], color="#175cd3", linewidth=1.5, zorder=1)
+    axis.set_title(f"All {quantile:.0%}-access allocation frontier")
+    axis.set_xlabel("MUA/P-home radius to nearest selected van (km)")
+    axis.set_ylabel("Routine-path radius to nearest selected van (km)")
+    axis.grid(alpha=.3)
+    plot = source.with_name("all_van_access_pareto_frontier.png")
+    figure.savefig(plot, dpi=180, bbox_inches="tight"); plt.close(figure)
+    return metrics_csv, plot
+
+
 def generate_all_optimizer_maps(
     frontier_csv: str | Path,
     healthcare_csv: str | Path,
@@ -211,20 +510,23 @@ def generate_optimizer_slider_map(
     for row in rows:
         if row.get("solution_id"):
             grouped.setdefault(row["solution_id"], []).append(row)
-    solutions: dict[int, dict[str, object]] = {}
+    solutions: dict[str, dict[str, object]] = {}
     for solution_rows in grouped.values():
         common = solution_rows[0]
         try:
-            budget = int(common["budget"])
             radius_m = float(common.get("radius_km") or 0) * 1000
         except (KeyError, ValueError):
+            continue
+        solution_key = common.get("profile_id") or common.get("budget")
+        if not solution_key:
             continue
         sites = [
             {"lat": float(row["latitude"]), "lon": float(row["longitude"]), "id": row.get("site_name") or row.get("site_id") or "Parking location"}
             for row in solution_rows
-            if row.get("row_type") == "mobile_van" and row.get("latitude") and row.get("longitude")
+            if row.get("row_type") in {"mobile_van", "routine_van", "mua_van"} and row.get("latitude") and row.get("longitude")
         ]
-        solutions[budget] = {"sites": sites, "radius": radius_m, "selected": int(common.get("mobile_van_count") or len(sites))}
+        label = solution_key if common.get("profile_id") else f"k={solution_key}"
+        solutions[solution_key] = {"sites": sites, "radius": radius_m, "selected": int(common.get("mobile_van_count") or len(sites)), "label": label}
     if not solutions:
         raise ValueError(f"Optimizer frontier CSV has no valid solutions: {frontier}")
     points = [{"lat": float(row["latitude"]), "lon": float(row["longitude"])} for row in health]
@@ -236,7 +538,77 @@ def generate_optimizer_slider_map(
     payload = json.dumps({"solutions": solutions, "health": health}, separators=(",", ":")).replace("</", "<\\/")
     output = Path(output_path) if output_path else frontier.with_name(f"{frontier.stem}_slider_map.html")
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mobile-van Pareto frontier</title><link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"><style>body{{margin:0;font-family:system-ui}}#controls{{height:58px;padding:8px 16px;box-sizing:border-box;background:#fff;position:relative;z-index:2}}#map{{height:calc(100vh - 58px)}}.van-pin{{background:transparent;border:0}}.legend{{background:#fff;padding:8px}}</style></head><body><div id="controls"><b>Mobile-van budget: <span id="value"></span></b><input id="slider" type="range" min="0" max="{len(solutions)-1}" value="0" step="1" style="width:280px"><span id="detail"></span></div><div id="map"></div><script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script>const data={payload},ks=Object.keys(data.solutions).map(Number).sort((a,b)=>a-b),map=L.map('map').setView([{center[0]:.6f},{center[1]:.6f}],10);L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',{{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}}).addTo(map);data.health.forEach(x=>L.circleMarker([+x.latitude,+x.longitude],{{radius:4,color:'#18794e',fillOpacity:.8}}).addTo(map).bindPopup('Existing healthcare'));const vans=L.layerGroup().addTo(map),s=document.getElementById('slider'),v=document.getElementById('value'),d=document.getElementById('detail');function pinIcon(){{const svg='<svg width="30" height="42" viewBox="0 0 24 34" xmlns="http://www.w3.org/2000/svg"><path d="M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z" fill="#175cd3" stroke="#fff" stroke-width="1.4"/><circle cx="12" cy="12" r="4.2" fill="#fff"/></svg>';return L.divIcon({{className:'van-pin',html:svg,iconSize:[30,42],iconAnchor:[15,42],popupAnchor:[0,-38]}})}}function draw(){{const z=data.solutions[ks[s.value]];v.textContent='k='+ks[s.value];d.textContent=' — '+z.selected+' selected, radius '+(z.radius/1000).toFixed(3)+' km';vans.clearLayers();z.sites.forEach(x=>{{L.marker([x.lat,x.lon],{{icon:pinIcon()}}).addTo(vans).bindPopup('Mobile vaccination van: '+x.id);L.circle([x.lat,x.lon],{{radius:z.radius,color:'#175cd3',fillColor:'#175cd3',fillOpacity:.08,weight:1}}).addTo(vans)}})}}s.oninput=draw;draw();const legend=L.control({{position:'bottomleft'}});legend.onAdd=()=>{{const box=L.DomUtil.create('div','legend');box.innerHTML='Green: existing healthcare<br>Blue pin/circle: mobile van and optimized radius';return box}};legend.addTo(map);</script></body></html>''', encoding="utf-8")
+    output.write_text(f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mobile-van placement frontier</title><link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"><style>body{{margin:0;font-family:system-ui}}#controls{{height:58px;padding:8px 16px;box-sizing:border-box;background:#fff;position:relative;z-index:2}}#map{{height:calc(100vh - 58px)}}.van-pin{{background:transparent;border:0}}.legend{{background:#fff;padding:8px}}</style></head><body><div id="controls"><b>Plan: <span id="value"></span></b><input id="slider" type="range" min="0" max="{len(solutions)-1}" value="0" step="1" style="width:280px"><span id="detail"></span></div><div id="map"></div><script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script>const data={payload},ks=Object.keys(data.solutions),map=L.map('map').setView([{center[0]:.6f},{center[1]:.6f}],10);L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',{{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}}).addTo(map);data.health.forEach(x=>L.circleMarker([+x.latitude,+x.longitude],{{radius:4,color:'#18794e',fillOpacity:.8}}).addTo(map).bindPopup('Existing healthcare'));const vans=L.layerGroup().addTo(map),s=document.getElementById('slider'),v=document.getElementById('value'),d=document.getElementById('detail');function pinIcon(){{const svg='<svg width="30" height="42" viewBox="0 0 24 34" xmlns="http://www.w3.org/2000/svg"><path d="M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z" fill="#175cd3" stroke="#fff" stroke-width="1.4"/><circle cx="12" cy="12" r="4.2" fill="#fff"/></svg>';return L.divIcon({{className:'van-pin',html:svg,iconSize:[30,42],iconAnchor:[15,42],popupAnchor:[0,-38]}})}}function draw(){{const z=data.solutions[ks[s.value]];v.textContent=z.label;d.textContent=' — '+z.selected+' selected, radius '+(z.radius/1000).toFixed(3)+' km';vans.clearLayers();z.sites.forEach(x=>{{L.marker([x.lat,x.lon],{{icon:pinIcon()}}).addTo(vans).bindPopup('Mobile vaccination van: '+x.id);L.circle([x.lat,x.lon],{{radius:z.radius,color:'#175cd3',fillColor:'#175cd3',fillOpacity:.08,weight:1}}).addTo(vans)}})}}s.oninput=draw;draw();const legend=L.control({{position:'bottomleft'}});legend.onAdd=()=>{{const box=L.DomUtil.create('div','legend');box.innerHTML='Green: existing healthcare<br>Blue pin/circle: mobile van and optimized radius';return box}};legend.addTo(map);</script></body></html>''', encoding="utf-8")
+    return output
+
+
+def generate_epsilon_triangle_map(
+    frontier_csv: str | Path,
+    healthcare_csv: str | Path,
+    *,
+    output_path: str | Path | None = None,
+    mua_geojson: str | Path | None = None,
+) -> Path:
+    """Write a map controlled by a snapping coverage/desert/resources triangle.
+
+    The frontier must be produced by the fixed ε-constraint triangle optimizer.
+    Dragging or clicking in the triangle snaps to one of its recorded profiles.
+    """
+
+    frontier, healthcare = Path(frontier_csv), Path(healthcare_csv)
+    if not frontier.is_file() or not healthcare.is_file():
+        raise FileNotFoundError("Both the epsilon frontier CSV and healthcare CSV are required")
+    with frontier.open(newline="", encoding="utf-8-sig") as handle:
+        rows = list(csv.DictReader(handle))
+    with healthcare.open(newline="", encoding="utf-8-sig") as handle:
+        health = [row for row in csv.DictReader(handle) if row.get("latitude") and row.get("longitude")]
+    grouped: dict[str, list[dict[str, str]]] = {}
+    for row in rows:
+        profile_id = row.get("profile_id")
+        if profile_id:
+            grouped.setdefault(profile_id, []).append(row)
+    profiles: list[dict[str, object]] = []
+    for profile_id, profile_rows in sorted(grouped.items()):
+        common = profile_rows[0]
+        try:
+            coverage, desert, resources = (float(common[key]) for key in ("coverage_weight", "desert_weight", "resource_weight"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        sites = [
+            {"lat": float(row["latitude"]), "lon": float(row["longitude"]), "id": row.get("site_name") or row.get("site_id") or "Parking location"}
+            for row in profile_rows
+            if row.get("row_type") in {"mobile_van", "routine_van", "mua_van"} and row.get("latitude") and row.get("longitude")
+        ]
+        try:
+            radius_m = float(common.get("radius_km") or 0) * 1000
+        except ValueError:
+            radius_m = 0
+        profiles.append({
+            "id": profile_id, "coverage": coverage, "desert": desert, "resources": resources,
+            "sites": sites, "radius": radius_m, "selected": int(common.get("mobile_van_count") or len(sites)),
+            "covered": common.get("covered_clients") or "0", "total": common.get("total_clients") or "0",
+            "desertCovered": common.get("desert_covered_clients") or "0", "desertTotal": common.get("desert_total_clients") or "0",
+            "status": common.get("solver_status") or "UNKNOWN", "reason": common.get("infeasibility_reason") or "",
+        })
+    if not profiles:
+        raise ValueError("The frontier CSV has no epsilon triangle profiles")
+    points = [{"lat": float(row["latitude"]), "lon": float(row["longitude"])} for row in health]
+    for profile in profiles:
+        points.extend(profile["sites"])
+    if not points:
+        raise ValueError("The epsilon frontier and healthcare inventory contain no mappable coordinates")
+    center = (sum(point["lat"] for point in points) / len(points), sum(point["lon"] for point in points) / len(points))
+    mua_data: object = {"type": "FeatureCollection", "features": []}
+    if mua_geojson is not None:
+        mua_path = Path(mua_geojson)
+        if not mua_path.is_file():
+            raise FileNotFoundError(f"MUA GeoJSON was not found: {mua_path}")
+        with mua_path.open(encoding="utf-8") as handle:
+            mua_data = json.load(handle)
+    payload = json.dumps({"profiles": profiles, "health": health, "mua": mua_data}, separators=(",", ":")).replace("</", "<\\/")
+    output = Path(output_path) if output_path else frontier.with_name(f"{frontier.stem}_triangle_map.html")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ε-constraint placement triangle</title><link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"><style>body{{margin:0;font-family:system-ui,sans-serif}}#controls{{padding:8px 16px;background:#fff;position:relative;z-index:2}}#triangle{{display:block;width:min(360px,100%);height:auto;touch-action:none}}#triangle .frame{{fill:none;stroke:#222;stroke-width:2}}#triangle .guide{{stroke:#777;stroke-width:1}}#triangle .point{{fill:#175cd3;stroke:#fff;stroke-width:2;cursor:pointer}}#triangle .point.selected{{fill:#b42318;stroke:#111;stroke-width:3}}#triangle text{{font-size:13px;fill:#111}}#detail{{font-size:14px}}#map{{height:calc(100vh - 300px);min-height:420px}}.van-pin{{background:transparent;border:0}}.legend{{background:#fff;padding:8px}}</style></head><body><div id="controls"><strong>Coverage / MUA-P desert / resources</strong><svg id="triangle" viewBox="0 0 300 260" role="group" aria-label="Policy priority triangle"><path class="frame" d="M150 25 L30 225 L270 225 Z"></path><path class="guide" d="M90 125 L210 125 M90 125 L150 225 M210 125 L150 225"></path><text x="150" y="17" text-anchor="middle">Coverage</text><text x="20" y="247">Desert</text><text x="236" y="247">Resources</text></svg><div id="detail" aria-live="polite"></div></div><div id="map"></div><script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script>const data={payload};const map=L.map('map').setView([{center[0]:.6f},{center[1]:.6f}],10);L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',{{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}}).addTo(map);if(data.mua.features&&data.mua.features.length)L.geoJSON(data.mua,{{style:{{color:'#7a3e9d',weight:2,fillColor:'#b65fcf',fillOpacity:.16}}}}).addTo(map);data.health.forEach(x=>L.circleMarker([+x.latitude,+x.longitude],{{radius:4,color:'#18794e',fillOpacity:.8}}).addTo(map).bindPopup('Existing healthcare'));const vans=L.layerGroup().addTo(map),svg=document.getElementById('triangle'),detail=document.getElementById('detail');let selected=null;const xy=p=>[150*p.coverage+30*p.desert+270*p.resources,25*p.coverage+225*p.desert+225*p.resources];function pinIcon(){{const s='<svg width="30" height="42" viewBox="0 0 24 34" xmlns="http://www.w3.org/2000/svg"><path d="M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z" fill="#175cd3" stroke="#fff" stroke-width="1.4"/><circle cx="12" cy="12" r="4.2" fill="#fff"/></svg>';return L.divIcon({{className:'van-pin',html:s,iconSize:[30,42],iconAnchor:[15,42],popupAnchor:[0,-38]}})}}function choose(profile){{selected=profile;svg.querySelectorAll('.point').forEach(e=>e.classList.toggle('selected',e.dataset.id===profile.id));vans.clearLayers();if(profile.status==='INFEASIBLE'){{detail.textContent=profile.id+' is infeasible: '+profile.reason;return}}detail.textContent=profile.id+' — '+profile.selected+' vans; '+profile.covered+'/'+profile.total+' clients; '+profile.desertCovered+'/'+profile.desertTotal+' MUA/P clients; radius '+(profile.radius/1000).toFixed(3)+' km';profile.sites.forEach(site=>{{L.marker([site.lat,site.lon],{{icon:pinIcon()}}).addTo(vans).bindPopup('Mobile vaccination van: '+site.id);L.circle([site.lat,site.lon],{{radius:profile.radius,color:'#175cd3',fillColor:'#175cd3',fillOpacity:.08,weight:1}}).addTo(vans)}})}}data.profiles.forEach(profile=>{{const [x,y]=xy(profile),dot=document.createElementNS('http://www.w3.org/2000/svg','circle');dot.setAttribute('cx',x);dot.setAttribute('cy',y);dot.setAttribute('r',8);dot.setAttribute('class','point');dot.dataset.id=profile.id;dot.setAttribute('role','button');dot.setAttribute('tabindex','0');dot.setAttribute('aria-label',profile.id);dot.addEventListener('click',()=>choose(profile));dot.addEventListener('keydown',e=>{{if(e.key==='Enter'||e.key===' '){{e.preventDefault();choose(profile)}}}});svg.appendChild(dot)}});function snap(event){{const r=svg.getBoundingClientRect(),x=(event.clientX-r.left)*300/r.width,y=(event.clientY-r.top)*260/r.height;let nearest=data.profiles[0],best=Infinity;data.profiles.forEach(p=>{{const [px,py]=xy(p),d=(px-x)**2+(py-y)**2;if(d<best){{best=d;nearest=p}}}});choose(nearest)}}svg.addEventListener('pointerdown',e=>{{svg.setPointerCapture(e.pointerId);snap(e)}});svg.addEventListener('pointermove',e=>{{if(svg.hasPointerCapture(e.pointerId))snap(e)}});svg.addEventListener('pointerup',e=>svg.releasePointerCapture(e.pointerId));choose(data.profiles[0]);const legend=L.control({{position:'bottomleft'}});legend.onAdd=()=>{{const box=L.DomUtil.create('div','legend');box.innerHTML='Green: existing healthcare<br>Blue pin/circle: mobile van and optimized radius<br>Purple: HRSA MUA/P';return box}};legend.addTo(map);</script></body></html>''', encoding="utf-8")
     return output
 
 

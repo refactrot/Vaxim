@@ -10,6 +10,7 @@ from vaxim.deployment.optimizer import (
     MobileVaccinationOptimizer,
     OptimizationResult,
     OptimizationError,
+    EPSILON_TRIANGLE_PROFILES,
     build_distance_lookup,
     cluster_activity_locations,
     coverage_concentration,
@@ -17,12 +18,16 @@ from vaxim.deployment.optimizer import (
     geodesic_distance_km,
     load_healthcare_locations,
     write_frontier_csv,
+    write_epsilon_triangle_csv,
 )
 from vaxim.deployment.mua_optimizer import MuaPlacementInfeasibility, _distance, _homes_outside_healthcare_service, _select_and_snap_mua_clusters
+from vaxim.deployment.dual_optimizer import split_fleet_budget, triangle_mua_fraction
 from vaxim.deployment.visualizations import (
     generate_all_optimizer_maps,
+    generate_epsilon_triangle_map,
     generate_optimizer_map,
     generate_pareto_frontier_plot,
+    generate_split_triangle_tradeoff_plots,
 )
 from vaxim.preprocessing.data_downloader import DatasetDownloader
 
@@ -236,6 +241,65 @@ class MobileVanOptimizerTests(unittest.TestCase):
             self.assertIn("legend.addTo(map);", content)
             self.assertTrue(generate_pareto_frontier_plot(frontier).is_file())
             self.assertEqual(len(generate_all_optimizer_maps(frontier, healthcare)), 1)
+
+    def test_epsilon_triangle_profiles_enforce_mua_and_fleet_constraints(self) -> None:
+        desert_clients = frozenset({"two", "three"})
+        direct, desert_covered = self.optimizer.solve_epsilon_constraints(
+            0.01, coverage_target=2 / 3, desert_client_ids=desert_clients,
+            desert_coverage_target=0.5, fleet_cap=1,
+        )
+        self.assertLessEqual(len(direct.selected_sites), 1)
+        self.assertGreaterEqual(direct.covered_clients, 2)
+        self.assertGreaterEqual(desert_covered, 1)
+        results = self.optimizer.epsilon_triangle_frontier(
+            desert_client_ids=desert_clients, k_min=1, k_max=3,
+            coverage_min=1 / 3, coverage_max=1.0,
+            desert_coverage_min=0.0, desert_coverage_max=1.0,
+        )
+        self.assertEqual(len(results), len(EPSILON_TRIANGLE_PROFILES))
+        coverage_first = results[0]
+        resource_first = results[-1]
+        self.assertEqual(coverage_first.fleet_cap, 3)
+        self.assertEqual(resource_first.fleet_cap, 1)
+        self.assertIsNotNone(coverage_first.result)
+        self.assertGreaterEqual(coverage_first.result.covered_clients, 3)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = write_epsilon_triangle_csv(results, Path(temporary) / "triangle.csv")
+            with output.open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual({row["profile_id"] for row in rows}, {profile.profile_id for profile in EPSILON_TRIANGLE_PROFILES})
+            healthcare = Path(temporary) / "healthcare.csv"
+            with healthcare.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=("source_id", "name", "longitude", "latitude"))
+                writer.writeheader(); writer.writerow({"source_id": "clinic", "name": "Clinic", "longitude": 0, "latitude": 0})
+            triangle_page = generate_epsilon_triangle_map(output, healthcare)
+            content = triangle_page.read_text(encoding="utf-8")
+            self.assertIn('id="triangle"', content)
+            self.assertIn("setPointerCapture", content)
+            self.assertIn("triangle_10", content)
+
+    def test_split_triangle_uses_service_edge_for_routine_mua_ratio(self) -> None:
+        self.assertEqual(split_fleet_budget(6, 0), (6, 0))
+        self.assertEqual(split_fleet_budget(6, 1), (0, 6))
+        coverage, mixed, desert, resource = EPSILON_TRIANGLE_PROFILES[0], EPSILON_TRIANGLE_PROFILES[4], EPSILON_TRIANGLE_PROFILES[6], EPSILON_TRIANGLE_PROFILES[-1]
+        self.assertEqual(triangle_mua_fraction(coverage), 0)
+        self.assertEqual(triangle_mua_fraction(mixed), 0.5)
+        self.assertEqual(triangle_mua_fraction(desert), 1)
+        self.assertEqual(triangle_mua_fraction(resource), 0.5)
+
+    def test_split_triangle_tradeoff_plots(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "split_triangle.csv"
+            with source.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=("profile_id", "fleet_cap", "routine_radius_km", "routine_coverage_target", "mua_radius_km", "mua_coverage_target"))
+                writer.writeheader()
+                writer.writerows((
+                    {"profile_id": "triangle_01", "fleet_cap": 6, "routine_radius_km": 2.5, "routine_coverage_target": .99, "mua_radius_km": 5.0, "mua_coverage_target": .95},
+                    {"profile_id": "triangle_05", "fleet_cap": 4, "routine_radius_km": 3.0, "routine_coverage_target": .99, "mua_radius_km": 3.5, "mua_coverage_target": .95},
+                ))
+            plots = generate_split_triangle_tradeoff_plots(source)
+            self.assertEqual(len(plots), 3)
+            self.assertTrue(all(path.is_file() for path in plots.values()))
 
 
 if __name__ == "__main__":

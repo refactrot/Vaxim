@@ -10,20 +10,24 @@ from .services import DeploymentServices
 from .visualizations import (
     generate_all_optimizer_maps,
     generate_nhts_mobility_validation,
+    generate_epsilon_triangle_map,
     generate_optimizer_map,
     generate_optimizer_slider_map,
     generate_optimizer_visualizations,
     generate_pareto_frontier_plot,
     generate_split_fleet_slider_map,
+    generate_split_triangle_priority_plot,
+    generate_split_triangle_radius_tradeoff_plot,
+    generate_split_triangle_tradeoff_plots,
     generate_vaccination_route_map,
 )
 from .workflow_models import WorkflowRun
 
 _OPTIMIZER_EXPORTS = {
-    "CampaignInput", "MobileVaccinationOptimizer", "OptimizationError",
+    "CampaignInput", "EpsilonTriangleProfile", "EpsilonTriangleResult", "MobileVaccinationOptimizer", "OptimizationError",
     "build_distance_lookup", "find_min_radius", "generate_pareto_frontier",
-    "geodesic_distance_km", "load_client_activity_locations", "run_optimizer",
-    "solve_set_cover", "write_frontier_csv", "optimize_vaccination",
+    "geodesic_distance_km", "load_client_activity_locations", "run_epsilon_triangle_frontier", "run_optimizer",
+    "solve_set_cover", "write_epsilon_triangle_csv", "write_frontier_csv", "optimize_vaccination",
 }
 _ADAPTER_EXPORTS = {
     "development_optimizer", "development_simulator", "production_optimizer",
@@ -48,8 +52,8 @@ def __getattr__(name: str):
 __all__ = [
     "DeploymentPlan", "DeploymentReport", "DeploymentRequest", "DeploymentServices",
     "EpidemiologyBrief", "GeminiLLM", "GeminiGroundedResearcher", "WorkflowRun",
-    "WorkflowRunStore", "generate_nhts_mobility_validation", "generate_optimizer_map",
+    "WorkflowRunStore", "generate_nhts_mobility_validation", "generate_epsilon_triangle_map", "generate_optimizer_map",
     "generate_all_optimizer_maps", "generate_optimizer_slider_map", "generate_optimizer_visualizations",
-    "generate_pareto_frontier_plot", "generate_split_fleet_slider_map", "generate_vaccination_route_map",
+    "generate_pareto_frontier_plot", "generate_split_fleet_slider_map", "generate_split_triangle_priority_plot", "generate_split_triangle_radius_tradeoff_plot", "generate_split_triangle_tradeoff_plots", "generate_vaccination_route_map",
     *_OPTIMIZER_EXPORTS, *_ADAPTER_EXPORTS, "ToolCallingDeploymentWorkflow",
 ]

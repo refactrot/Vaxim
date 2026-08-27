@@ -441,6 +441,33 @@ budget. It defaults to full coverage; `--coverage-target 0.95` allows five
 percent of clients to remain uncovered. The frontier CSV has one row per van,
 with rows for each budget joined by `solution_id`.
 
+### Fixed ε-constraint triangle frontier
+
+`--epsilon-triangle-frontier` returns ten fixed coverage / MUA-P desert /
+resource policy profiles. Desert clients are people whose synthetic home lies
+in an HRSA MUA/P polygon; their coverage is still measured at routine activity
+POIs. Each profile sets explicit minimum overall coverage, minimum MUA/P
+coverage, and a fleet cap, then finds the smallest feasible common radius.
+Resources mean fewer vans. The output preserves infeasible profiles and marks
+duplicate site plans rather than silently replacing them.
+
+For operationally simpler plans, `run_epsilon_triangle_frontier.bat` uses the
+same ten triangle points as a **split fleet**: coverage/desert weights allocate
+routine versus MUA-reserved vans, while the resource weight reduces total fleet
+size. This avoids requiring one set of vans to meet both coverage objectives.
+
+```console
+python -m vaxim.deployment.optimizer \
+  --epsilon-triangle-frontier --county "King County" --state WA \
+  --trip-legs output/King_County_WA_week/weekly_trip_legs.csv \
+  --pois data/web/mobility/King_County_WA_pois.csv \
+  --population data/King_County_WA_synthetic_population.csv \
+  --output output/King_County_WA_week/epsilon_triangle.csv \
+  --k-min 1 --k-max 6 \
+  --coverage-min 0.70 --coverage-max 0.95 \
+  --desert-coverage-min 0.50 --desert-coverage-max 0.95
+```
+
 For large counties, the optimizer automatically applies greedy activity-location
 clustering only when the estimated activity-to-facility pair count exceeds
 10 million. The default clustering radius is 250 m; adjust it with

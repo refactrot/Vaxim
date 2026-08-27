@@ -74,6 +74,49 @@ class OptimizationResult:
         return f"k{self.budget}_r{self.radius_km:.6f}"
 
 
+@dataclass(frozen=True)
+class EpsilonTriangleProfile:
+    """One fixed policy point in the coverage/desert/resources triangle."""
+
+    profile_id: str
+    coverage_weight: float
+    desert_weight: float
+    resource_weight: float
+
+
+EPSILON_TRIANGLE_PROFILES = (
+    EpsilonTriangleProfile("triangle_01", 1.0, 0.0, 0.0),
+    EpsilonTriangleProfile("triangle_02", 2 / 3, 1 / 3, 0.0),
+    EpsilonTriangleProfile("triangle_03", 2 / 3, 0.0, 1 / 3),
+    EpsilonTriangleProfile("triangle_04", 1 / 3, 2 / 3, 0.0),
+    EpsilonTriangleProfile("triangle_05", 1 / 3, 1 / 3, 1 / 3),
+    EpsilonTriangleProfile("triangle_06", 1 / 3, 0.0, 2 / 3),
+    EpsilonTriangleProfile("triangle_07", 0.0, 1.0, 0.0),
+    EpsilonTriangleProfile("triangle_08", 0.0, 2 / 3, 1 / 3),
+    EpsilonTriangleProfile("triangle_09", 0.0, 1 / 3, 2 / 3),
+    EpsilonTriangleProfile("triangle_10", 0.0, 0.0, 1.0),
+)
+
+
+@dataclass(frozen=True)
+class EpsilonTriangleResult:
+    """Outcome of one ε-constraint triangle profile."""
+
+    profile: EpsilonTriangleProfile
+    coverage_target: float
+    desert_coverage_target: float
+    fleet_cap: int
+    result: OptimizationResult | None
+    desert_covered_clients: int = 0
+    desert_total_clients: int = 0
+    infeasibility_reason: str = ""
+    duplicate_of: str = ""
+
+    @property
+    def solution_id(self) -> str:
+        return self.profile.profile_id
+
+
 def geodesic_distance_km(longitude_a: float, latitude_a: float, longitude_b: float, latitude_b: float) -> float:
     """Return great-circle distance in kilometers using the haversine formula."""
 
@@ -580,6 +623,136 @@ class MobileVaccinationOptimizer:
             print(f"Set-cover status: {status_name}; {len(selected)} mobile vans cover {covered_clients:,}/{total_clients:,} clients ({len(healthcare_covered):,} via existing healthcare).")
         return result
 
+    def solve_epsilon_constraints(
+        self,
+        radius_km: float,
+        *,
+        coverage_target: float,
+        desert_client_ids: frozenset[str],
+        desert_coverage_target: float,
+        fleet_cap: int,
+        time_limit_seconds: int | None = None,
+    ) -> tuple[OptimizationResult, int]:
+        """Minimize selected vans subject to total and MUA/P coverage floors."""
+
+        if radius_km < 0:
+            raise ValueError("radius_km must be non-negative")
+        if not 0 <= coverage_target <= 1 or not 0 <= desert_coverage_target <= 1:
+            raise ValueError("epsilon coverage targets must be in [0, 1]")
+        if fleet_cap < 0:
+            raise ValueError("fleet_cap must be non-negative")
+        unknown_desert_clients = desert_client_ids - set(self.client_ids)
+        if unknown_desert_clients:
+            raise ValueError("desert_client_ids must be optimizer clients")
+        if desert_coverage_target > 0 and not desert_client_ids:
+            raise OptimizationError("Cannot require MUA/P coverage because no optimizer clients live in an MUA/P")
+        try:
+            from ortools.sat.python import cp_model
+        except ImportError as exc:  # pragma: no cover - environment dependent
+            raise OptimizationError("OR-Tools is required; install requirements.txt") from exc
+
+        coverage_sets, healthcare_covered = self.build_coverage_sets(radius_km)
+        total_clients = len(self.client_ids)
+        target_clients = math.ceil(total_clients * coverage_target)
+        desert_target = math.ceil(len(desert_client_ids) * desert_coverage_target)
+        uncovered_ids = [client for client in self.client_ids if client not in healthcare_covered]
+        candidate_specs = [
+            (site_index, covered - healthcare_covered)
+            for site_index, covered in enumerate(coverage_sets)
+            if covered - healthcare_covered
+        ]
+        # Do not remove dominated sites: proximity conflicts can make a
+        # lower-coverage candidate the only compatible feasible choice.
+        by_client: dict[str, list[int]] = defaultdict(list)
+        for model_index, (_site_index, covered_clients) in enumerate(candidate_specs):
+            for client_id in covered_clients:
+                by_client[client_id].append(model_index)
+
+        model = cp_model.CpModel()
+        sites = [model.NewBoolVar(f"epsilon_site_{index}") for index in range(len(candidate_specs))]
+        model.Add(sum(sites) <= fleet_cap)
+        if self.min_van_separation_km > 0:
+            for right, (right_site_index, _right_covered) in enumerate(candidate_specs):
+                right_site = self.parking_sites[right_site_index]
+                for left, (left_site_index, _left_covered) in enumerate(candidate_specs[:right]):
+                    left_site = self.parking_sites[left_site_index]
+                    if geodesic_distance_km(left_site.longitude, left_site.latitude, right_site.longitude, right_site.latitude) < self.min_van_separation_km - 1e-9:
+                        model.Add(sites[left] + sites[right] <= 1)
+
+        covered = {client_id: model.NewBoolVar(f"epsilon_covered_{client_id}") for client_id in uncovered_ids}
+        for client_id, variable in covered.items():
+            choices = by_client.get(client_id, [])
+            if choices:
+                model.Add(variable <= sum(sites[index] for index in choices))
+            else:
+                model.Add(variable == 0)
+        model.Add(len(healthcare_covered) + sum(covered.values()) >= target_clients)
+        healthcare_desert = len(healthcare_covered & desert_client_ids)
+        model.Add(healthcare_desert + sum(covered[client_id] for client_id in desert_client_ids if client_id in covered) >= desert_target)
+        model.Minimize(sum(sites))
+        solver = cp_model.CpSolver()
+        if time_limit_seconds:
+            solver.parameters.max_time_in_seconds = time_limit_seconds
+        solver.parameters.num_search_workers = 1
+        status = solver.Solve(model)
+        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            raise OptimizationError(f"Epsilon solver returned {solver.StatusName(status)} at radius {radius_km:.6f} km")
+        selected_indexes = [site_index for model_index, (site_index, _covered) in enumerate(candidate_specs) if solver.Value(sites[model_index])]
+        selected = tuple(self.parking_sites[site_index] for site_index in selected_indexes)
+        # Coverage variables only need one-way implications in CP-SAT. Rebuild
+        # actual coverage from the chosen sites for accurate reporting.
+        covered_ids = set(healthcare_covered)
+        for site_index in selected_indexes:
+            covered_ids.update(coverage_sets[site_index])
+        return (
+            OptimizationResult(fleet_cap, radius_km, selected, len(covered_ids), target_clients, len(healthcare_covered), total_clients, solver.StatusName(status)),
+            len(covered_ids & desert_client_ids),
+        )
+
+    def find_min_radius_epsilon_constraints(
+        self,
+        *,
+        coverage_target: float,
+        desert_client_ids: frozenset[str],
+        desert_coverage_target: float,
+        fleet_cap: int,
+        time_limit_seconds: int | None = None,
+    ) -> tuple[OptimizationResult, int]:
+        """Find the smallest radius feasible under the ε constraints."""
+
+        def solve(radius: float) -> tuple[OptimizationResult, int]:
+            return self.solve_epsilon_constraints(radius, coverage_target=coverage_target, desert_client_ids=desert_client_ids, desert_coverage_target=desert_coverage_target, fleet_cap=fleet_cap, time_limit_seconds=time_limit_seconds)
+
+        if self.uses_spatial_index:
+            low, high, best = 0.0, self._spatial_search_upper_bound(), None
+            while high - low > RADIUS_SEARCH_TOLERANCE_KM:
+                middle = (low + high) / 2
+                try:
+                    candidate = solve(middle)
+                except OptimizationError as exc:
+                    if "solver returned INFEASIBLE" not in str(exc):
+                        raise
+                    low = middle
+                else:
+                    best, high = candidate, middle
+            if best is None:
+                best = solve(high)
+            return best
+        low, high, best = 0, len(self.dist_list) - 1, None
+        while low <= high:
+            middle = (low + high) // 2
+            try:
+                candidate = solve(self.dist_list[middle])
+            except OptimizationError as exc:
+                if "solver returned INFEASIBLE" not in str(exc):
+                    raise
+                low = middle + 1
+            else:
+                best, high = candidate, middle - 1
+        if best is None:
+            raise OptimizationError(f"No epsilon-constraint solution meets the targets with {fleet_cap} mobile vans")
+        return best
+
     def _refine_for_local_coverage(self, result: OptimizationResult, coverage_target: float, time_limit_seconds: int | None) -> OptimizationResult:
         """Use spare fleet capacity to improve geographically local POI access.
 
@@ -797,6 +970,50 @@ class MobileVaccinationOptimizer:
             results.append(self.find_min_radius(budget, coverage_target, time_limit_seconds))
         return results
 
+    def epsilon_triangle_frontier(
+        self,
+        *,
+        desert_client_ids: frozenset[str],
+        k_min: int,
+        k_max: int,
+        coverage_min: float,
+        coverage_max: float,
+        desert_coverage_min: float,
+        desert_coverage_max: float,
+        time_limit_seconds: int | None = None,
+    ) -> list[EpsilonTriangleResult]:
+        """Solve the ten fixed ε-constraint policy profiles."""
+
+        if k_min < 0 or k_max < k_min:
+            raise ValueError("Require 0 <= k_min <= k_max")
+        for name, value in (("coverage_min", coverage_min), ("coverage_max", coverage_max), ("desert_coverage_min", desert_coverage_min), ("desert_coverage_max", desert_coverage_max)):
+            if not 0 <= value <= 1:
+                raise ValueError(f"{name} must be in [0, 1]")
+        if coverage_min > coverage_max or desert_coverage_min > desert_coverage_max:
+            raise ValueError("epsilon minimum targets must not exceed maximum targets")
+
+        results: list[EpsilonTriangleResult] = []
+        seen_site_sets: dict[tuple[str, ...], str] = {}
+        for profile in EPSILON_TRIANGLE_PROFILES:
+            coverage_target = coverage_min + profile.coverage_weight * (coverage_max - coverage_min)
+            desert_target = desert_coverage_min + profile.desert_weight * (desert_coverage_max - desert_coverage_min)
+            fleet_cap = math.floor(k_max - profile.resource_weight * (k_max - k_min) + 0.5)
+            try:
+                result, desert_covered = self.find_min_radius_epsilon_constraints(
+                    coverage_target=coverage_target,
+                    desert_client_ids=desert_client_ids,
+                    desert_coverage_target=desert_target,
+                    fleet_cap=fleet_cap,
+                    time_limit_seconds=time_limit_seconds,
+                )
+            except OptimizationError as exc:
+                results.append(EpsilonTriangleResult(profile, coverage_target, desert_target, fleet_cap, None, desert_total_clients=len(desert_client_ids), infeasibility_reason=str(exc)))
+                continue
+            site_key = tuple(sorted(site.location_id for site in result.selected_sites))
+            duplicate_of = seen_site_sets.setdefault(site_key, profile.profile_id)
+            results.append(EpsilonTriangleResult(profile, coverage_target, desert_target, fleet_cap, result, desert_covered, len(desert_client_ids), duplicate_of="" if duplicate_of == profile.profile_id else duplicate_of))
+        return results
+
 
 def solve_set_cover(optimizer: MobileVaccinationOptimizer, radius_km: float, coverage_target: float = 1.0, time_limit_seconds: int | None = None) -> OptimizationResult:
     """Public functional form of :meth:`MobileVaccinationOptimizer.solve_set_cover`."""
@@ -811,6 +1028,43 @@ def find_min_radius(optimizer: MobileVaccinationOptimizer, budget: int, coverage
 def generate_pareto_frontier(optimizer: MobileVaccinationOptimizer, k_min: int, k_max: int, coverage_target: float = 1.0, time_limit_seconds: int | None = None) -> list[OptimizationResult]:
     """Public functional form for inclusive budget-frontier generation."""
     return optimizer.pareto_frontier(k_min, k_max, coverage_target, time_limit_seconds)
+
+
+def write_epsilon_triangle_csv(results: Iterable[EpsilonTriangleResult], output_csv: str | Path) -> Path:
+    """Write all fixed triangle profiles, including infeasible and duplicate plans."""
+
+    destination = Path(output_csv)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fields = (
+        "solution_id", "profile_id", "coverage_weight", "desert_weight", "resource_weight",
+        "coverage_target", "desert_coverage_target", "fleet_cap", "radius_km", "mobile_van_count",
+        "covered_clients", "target_clients", "total_clients", "healthcare_covered_clients",
+        "desert_covered_clients", "desert_target_clients", "desert_total_clients", "solver_status",
+        "infeasibility_reason", "duplicate_of", "site_id", "site_name", "longitude", "latitude",
+        "amenity", "parking", "address", "row_type",
+    )
+    with destination.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        for triangle in results:
+            result, profile = triangle.result, triangle.profile
+            desert_target_clients = math.ceil(triangle.desert_total_clients * triangle.desert_coverage_target)
+            common = {
+                "solution_id": triangle.solution_id, "profile_id": profile.profile_id,
+                "coverage_weight": f"{profile.coverage_weight:.6g}", "desert_weight": f"{profile.desert_weight:.6g}", "resource_weight": f"{profile.resource_weight:.6g}",
+                "coverage_target": f"{triangle.coverage_target:.6g}", "desert_coverage_target": f"{triangle.desert_coverage_target:.6g}", "fleet_cap": triangle.fleet_cap,
+                "radius_km": f"{result.radius_km:.9f}" if result else "", "mobile_van_count": len(result.selected_sites) if result else 0,
+                "covered_clients": result.covered_clients if result else 0, "target_clients": result.target_clients if result else 0,
+                "total_clients": result.total_clients if result else 0, "healthcare_covered_clients": result.healthcare_covered_clients if result else 0,
+                "desert_covered_clients": triangle.desert_covered_clients, "desert_target_clients": desert_target_clients,
+                "desert_total_clients": triangle.desert_total_clients, "solver_status": result.solver_status if result else "INFEASIBLE",
+                "infeasibility_reason": triangle.infeasibility_reason, "duplicate_of": triangle.duplicate_of,
+            }
+            sites = result.selected_sites if result and result.selected_sites else (None,)
+            for site in sites:
+                metadata = site.metadata if site else {}
+                writer.writerow({**common, "site_id": site.location_id if site else "", "site_name": site.name if site else "", "longitude": site.longitude if site else "", "latitude": site.latitude if site else "", "amenity": metadata.get("amenity", "") if metadata else "", "parking": metadata.get("parking", "") if metadata else "", "address": metadata.get("address", "") if metadata else "", "row_type": "mobile_van" if site else "summary"})
+    return destination
 
 
 def write_frontier_csv(results: Iterable[OptimizationResult], output_csv: str | Path) -> Path:
@@ -904,6 +1158,33 @@ def run_optimizer(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv
     return Path(output_csv), parking_csv, healthcare_csv
 
 
+def run_epsilon_triangle_frontier(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv: str | Path, population_csv: str | Path, output_csv: str | Path, data_dir: str | Path = "data", k_min: int = 1, k_max: int = 6, coverage_min: float = 0.70, coverage_max: float = 0.95, desert_coverage_min: float = 0.50, desert_coverage_max: float = 0.95, time_limit_seconds: int | None = None, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM, enable_clustering: bool = True, min_van_separation_km: float = DEFAULT_MIN_VAN_SEPARATION_KM) -> tuple[Path, Path, Path, Path]:
+    """Run the fixed ten-profile MUA/P ε-constraint placement frontier."""
+
+    from vaxim.preprocessing.data_downloader import DatasetDownloader
+
+    downloader = DatasetDownloader(data_dir)
+    print("Downloading or reusing OSM parking, healthcare, and HRSA MUA/P inputs...")
+    parking_csv = downloader.download_osm_parking_locations(county=county, state=state)
+    healthcare_csv = downloader.download_osm_healthcare_locations(county=county, state=state)
+    mua_geojson = downloader.download_hrsa_mua_polygons(county=county, state=state)
+    optimizer = MobileVaccinationOptimizer.from_csv(
+        trip_legs_csv, poi_csv, parking_csv, healthcare_csv, verbose=True,
+        max_distance_pairs=max_distance_pairs, cluster_radius_km=cluster_radius_km,
+        enable_clustering=enable_clustering, min_van_separation_km=min_van_separation_km,
+    )
+    desert_client_ids = frozenset(load_mua_resident_homes(population_csv, mua_geojson, optimizer.client_ids, progress_label="Classifying MUA/P-resident clients"))
+    print(f"MUA/P-resident optimizer clients: {len(desert_client_ids):,}")
+    results = optimizer.epsilon_triangle_frontier(
+        desert_client_ids=desert_client_ids, k_min=k_min, k_max=k_max,
+        coverage_min=coverage_min, coverage_max=coverage_max,
+        desert_coverage_min=desert_coverage_min, desert_coverage_max=desert_coverage_max,
+        time_limit_seconds=time_limit_seconds,
+    )
+    write_epsilon_triangle_csv(results, output_csv)
+    return Path(output_csv), parking_csv, healthcare_csv, mua_geojson
+
+
 def run_sensitivity_analysis(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv: str | Path, output_csv: str | Path, data_dir: str | Path = "data", k_min: int = 1, k_max: int = 10, coverage_target: float = 0.95, time_limit_seconds: int | None = None, max_distance_pairs: int = DEFAULT_MAX_DISTANCE_PAIRS, cluster_radius_km: float = DEFAULT_CLUSTER_RADIUS_KM, enable_clustering: bool = True) -> dict[str, Path]:
     """Run routine-path, full-coverage, and no-healthcare sensitivity frontiers."""
 
@@ -952,13 +1233,27 @@ def main() -> None:
     parser.add_argument("--output", required=True); parser.add_argument("--data-dir", default="data")
     parser.add_argument("--k-min", type=int, default=1); parser.add_argument("--k-max", type=int, default=10)
     parser.add_argument("--coverage-target", type=float, default=1.0); parser.add_argument("--time-limit-seconds", type=int)
+    parser.add_argument("--epsilon-triangle-frontier", action="store_true", help="write the fixed 10-profile coverage/MUA-P/resources frontier")
+    parser.add_argument("--population", help="synthetic population CSV; required for --epsilon-triangle-frontier")
+    parser.add_argument("--coverage-min", type=float, default=0.70, help="overall coverage floor at the coverage-light triangle edge")
+    parser.add_argument("--coverage-max", type=float, default=0.95, help="overall coverage floor at the coverage-heavy triangle edge")
+    parser.add_argument("--desert-coverage-min", type=float, default=0.50, help="MUA/P coverage floor at the desert-light triangle edge")
+    parser.add_argument("--desert-coverage-max", type=float, default=0.95, help="MUA/P coverage floor at the desert-heavy triangle edge")
     parser.add_argument("--max-distance-pairs", type=int, default=DEFAULT_MAX_DISTANCE_PAIRS, help="cluster activity locations only above this pair-count threshold")
     parser.add_argument("--cluster-radius-km", type=float, default=DEFAULT_CLUSTER_RADIUS_KM, help="greedy activity-location clustering radius when the threshold is exceeded")
     parser.add_argument("--min-van-separation-km", type=float, default=DEFAULT_MIN_VAN_SEPARATION_KM, help="minimum distance between selected routine vans; set 0 to disable")
     parser.add_argument("--disable-clustering", action="store_true", help="use spatial indexing on original activity locations instead of clustering")
     parser.add_argument("--sensitivity-analysis", action="store_true", help="also run full-coverage and no-existing-healthcare sensitivity frontiers")
     args = parser.parse_args()
-    if args.sensitivity_analysis:
+    if args.epsilon_triangle_frontier:
+        if not args.population:
+            parser.error("--population is required with --epsilon-triangle-frontier")
+        output, parking, healthcare, mua = run_epsilon_triangle_frontier(county=args.county, state=args.state, trip_legs_csv=args.trip_legs, poi_csv=args.pois, population_csv=args.population, output_csv=args.output, data_dir=args.data_dir, k_min=args.k_min, k_max=args.k_max, coverage_min=args.coverage_min, coverage_max=args.coverage_max, desert_coverage_min=args.desert_coverage_min, desert_coverage_max=args.desert_coverage_max, time_limit_seconds=args.time_limit_seconds, max_distance_pairs=args.max_distance_pairs, cluster_radius_km=args.cluster_radius_km, enable_clustering=not args.disable_clustering, min_van_separation_km=args.min_van_separation_km)
+        print(f"Parking candidates: {parking}")
+        print(f"Existing healthcare locations: {healthcare}")
+        print(f"MUA/P polygons: {mua}")
+        print(f"Epsilon triangle frontier: {output}")
+    elif args.sensitivity_analysis:
         paths = run_sensitivity_analysis(county=args.county, state=args.state, trip_legs_csv=args.trip_legs, poi_csv=args.pois, output_csv=args.output, data_dir=args.data_dir, k_min=args.k_min, k_max=args.k_max, coverage_target=args.coverage_target, time_limit_seconds=args.time_limit_seconds, max_distance_pairs=args.max_distance_pairs, cluster_radius_km=args.cluster_radius_km, enable_clustering=not args.disable_clustering)
         for name, path in paths.items():
             print(f"{name}: {path}")

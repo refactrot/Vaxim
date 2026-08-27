@@ -8,8 +8,8 @@ from pathlib import Path
 
 from vaxim.deployment.demand_estimation import estimate_mobile_van_demand
 from vaxim.deployment.mua_optimizer import optimize_mua_frontier
-from vaxim.deployment.optimizer import DEFAULT_MIN_VAN_SEPARATION_KM, OptimizationError, run_optimizer
-from vaxim.deployment.visualizations import generate_split_fleet_slider_map
+from vaxim.deployment.optimizer import DEFAULT_MIN_VAN_SEPARATION_KM, EPSILON_TRIANGLE_PROFILES, EpsilonTriangleProfile, OptimizationError, run_optimizer
+from vaxim.deployment.visualizations import generate_epsilon_triangle_map, generate_split_fleet_slider_map, generate_split_triangle_tradeoff_plots
 from vaxim.preprocessing.data_downloader import DatasetDownloader
 
 
@@ -17,8 +17,12 @@ def split_fleet_budget(total_van_budget: int, mua_van_fraction: float) -> tuple[
     """Return ``(routine_vans, mua_vans)`` from one total fleet budget."""
     if total_van_budget < 1:
         raise ValueError("total_van_budget must be at least 1")
-    if not 0 < mua_van_fraction < 1:
-        raise ValueError("mua_van_fraction must be strictly between 0 and 1")
+    if not 0 <= mua_van_fraction <= 1:
+        raise ValueError("mua_van_fraction must be in [0, 1]")
+    if mua_van_fraction == 0:
+        return total_van_budget, 0
+    if mua_van_fraction == 1:
+        return 0, total_van_budget
     if total_van_budget == 1:
         return (0, 1) if mua_van_fraction >= .5 else (1, 0)
     mua_vans = max(1, min(total_van_budget - 1, round(total_van_budget * mua_van_fraction)))
@@ -79,18 +83,132 @@ def optimize_split_fleet_frontier(*, k_min: int, k_max: int, **kwargs: object) -
     return results
 
 
+def triangle_mua_fraction(profile: EpsilonTriangleProfile) -> float:
+    """Map a triangle point to its dedicated MUA-van share.
+
+    The coverage/desert edge allocates vans in proportion to its two weights.
+    The resource-only vertex has no service preference, so it uses an even
+    split when a two-way split is possible.
+    """
+
+    service_weight = profile.coverage_weight + profile.desert_weight
+    return profile.desert_weight / service_weight if service_weight else 0.5
+
+
+def _triangle_fleet_cap(profile: EpsilonTriangleProfile, k_min: int, k_max: int) -> int:
+    return int(k_max - profile.resource_weight * (k_max - k_min) + .5)
+
+
+def write_split_triangle_csv(
+    profiles: list[tuple[EpsilonTriangleProfile, int, float, dict[str, Path]]], output_csv: str | Path,
+) -> Path:
+    """Flatten split routine/MUA placements for the barycentric map."""
+
+    destination = Path(output_csv); destination.parent.mkdir(parents=True, exist_ok=True)
+    fields = ("solution_id", "profile_id", "coverage_weight", "desert_weight", "resource_weight", "fleet_cap", "mua_van_fraction", "routine_van_count", "mua_van_count", "routine_radius_km", "routine_coverage_target", "mua_radius_km", "mua_coverage_target", "mua_home_residents_covered_pct", "solver_status", "site_id", "site_name", "longitude", "latitude", "row_type")
+    with destination.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields); writer.writeheader()
+        for profile, fleet_cap, fraction, paths in profiles:
+            allocation = json.loads(paths["allocation"].read_text(encoding="utf-8"))
+            with paths["routine"].open(newline="", encoding="utf-8-sig") as source_handle:
+                routine_rows = list(csv.DictReader(source_handle))
+            with paths["mua"].open(newline="", encoding="utf-8-sig") as source_handle:
+                mua_rows = list(csv.DictReader(source_handle))
+            routine_summary = routine_rows[0] if routine_rows else {}
+            mua_summary = mua_rows[0] if mua_rows else {}
+            try:
+                mua_percent = 100 * int(mua_summary.get("mua_covered_residents") or 0) / int(mua_summary.get("mua_total_residents") or 0)
+            except ZeroDivisionError:
+                mua_percent = 0.0
+            common = {
+                "solution_id": profile.profile_id, "profile_id": profile.profile_id,
+                "coverage_weight": f"{profile.coverage_weight:.6g}", "desert_weight": f"{profile.desert_weight:.6g}", "resource_weight": f"{profile.resource_weight:.6g}",
+                "fleet_cap": fleet_cap, "mua_van_fraction": f"{fraction:.6g}",
+                "routine_van_count": allocation["routine_van_budget"], "mua_van_count": allocation["mua_placed_van_count"],
+                "routine_radius_km": routine_summary.get("radius_km", ""), "routine_coverage_target": allocation.get("routine_coverage_target", ""),
+                "mua_radius_km": mua_summary.get("radius_km", ""), "mua_coverage_target": allocation.get("mua_home_coverage_target", ""),
+                "mua_home_residents_covered_pct": f"{mua_percent:.6g}",
+                "solver_status": allocation.get("mua_allocation_status", "UNKNOWN"),
+            }
+            wrote_site = False
+            for name, row_type in (("routine", "routine_van"), ("mua", "mua_van")):
+                source_rows = routine_rows if name == "routine" else mua_rows
+                for row in source_rows:
+                    site_id = (row.get("site_id") or "").strip()
+                    if not site_id or not row.get("longitude") or not row.get("latitude"):
+                        continue
+                    writer.writerow({**common, "site_id": site_id, "site_name": row.get("site_name") or site_id, "longitude": row["longitude"], "latitude": row["latitude"], "row_type": row_type})
+                    wrote_site = True
+            if not wrote_site:
+                writer.writerow({**common, "site_id": "", "site_name": "", "longitude": "", "latitude": "", "row_type": "summary"})
+    return destination
+
+
+def optimize_split_fleet_triangle(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv: str | Path, population_csv: str | Path, output_dir: str | Path, output_csv: str | Path, k_min: int = 1, k_max: int = 6, **kwargs: object) -> Path:
+    """Run the ten fixed triangle profiles as dedicated routine/MUA splits."""
+
+    if k_min < 1 or k_max < k_min:
+        raise ValueError("Require 1 <= k_min <= k_max for a split-fleet triangle")
+    root = Path(output_dir); root.mkdir(parents=True, exist_ok=True)
+    completed: list[tuple[EpsilonTriangleProfile, int, float, dict[str, Path]]] = []
+    for profile in EPSILON_TRIANGLE_PROFILES:
+        fleet_cap = _triangle_fleet_cap(profile, k_min, k_max)
+        fraction = triangle_mua_fraction(profile)
+        print(f"Triangle {profile.profile_id}: total {fleet_cap} vans; MUA fraction {fraction:.0%}.")
+        paths = optimize_split_fleet(
+            county=county, state=state, trip_legs_csv=trip_legs_csv, poi_csv=poi_csv,
+            population_csv=population_csv, output_dir=root / profile.profile_id,
+            total_van_budget=fleet_cap, mua_van_fraction=fraction, **kwargs,
+        )
+        completed.append((profile, fleet_cap, fraction, paths))
+    return write_split_triangle_csv(completed, output_csv)
+
+
+def optimize_fixed_fleet_allocation_frontier(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv: str | Path, population_csv: str | Path, output_dir: str | Path, total_van_budget: int, **kwargs: object) -> Path:
+    """Evaluate every integer routine/MUA split for one fixed total fleet."""
+
+    if total_van_budget < 1:
+        raise ValueError("total_van_budget must be at least 1")
+    root = Path(output_dir); root.mkdir(parents=True, exist_ok=True)
+    completed: list[tuple[EpsilonTriangleProfile, int, float, dict[str, Path]]] = []
+    for mua_vans in range(total_van_budget + 1):
+        routine_vans = total_van_budget - mua_vans
+        profile = EpsilonTriangleProfile(f"k{total_van_budget}_routine{routine_vans}_mua{mua_vans}", routine_vans / total_van_budget, mua_vans / total_van_budget, 0.0)
+        fraction = mua_vans / total_van_budget
+        print(f"Allocation {profile.profile_id}: {routine_vans} routine + {mua_vans} MUA vans.")
+        paths = optimize_split_fleet(
+            county=county, state=state, trip_legs_csv=trip_legs_csv, poi_csv=poi_csv,
+            population_csv=population_csv, output_dir=root / profile.profile_id,
+            total_van_budget=total_van_budget, mua_van_fraction=fraction, **kwargs,
+        )
+        completed.append((profile, total_van_budget, fraction, paths))
+    return write_split_triangle_csv(completed, root / "allocation_frontier.csv")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Split one van fleet between routine-trip and MUA home-access optimization.")
     parser.add_argument("--county", required=True); parser.add_argument("--state", required=True)
     parser.add_argument("--trip-legs", required=True); parser.add_argument("--pois", required=True); parser.add_argument("--population", required=True); parser.add_argument("--output-dir", required=True)
     parser.add_argument("--k-min", type=int, required=True, help="minimum total fleet budget (at least 1)"); parser.add_argument("--k-max", type=int, required=True, help="maximum total fleet budget")
     parser.add_argument("--mua-van-fraction", type=float, default=1 / 3)
+    parser.add_argument("--split-triangle-frontier", action="store_true", help="run the fixed 10-profile coverage/MUA/resources split-fleet triangle")
     parser.add_argument("--routine-coverage-target", type=float, default=.95); parser.add_argument("--mua-coverage-target", type=float, default=.95)
     parser.add_argument("--data-dir", default="data"); parser.add_argument("--time-limit-seconds", type=int, default=30); parser.add_argument("--max-distance-pairs", type=int, default=10_000_000); parser.add_argument("--enable-clustering", action="store_true")
     parser.add_argument("--min-van-separation-km", type=float, default=DEFAULT_MIN_VAN_SEPARATION_KM, help="minimum distance between routine vans and between MUA vans; set 0 to disable")
     parser.add_argument("--mua-infeasibility-policy", choices=("underfill", "strict"), default="underfill", help="underfill deploys the maximum feasible MUA sites; strict stops on an MUA shortfall")
     args = parser.parse_args()
-    paths = optimize_split_fleet_frontier(k_min=args.k_min, k_max=args.k_max, county=args.county, state=args.state, trip_legs_csv=args.trip_legs, poi_csv=args.pois, population_csv=args.population, output_dir=args.output_dir, mua_van_fraction=args.mua_van_fraction, routine_coverage_target=args.routine_coverage_target, mua_coverage_target=args.mua_coverage_target, data_dir=args.data_dir, time_limit_seconds=args.time_limit_seconds, max_distance_pairs=args.max_distance_pairs, enable_clustering=args.enable_clustering, min_van_separation_km=args.min_van_separation_km, mua_infeasibility_policy=args.mua_infeasibility_policy)
+    common = dict(county=args.county, state=args.state, trip_legs_csv=args.trip_legs, poi_csv=args.pois, population_csv=args.population, output_dir=args.output_dir, routine_coverage_target=args.routine_coverage_target, mua_coverage_target=args.mua_coverage_target, data_dir=args.data_dir, time_limit_seconds=args.time_limit_seconds, max_distance_pairs=args.max_distance_pairs, enable_clustering=args.enable_clustering, min_van_separation_km=args.min_van_separation_km, mua_infeasibility_policy=args.mua_infeasibility_policy)
+    if args.split_triangle_frontier:
+        output = optimize_split_fleet_triangle(k_min=args.k_min, k_max=args.k_max, output_csv=Path(args.output_dir) / "split_triangle.csv", **common)
+        county_key = DatasetDownloader._safe_name(f"{args.county}_{args.state}")
+        cached_data = Path(args.data_dir) / "web"
+        triangle_map = generate_epsilon_triangle_map(output, cached_data / "osm" / f"{county_key}_healthcare_locations.csv", mua_geojson=cached_data / "hrsa" / f"{county_key}_mua.geojson")
+        plots = generate_split_triangle_tradeoff_plots(output)
+        print(f"Split triangle CSV: {output}")
+        print(f"Interactive split-fleet map: {triangle_map}")
+        for name, path in plots.items(): print(f"{name}: {path}")
+        return
+    paths = optimize_split_fleet_frontier(k_min=args.k_min, k_max=args.k_max, mua_van_fraction=args.mua_van_fraction, **common)
     for total_budget, files in paths.items(): print(f"total_k{total_budget}: {files['allocation']}")
     county_key = DatasetDownloader._safe_name(f"{args.county}_{args.state}")
     cached_data = Path(args.data_dir) / "web"
