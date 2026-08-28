@@ -1,0 +1,358 @@
+"""User-authorized operations used by internal master-terminal specialists."""
+
+from __future__ import annotations
+
+import json
+import webbrowser
+from dataclasses import asdict
+from datetime import date
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from vaxim.abm.vaccination import VaccinationOutlet, simulate_vaccination_uptake, train_vaccination_behavior
+from vaxim.deployment.dual_optimizer import optimize_split_fleet_triangle
+from vaxim.deployment.visualizations import generate_epsilon_triangle_map, generate_vaccination_route_map
+from vaxim.mobility.weekly_trip_assignment import assign_weekly_trip_chains
+from vaxim.mobility import resolve_cbsa
+from vaxim.preprocessing.data_downloader import DatasetDownloader
+from vaxim.preprocessing.population_generator import SyntheticPopulationGenerator
+from vaxim.routing import Depot, RoutingOptions, VaccinationStop, plan_routes
+from vaxim.routing_cli import _load_depots, _load_stops, _road_travel_minutes, _select_depots
+from vaxim.routing import load_road_graph
+from vaxim.visualization.population_map import render_population_map
+
+from .candidates import import_frontier_csv
+from .jobs import ManagedJobRunner
+from .scenario import Artifact, BehaviorModelArtifact, RouteArtifact, Scenario, SimulationArtifact
+
+
+class TriangleRequest(BaseModel):
+    county: str
+    state: str
+    trip_legs_csv: str
+    poi_csv: str
+    population_csv: str
+    output_dir: str
+    k_min: int = Field(default=1, ge=1)
+    k_max: int = Field(default=6, ge=1)
+    routine_coverage_target: float = Field(default=.95, ge=0, le=1)
+    mua_coverage_target: float = Field(default=.95, ge=0, le=1)
+    data_dir: str = "data"
+    time_limit_seconds: int = Field(default=30, ge=1)
+    recommended_profile_id: str | None = None
+    depot_policy: str = "all_eligible"
+
+
+class PopulationRequest(BaseModel):
+    city: str | None = None
+    state: str | None = None
+    data_dir: str = "data"
+    population_size: int | None = Field(default=None, ge=100)
+
+
+class MobilityRequest(BaseModel):
+    population_csv: str
+    poi_csv: str
+    nhts_persons_csv: str
+    nhts_trips_csv: str
+    cbsa: str
+    output_dir: str
+    seed: int = 20260823
+    population_limit: int | None = Field(default=None, ge=1)
+
+
+class RouteRequest(BaseModel):
+    start_date: str
+    horizon_days: int = Field(ge=1)
+    van_count: int = Field(ge=1)
+    depots: list[dict]
+    stops: list[dict]
+    van_dose_capacity: int = Field(ge=1)
+    daily_route_minutes: int = Field(default=480, ge=1)
+    output_path: str
+
+
+class UptakeRequest(BaseModel):
+    population_csv: str
+    behavior_model_path: str
+    outlets: list[dict]
+    output_dir: str
+    days: int | None = Field(default=None, ge=1)
+    seeds: list[int] = Field(default_factory=lambda: [0])
+
+
+class MasterOperations:
+    """Queue only explicitly requested work; these methods never choose policy."""
+
+    def __init__(self, jobs: ManagedJobRunner) -> None:
+        self.jobs = jobs
+
+    def queue_data_preparation(self, scenario: Scenario, *, county: str, state: str, data_dir: str = "data"):
+        """Build a requested synthetic population from downloader to map."""
+
+        def work(progress) -> tuple[list[str], str]:
+            root = Path(data_dir)
+            progress("Downloading raw population-generation inputs into data/web")
+            # Synthetic homes now use the nationwide Overture building/address
+            # inventory. Do not make a population build depend on an unrelated
+            # Overpass residential-footprint request, which is both redundant
+            # and prone to public-service timeouts.
+            paths = DatasetDownloader(data_dir=root).download_all(
+                county=county,
+                state=state,
+                include_osm=False,
+                include_osm_activity=False,
+                include_overture=True,
+            )
+            progress("Generating the synthetic population")
+            population = SyntheticPopulationGenerator(data_dir=root).generate(county, state)
+            progress("Rendering the interactive population map")
+            population_map = render_population_map(population)
+            progress("Opening the interactive population map")
+            webbrowser.open(population_map.resolve().as_uri())
+            artifact = scenario.add_artifact(Artifact(
+                kind="synthetic_population", producer="DataAgent",
+                paths={"data_web": str((root / "web").resolve()), "csv": str(population.resolve()), "map": str(population_map.resolve())},
+                summary={"county": county, "state": state, "downloads": sorted(paths)},
+            ))
+            return [artifact.id], f"Generated the synthetic population and opened its map for {county}, {state}."
+
+        return self.jobs.submit(scenario, "build_synthetic_population", work)
+
+    def queue_population(self, scenario: Scenario, request: PopulationRequest):
+        city, state = request.city or scenario.request.city, request.state or scenario.request.state
+        if not city or not state:
+            raise ValueError("Population generation requires city and state in the request or active scenario")
+
+        def work() -> tuple[list[str], str]:
+            root = Path(request.data_dir)
+            DatasetDownloader(data_dir=root).download_all(
+                county=city, state=state, include_osm=False,
+                include_osm_activity=False, include_overture=True,
+            )
+            population = SyntheticPopulationGenerator(data_dir=root).generate(city, state, population=request.population_size)
+            artifact = scenario.add_artifact(Artifact(kind="synthetic_population", producer="DataAgent", paths={"csv": str(population.resolve())}, summary={"city": city, "state": state, "population_size": request.population_size or "default"}))
+            return [artifact.id], f"Generated synthetic population for {city}, {state}."
+
+        return self.jobs.submit(scenario, "generate_population", work)
+
+    def queue_mobility(self, scenario: Scenario, request: MobilityRequest):
+        def work() -> tuple[list[str], str]:
+            paths = assign_weekly_trip_chains(
+                request.population_csv, request.poi_csv, request.nhts_persons_csv, request.nhts_trips_csv,
+                cbsa=request.cbsa, output_dir=request.output_dir, seed=request.seed, population_limit=request.population_limit,
+            )
+            artifact_paths = {name: str(path.resolve()) for name, path in paths.items()}
+            # Preserve this source path so later natural-language optimization
+            # can use the inputs Vaxim already prepared.
+            artifact_paths["poi_csv"] = str(Path(request.poi_csv).resolve())
+            artifact = scenario.add_artifact(Artifact(kind="weekly_mobility", producer="DataAgent", paths=artifact_paths, seed=request.seed))
+            return [artifact.id], "Generated weekly mobility artifacts."
+
+        return self.jobs.submit(scenario, "generate_mobility", work)
+
+    def queue_triangle(self, scenario: Scenario, request: TriangleRequest):
+        if request.k_max < request.k_min:
+            raise ValueError("k_max must be at least k_min")
+
+        def work() -> tuple[list[str], str]:
+            output_dir = Path(request.output_dir)
+            frontier = optimize_split_fleet_triangle(
+                county=request.county, state=request.state, trip_legs_csv=request.trip_legs_csv,
+                poi_csv=request.poi_csv, population_csv=request.population_csv, output_dir=output_dir,
+                output_csv=output_dir / "split_triangle.csv", k_min=request.k_min, k_max=request.k_max,
+                routine_coverage_target=request.routine_coverage_target, mua_coverage_target=request.mua_coverage_target,
+                data_dir=request.data_dir, time_limit_seconds=request.time_limit_seconds,
+            )
+            county_key = DatasetDownloader._safe_name(f"{request.county}_{request.state}")
+            healthcare = Path(request.data_dir) / "web" / "osm" / f"{county_key}_healthcare_locations.csv"
+            mua = Path(request.data_dir) / "web" / "hrsa" / f"{county_key}_mua.geojson"
+            map_path = output_dir / "split_triangle_triangle_map.html"
+            if healthcare.is_file():
+                generate_epsilon_triangle_map(frontier, healthcare, mua_geojson=mua if mua.is_file() else None, output_path=map_path)
+            if map_path.is_file():
+                # The triangle is the optimizer's decision surface. Open it
+                # when the run finishes instead of returning to a text-only
+                # candidate-selection loop.
+                webbrowser.open(map_path.resolve().as_uri())
+            candidates = import_frontier_csv(scenario, frontier, source="triangle", map_path=map_path if map_path.is_file() else None)
+            for candidate in candidates:
+                demand = output_dir / candidate.id / "site_demand_estimates.csv"
+                if demand.is_file():
+                    artifact = scenario.add_artifact(Artifact(kind="site_demand", producer="OptimizationAgent", paths={"csv": str(demand.resolve())}, input_artifact_ids=[candidate.artifact_id] if candidate.artifact_id else []))
+                    candidate.demand_artifact_id = artifact.id
+            artifact_ids = sorted({candidate.artifact_id for candidate in candidates if candidate.artifact_id})
+            return artifact_ids, f"Optimized {len(candidates)} triangle profiles and opened the plan triangle map."
+
+        return self.jobs.submit(scenario, "triangle_frontier", work)
+
+    def queue_mobility_and_triangle(self, scenario: Scenario, request: TriangleRequest, *, population_limit: int = 10_000):
+        """Create the representative weekly sample, then optimize it in one user-authorized job."""
+
+        def work(progress) -> tuple[list[str], str]:
+            root = Path(request.data_dir)
+            progress(f"Preparing weekly mobility inputs for a representative {population_limit:,}-agent sample")
+            inputs = DatasetDownloader(data_dir=root).download_weekly_mobility_inputs(county=request.county, state=request.state)
+            cbsa = resolve_cbsa(request.county, request.state, cache_dir=root)
+            weekly_dir = Path(request.output_dir).parent / "weekly_mobility_10000"
+            progress("Generating seven-day trip chains")
+            paths = assign_weekly_trip_chains(
+                request.population_csv, inputs["mobility_pois"], inputs["nhts_persons"], inputs["nhts_trips"],
+                cbsa=cbsa, output_dir=weekly_dir, population_limit=population_limit,
+            )
+            mobility = scenario.add_artifact(Artifact(
+                kind="weekly_mobility", producer="DataAgent",
+                paths={**{name: str(path.resolve()) for name, path in paths.items()}, "poi_csv": str(inputs["mobility_pois"].resolve())},
+                summary={"cbsa": cbsa, "population_limit": population_limit},
+            ))
+            progress("Running the ten-profile placement triangle")
+            frontier = optimize_split_fleet_triangle(
+                county=request.county, state=request.state, trip_legs_csv=paths["legs"], poi_csv=inputs["mobility_pois"],
+                population_csv=request.population_csv, output_dir=request.output_dir,
+                output_csv=Path(request.output_dir) / "split_triangle.csv", k_min=request.k_min, k_max=request.k_max,
+                routine_coverage_target=request.routine_coverage_target, mua_coverage_target=request.mua_coverage_target,
+                data_dir=request.data_dir, time_limit_seconds=request.time_limit_seconds,
+            )
+            county_key = DatasetDownloader._safe_name(f"{request.county}_{request.state}")
+            healthcare = root / "web" / "osm" / f"{county_key}_healthcare_locations.csv"
+            mua = root / "web" / "hrsa" / f"{county_key}_mua.geojson"
+            map_path = Path(request.output_dir) / "split_triangle_triangle_map.html"
+            if healthcare.is_file():
+                generate_epsilon_triangle_map(frontier, healthcare, mua_geojson=mua if mua.is_file() else None, output_path=map_path)
+            if map_path.is_file():
+                webbrowser.open(map_path.resolve().as_uri())
+            candidates = import_frontier_csv(scenario, frontier, source="triangle", map_path=map_path if map_path.is_file() else None)
+            for candidate in candidates:
+                demand = Path(request.output_dir) / candidate.id / "site_demand_estimates.csv"
+                if demand.is_file():
+                    artifact = scenario.add_artifact(Artifact(kind="site_demand", producer="OptimizationAgent", paths={"csv": str(demand.resolve())}, input_artifact_ids=[candidate.artifact_id] if candidate.artifact_id else []))
+                    candidate.demand_artifact_id = artifact.id
+            return [mobility.id, *sorted({candidate.artifact_id for candidate in candidates if candidate.artifact_id})], (
+                f"Generated weekly trip chains for a representative {population_limit:,}-agent sample, optimized "
+                f"{len(candidates)} triangle profiles, and opened the plan triangle map. Recommended profile: "
+                f"{request.recommended_profile_id or 'none'}."
+            )
+
+        return self.jobs.submit(scenario, "mobility_and_triangle_frontier", work)
+
+    def queue_default_route(self, scenario: Scenario, *, van_count: int | None = None):
+        """Route the user-selected triangle profile with Vaxim's default operations settings."""
+
+        if scenario.selected_candidate_id is None:
+            raise ValueError("A triangle profile must be selected before routing.")
+        selected = scenario.candidates[scenario.selected_candidate_id]
+        if selected.demand_artifact_id is not None and selected.demand_artifact_id in scenario.artifacts:
+            demand_csv = Path(scenario.artifacts[selected.demand_artifact_id].paths["csv"])
+        else:
+            frontier = scenario.artifacts.get(selected.artifact_id or "")
+            frontier_csv = Path(frontier.paths.get("csv", "")) if frontier else Path()
+            demand_csv = frontier_csv.parent / selected.id / "site_demand_estimates.csv"
+            if not demand_csv.is_file():
+                raise ValueError(f"No modeled site demand is available for {selected.id}; rerun the triangle frontier.")
+            demand_artifact = scenario.add_artifact(Artifact(
+                kind="site_demand", producer="OptimizationAgent", paths={"csv": str(demand_csv.resolve())},
+                input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [],
+            ))
+            selected.demand_artifact_id = demand_artifact.id
+        county, state = scenario.request.city, scenario.request.state
+        if not county or not state:
+            raise ValueError("Routing requires an active county and state.")
+        fleet = van_count if van_count is not None else int(selected.metrics.get("fleet_cap") or 0)
+        if fleet < 1:
+            if van_count is not None:
+                raise ValueError("Routing van count must be at least one.")
+            fleet = max(1, len(selected.site_ids))
+
+        def work(progress) -> tuple[list[str], str]:
+            root = Path("data")
+            key = DatasetDownloader._safe_name(f"{county}_{state}")
+            healthcare = root / "web" / "osm" / f"{key}_healthcare_locations.csv"
+            if not healthcare.is_file():
+                progress("Downloading the default healthcare depot inventory")
+                healthcare = DatasetDownloader(root).download_osm_healthcare_locations(county=county, state=state)
+            progress("Downloading or reusing the county road graph")
+            roads = DatasetDownloader(root).download_osm_road_edges(county=county, state=state)
+            depots = _select_depots(_load_depots(healthcare), _load_stops(demand_csv, van_capacity=1000, service_minutes_per_visit=120), 5)
+            stops = _load_stops(demand_csv, van_capacity=1000, service_minutes_per_visit=120)
+            progress("Calculating road travel times and scheduling vans")
+            travel = _road_travel_minutes(depots, stops, load_road_graph(roads), 40.0)
+            plan = plan_routes(
+                scenario.request.campaign_start_date or date.today().isoformat(), 30, fleet, depots, stops,
+                RoutingOptions(1000, 480, solver_time_limit_seconds=.02), travel_minutes=travel,
+            )
+            output = demand_csv.parent / "vaccination_route_schedule.json"
+            output.write_text(json.dumps(asdict(plan), default=str, indent=2), encoding="utf-8")
+            progress("Rendering the interactive route map")
+            mua = root / "web" / "hrsa" / f"{key}_mua.geojson"
+            boundary = root / "web" / "osm" / f"{key}_boundary.json"
+            map_path = demand_csv.parent / "vaccination_route_map.html"
+            generate_vaccination_route_map(output, roads, healthcare, mua_geojson=mua if mua.is_file() else None,
+                                           county_boundary_json=boundary if boundary.is_file() else None, output_path=map_path)
+            webbrowser.open(map_path.resolve().as_uri())
+            feasibility = "feasible" if plan.solver_status == "COMPLETE" else "partial"
+            artifact = scenario.add_artifact(Artifact(kind="route_plan", producer="RoutingAgent", paths={"json": str(output.resolve()), "map": str(map_path.resolve())}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"solver_status": plan.solver_status, "scheduled_stops": len(plan.scheduled_stop_ids), "fleet": fleet, "depot_policy": "default healthcare depots"}))
+            route = RouteArtifact(candidate_id=selected.id, artifact_id=artifact.id, feasibility=feasibility)
+            scenario.routes[route.id] = route; scenario.touch()
+            return [artifact.id], f"Generated and opened the route plan for {selected.id} using {fleet} vans; status {plan.solver_status}."
+
+        return self.jobs.submit(scenario, "route_selected_triangle", work)
+
+    def queue_route(self, scenario: Scenario, request: RouteRequest):
+        if scenario.selected_candidate_id is None:
+            raise ValueError("No candidate is selected. Use /select <candidate-id> before routing.")
+        selected = scenario.candidates[scenario.selected_candidate_id]
+        selected_sites = set(selected.site_ids)
+        stops = [VaccinationStop(**item) for item in request.stops]
+        for stop in stops:
+            source_id = stop.stop_id.removeprefix("stop:").split("#", 1)[0]
+            if source_id not in selected_sites:
+                raise ValueError(f"Stop {stop.stop_id!r} is not part of the selected candidate {selected.id!r}")
+        depots = [Depot(**item) for item in request.depots]
+
+        def work() -> tuple[list[str], str]:
+            plan = plan_routes(
+                request.start_date, request.horizon_days, request.van_count, depots, stops,
+                RoutingOptions(request.van_dose_capacity, request.daily_route_minutes),
+            )
+            output = Path(request.output_path); output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(json.dumps(asdict(plan), default=str, indent=2), encoding="utf-8")
+            feasibility = "feasible" if plan.solver_status == "COMPLETE" else "partial"
+            artifact = scenario.add_artifact(Artifact(kind="route_plan", producer="RoutingAgent", paths={"json": str(output.resolve())}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"solver_status": plan.solver_status, "scheduled_stops": len(plan.scheduled_stop_ids)}))
+            route = RouteArtifact(candidate_id=selected.id, artifact_id=artifact.id, feasibility=feasibility)
+            scenario.routes[route.id] = route
+            scenario.touch()
+            return [artifact.id], f"Routing completed with status {plan.solver_status}; selected candidate remained {selected.id}."
+
+        return self.jobs.submit(scenario, "route_selected_candidate", work)
+
+    def queue_behavior_training(self, scenario: Scenario, *, population_csv: str, output_dir: str, campaign_horizon_days: int = 30, seed: int = 0):
+        def work() -> tuple[list[str], str]:
+            paths = train_vaccination_behavior(population_csv, output_dir, campaign_horizon_days=campaign_horizon_days, seed=seed)
+            artifact = scenario.add_artifact(Artifact(kind="vaccination_behavior_model", producer="ABMAgent", paths={name: str(path.resolve()) for name, path in paths.items()}, seed=seed, summary={"campaign_horizon_days": campaign_horizon_days, "label": "synthetic behavioral scenario"}))
+            behavior = BehaviorModelArtifact(artifact_id=artifact.id, calibration_label="synthetic behavioral scenario")
+            scenario.behavior_models[behavior.id] = behavior
+            scenario.touch()
+            return [artifact.id], "Trained a synthetic vaccination-propensity model; review its calibration artifact before simulation."
+
+        return self.jobs.submit(scenario, "train_vaccination_behavior", work)
+
+    def queue_uptake(self, scenario: Scenario, request: UptakeRequest):
+        if scenario.selected_candidate_id is None:
+            raise ValueError("No candidate is selected. Use /select <candidate-id> before uptake simulation.")
+        selected = scenario.candidates[scenario.selected_candidate_id]
+        outlets = [VaccinationOutlet(**item) for item in request.outlets]
+        for outlet in outlets:
+            if outlet.kind == "van" and outlet.outlet_id not in selected.site_ids:
+                raise ValueError(f"Van outlet {outlet.outlet_id!r} is not in selected candidate {selected.id!r}")
+
+        def work() -> tuple[list[str], str]:
+            paths = simulate_vaccination_uptake(request.population_csv, request.behavior_model_path, outlets, request.output_dir, days=request.days, seeds=request.seeds)
+            artifact = scenario.add_artifact(Artifact(kind="uptake_simulation", producer="ABMAgent", paths={name: str(path.resolve()) for name, path in paths.items()}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"candidate_id": selected.id, "label": "synthetic behavioral scenario"}))
+            behavior_id = next((key for key, value in scenario.behavior_models.items() if scenario.artifacts[value.artifact_id].paths.get("model") == str(Path(request.behavior_model_path).resolve())), "external")
+            simulation = SimulationArtifact(artifact_id=artifact.id, candidate_id=selected.id, behavior_model_id=behavior_id)
+            scenario.simulations[simulation.id] = simulation
+            scenario.touch()
+            return [artifact.id], f"Completed synthetic uptake simulation for selected candidate {selected.id}."
+
+        return self.jobs.submit(scenario, "simulate_uptake", work)

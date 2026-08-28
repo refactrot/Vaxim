@@ -48,6 +48,8 @@ class DeploymentRequest(BaseModel):
         description="Candidate mobile-stop IDs that must be scheduled when operationally feasible.",
     )
     optional_stop_ids: list[str] = Field(default_factory=list)
+    site_flexibility: Literal["all_eligible", "fixed_default_depots"] | None = None
+    planning_emphasis: Literal["coverage", "mua", "resources"] | None = None
     desert_coverage_floor: float = Field(default=0.80, ge=0, le=1)
     maximum_equity_gap: float | None = Field(default=None, ge=0, le=1)
     maximum_resident_travel_minutes: int = Field(default=30, ge=1, le=240)

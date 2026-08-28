@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import time
 import csv
 import argparse
@@ -58,6 +59,8 @@ class DatasetDownloader:
         "Health_Center_Service_Delivery_and_LookAlike_Sites.csv"
     )
     HEALTHCARE_INVENTORY_VERSION = "general-public-v2"
+    RESIDENTIAL_BUILDING_INVENTORY_VERSION = "residential-buildings-v3"
+    OVERTURE_HOUSING_INVENTORY_VERSION = "overture-housing-v1"
     NHTS_2017_CSV_URL = "https://nhts.ornl.gov/assets/2016/download/Csv.zip"
     NPPES_MAX_SKIP = 1000
     NPPES_PAGE_SIZE = 200
@@ -87,6 +90,8 @@ class DatasetDownloader:
         "B15003",  # educational attainment
         "B19001",  # household income
         "B27001",  # health insurance by sex and age
+        "B25001",  # total housing units
+        "B25024",  # units in structure
     )
     # Only estimates used by SyntheticPopulationGenerator.  Requesting a
     # Census ``group(...)`` returns every estimate, margin of error, annotation,
@@ -104,6 +109,8 @@ class DatasetDownloader:
             for number in (10, 11, 13, 14, 16, 17, 19, 20, 22, 23, 25, 26, 28, 29,
                            38, 39, 41, 42, 44, 45, 47, 48, 50, 51, 53, 54, 56, 57)
         ),
+        "B25001": ("B25001_001E",),
+        "B25024": tuple(f"B25024_{number:03d}E" for number in range(1, 12)),
     }
     DEFAULT_PUMS_VARIABLES = (
         "SERIALNO",
@@ -553,13 +560,15 @@ class DatasetDownloader:
         but a box is an approximation and does not follow the county boundary.
         """
 
+        manifest: Path | None = None
         if county is not None or state is not None:
             if not county or not state:
                 raise ValueError("county and state must be provided together")
             state = self._normalize_state(state)
             safe_name = self._safe_name(f"{county}_{state}")
             destination = self.web_data_dir / "osm" / f"{safe_name}_residential_buildings.osm.json"
-            if self._is_cached(destination, overwrite):
+            manifest = destination.with_suffix(destination.suffix + ".metadata.json")
+            if self._residential_buildings_cached(destination, manifest, overwrite):
                 return destination
             area_filter = self._resolve_osm_boundary_filter(
                 county, state, overwrite=overwrite
@@ -577,18 +586,142 @@ class DatasetDownloader:
         if not safe_name:
             raise ValueError("area_name must contain at least one letter or number")
 
-        building_types = "house|residential|apartments|detached|semidetached_house|terrace"
+        # Request the complete building inventory.  Residential classification
+        # happens locally because many real homes are tagged only
+        # ``building=yes`` and would be silently omitted by a narrow query.
         query = (
             "[out:json][timeout:180];("
-            f'way["building"~"^({building_types})$"]{area_filter};'
-            f'relation["building"~"^({building_types})$"]{area_filter};'
+            f'way["building"]{area_filter};'
+            f'relation["building"]{area_filter};'
+            f'node["addr:housenumber"]{area_filter};'
             ");out body;>;out skel qt;"
         )
         url = f"{self.OVERPASS_URL}?{urlencode({'data': query})}"
-        return self._download(
+        path = self._download(
             url,
             self.web_data_dir / "osm" / f"{safe_name}_residential_buildings.osm.json",
+            # A prior narrow-query cache has the same filename. Replace it
+            # only after this broader inventory downloads successfully.
+            overwrite=True,
+        )
+        if manifest is not None:
+            manifest.write_text(
+                json.dumps({"version": self.RESIDENTIAL_BUILDING_INVENTORY_VERSION}),
+                encoding="utf-8",
+            )
+        return path
+
+    def download_overture_housing_locations(
+        self,
+        *,
+        county: str,
+        state: str,
+        overwrite: bool = False,
+    ) -> dict[str, Path]:
+        """Download county-bounded Overture building and address geometry.
+
+        Overture streams only the requested bounding box from its public,
+        cloud-hosted GeoParquet catalogue. It is a nationwide geometry source,
+        not a census of verified residential units; ACS housing controls remain
+        the authority for unit totals.
+        """
+        if not county.strip():
+            raise ValueError("county must not be empty")
+        state = self._normalize_state(state)
+        safe_name = self._safe_name(f"{county}_{state}")
+        root = self.web_data_dir / "overture"
+        paths = {
+            "buildings": root / f"{safe_name}_buildings.geojson",
+            "addresses": root / f"{safe_name}_addresses.geojson",
+        }
+        manifest = root / f"{safe_name}_housing.metadata.json"
+        if self._overture_housing_cached(paths, manifest, overwrite):
+            return paths
+
+        results = self._query_nominatim(
+            f"{county}, {state}, United States",
+            cache_name=f"{county}_{state}_boundary",
             overwrite=overwrite,
+        )
+        bounds = self._bounding_box_from_results(results)
+        if bounds is None:
+            raise DownloadError(
+                f"Nominatim returned no usable bounding box for {county}, {state}"
+            )
+        south, west, north, east = bounds
+        bbox = f"{west},{south},{east},{north}"
+        for feature_type, destination in (
+            ("building", paths["buildings"]),
+            ("address", paths["addresses"]),
+        ):
+            self._download_overture_type(
+                feature_type=feature_type,
+                bbox=bbox,
+                destination=destination,
+            )
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(
+            json.dumps(
+                {
+                    "version": self.OVERTURE_HOUSING_INVENTORY_VERSION,
+                    "county": county,
+                    "state": state,
+                    "bbox": [west, south, east, north],
+                    "provider": "Overture Maps public API",
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return paths
+
+    def _download_overture_type(
+        self, *, feature_type: str, bbox: str, destination: Path
+    ) -> None:
+        executables = [path for path in (shutil.which("overturemaps"),) if path]
+        if os.name == "nt":
+            located = subprocess.run(
+                ["where", "overturemaps"], text=True, capture_output=True, check=False
+            )
+            executables.extend(
+                line.strip() for line in located.stdout.splitlines() if line.strip()
+            )
+            python_root = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Python"
+            if python_root.is_dir():
+                executables.extend(
+                    str(path)
+                    for path in python_root.glob("Python*/Scripts/overturemaps.exe")
+                    if path.is_file()
+                )
+        executables = list(dict.fromkeys(executables))
+        if not executables:
+            raise DownloadError(
+                "Overture support requires the 'overturemaps' package. Install "
+                "the project requirements and retry."
+            )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        partial = destination.with_name(f"{destination.name}.part")
+        errors: list[str] = []
+        for executable in executables:
+            command = [
+                executable, "download", "--bbox", bbox, "--type", feature_type,
+                "-f", "geojson", "--output", str(partial),
+            ]
+            try:
+                completed = subprocess.run(
+                    command, text=True, capture_output=True,
+                    timeout=max(300.0, self.timeout * 5), check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                errors.append(str(exc))
+                continue
+            if completed.returncode == 0 and partial.is_file() and partial.stat().st_size > 0:
+                partial.replace(destination)
+                return
+            errors.append((completed.stderr or completed.stdout).strip()[-500:])
+            partial.unlink(missing_ok=True)
+        raise DownloadError(
+            f"Overture {feature_type} download failed: " + " | ".join(errors)
         )
 
     def download_osm_road_edges(
@@ -1204,10 +1337,11 @@ class DatasetDownloader:
         year: int = 2021,
         vaccination_date: str = "2021-12-30",
         include_osm: bool = True,
+        include_overture: bool = True,
         include_pums: bool = True,
         include_lodes: bool = True,
         lodes_year: int | None = None,
-        include_osm_activity: bool | None = None,
+        include_osm_activity: bool = False,
         overwrite: bool = False,
     ) -> dict[str, object]:
         """Download all raw inputs for ``county`` and ``state``.
@@ -1220,8 +1354,6 @@ class DatasetDownloader:
         """
 
         state = self._normalize_state(state)
-        if include_osm_activity is None:
-            include_osm_activity = include_osm
         state_fips = state_fips or self.STATE_FIPS.get(state)
         if state_fips is None:
             raise ValueError(f"No Census FIPS code is known for state {state!r}")
@@ -1286,6 +1418,13 @@ class DatasetDownloader:
                     county=county,
                     state=state,
                     overwrite=overwrite,
+                ),
+            )
+        if include_overture:
+            results["overture_housing_locations"] = download_with_timing(
+                "Overture building and address locations",
+                lambda: self.download_overture_housing_locations(
+                    county=county, state=state, overwrite=overwrite
                 ),
             )
         if include_pums:
@@ -1864,6 +2003,37 @@ class DatasetDownloader:
     @staticmethod
     def _is_cached(destination: Path, overwrite: bool) -> bool:
         return not overwrite and destination.is_file() and destination.stat().st_size > 0
+
+    def _residential_buildings_cached(
+        self, destination: Path, manifest: Path, overwrite: bool
+    ) -> bool:
+        """Return whether the cached OSM inventory uses the current query."""
+        if not self._is_cached(destination, overwrite) or not manifest.is_file():
+            return False
+        try:
+            metadata = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        return (
+            isinstance(metadata, dict)
+            and metadata.get("version") == self.RESIDENTIAL_BUILDING_INVENTORY_VERSION
+        )
+
+    def _overture_housing_cached(
+        self, paths: Mapping[str, Path], manifest: Path, overwrite: bool
+    ) -> bool:
+        if overwrite or not manifest.is_file() or not all(
+            path.is_file() and path.stat().st_size > 0 for path in paths.values()
+        ):
+            return False
+        try:
+            metadata = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        return (
+            isinstance(metadata, dict)
+            and metadata.get("version") == self.OVERTURE_HOUSING_INVENTORY_VERSION
+        )
 
     @staticmethod
     def _print_progress(label: str, current: int, total: int | None) -> None:

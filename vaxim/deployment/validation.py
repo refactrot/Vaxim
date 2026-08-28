@@ -7,9 +7,44 @@ machines that have not yet configured the optional WHO ICD credentials.
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 from typing import Any
 
 import requests
+
+
+# Compact, source-linked facts for diseases Vaxim can safely classify without
+# treating an LLM answer as medical evidence. More diseases can be added with
+# a cited source as the terminal expands.
+VACCINE_FACTS = {
+    "measles": {"infectious": True, "has_vaccine": True, "source": "https://www.cdc.gov/measles/vaccines/index.html"},
+    "hiv": {"infectious": True, "has_vaccine": False, "source": "https://www.cdc.gov/hiv/about/index.html"},
+    "influenza": {"infectious": True, "has_vaccine": True, "source": "https://www.cdc.gov/flu/vaccines/index.html"},
+    "flu": {"infectious": True, "has_vaccine": True, "source": "https://www.cdc.gov/flu/vaccines/index.html"},
+    "mumps": {"infectious": True, "has_vaccine": True, "source": "https://www.cdc.gov/mumps/vaccines/index.html"},
+    "pertussis": {"infectious": True, "has_vaccine": True, "source": "https://www.cdc.gov/pertussis/vaccines/index.html"},
+}
+STATE_NAMES = {
+    "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California", "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware", "FL": "Florida", "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho", "IL": "Illinois", "IN": "Indiana", "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana", "ME": "Maine", "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan", "MN": "Minnesota", "MS": "Mississippi", "MO": "Missouri", "MT": "Montana", "NE": "Nebraska", "NV": "Nevada", "NH": "New Hampshire", "NJ": "New Jersey", "NM": "New Mexico", "NY": "New York", "NC": "North Carolina", "ND": "North Dakota", "OH": "Ohio", "OK": "Oklahoma", "OR": "Oregon", "PA": "Pennsylvania", "RI": "Rhode Island", "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee", "TX": "Texas", "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington", "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming",
+}
+
+
+@lru_cache(maxsize=128)
+def _us_place_exists(place: str, state: str) -> bool:
+    """Validate a county/city through the public OpenStreetMap geocoder."""
+
+    state_name = STATE_NAMES.get(state.upper(), state)
+    response = requests.get(
+        "https://nominatim.openstreetmap.org/search",
+        params={"q": f"{place}, {state_name}, United States", "format": "jsonv2", "limit": 5},
+        headers={"User-Agent": "Vaxim-study-validation/1.0"}, timeout=5,
+    )
+    response.raise_for_status()
+    return any(
+        item.get("name", "").casefold() == place.casefold()
+        and state_name.casefold() in item.get("display_name", "").casefold()
+        for item in response.json()
+    )
 
 
 class VaccineEligibilityChecker:
@@ -82,8 +117,23 @@ class VaccineEligibilityChecker:
     def validate_location(self, city: str, state: str) -> bool:
         """Validate a US city/state pair without creating an import-time dependency."""
         try:
+            return _us_place_exists(city, state)
+        except requests.RequestException:
+            pass
+        # The existing ZIP-code database remains a last local fallback for
+        # installations without network access.
+        try:
             from uszipcode import SearchEngine
 
             return bool(SearchEngine().by_city_and_state(city=city, state=state))
         except ValueError:
             return False
+
+    def vaccine_fact(self, disease: str) -> dict[str, Any] | None:
+        """Return a cited, deterministic infectiousness/vaccine fact when known."""
+
+        normalized = disease.strip().casefold()
+        if normalized == "human immunodeficiency virus":
+            normalized = "hiv"
+        fact = VACCINE_FACTS.get(normalized)
+        return {"disease": normalized, **fact} if fact else None

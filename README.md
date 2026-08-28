@@ -1,56 +1,56 @@
 # Vaxim
 
-## Tool-calling deployment workflow
+## Master-agent terminal
 
-`vaxim.deployment` provides a checkpointed, tool-calling chatbot for collecting
-a city/outbreak request, validating the location and vaccine eligibility,
-researching the outbreak, generating a Vaxim synthetic population, optimizing
-deployment strategies, running simulations, and reporting trade-offs. The LLM
-can ask follow-up questions at any stage; each answer resumes the same saved
-run. It cannot create a deployment recommendation unless the vaccine gate has
-passed and the research adapter returns cited sources.
+`vaxim.deployment` provides a user-directed, checkpointed terminal. The
+**master agent** is the only user-facing agent: it dispatches the internal
+research, data, optimization, routing, ABM, and results specialists needed to
+answer the current user message. Specialists share one saved scenario and
+artifact graph, but they never select a candidate, change a trade-off priority,
+start unrelated work, or ask the user for preferences.
 
-Run the chatbot with `python run_deployment.py`. Each turn prints a run ID;
-resume it later with:
+Run it with `python run_deployment.py` or:
 
 ```console
-python -m vaxim.deployment.pipeline --resume <run-id>
+python -m vaxim.deployment.terminal
 ```
 
-Runs are saved under `.vaxim/runs/` by default. Keep population and route
-geometry in files and pass paths through the workflow state; do not put raw
-agent-level records or geometries into LLM prompts.
+Start a scenario, ask the master for work, inspect candidates, and make the
+placement decision explicitly:
 
-The chatbot uses a mobile-only vaccination optimizer. It requires an auditable
-campaign inventory with user-designated depots, vans, candidate stops, demand
-cells, and a road travel-time matrix. It never silently chooses a hospital or
-opens permanent and temporary facilities.
-
-```python
-from vaxim.deployment import DeploymentServices, GeminiGroundedResearcher
-from vaxim.deployment import production_optimizer, development_simulator, vaxim_population_loader
-from vaxim.deployment.gemini import GeminiLLM
-from vaxim.deployment.adapters import vaxim_population_loader
-
-services = DeploymentServices(
-    llm=GeminiLLM(),
-    # Uses live, cited Google Search grounding for early development. Replace
-    # with search_outbreak_with_your_mcp once your MCP client is configured.
-    research=GeminiGroundedResearcher(),
-    load_population=vaxim_population_loader("data"),
-    optimizer=production_optimizer,
-    simulate=development_simulator,          # replace with your ABM
-)
-from vaxim.deployment.checkpoints import WorkflowRunStore
-from vaxim.deployment.pipeline import DeploymentChatbot
-from vaxim.deployment.workflow import ToolCallingDeploymentWorkflow
-
-chatbot = DeploymentChatbot(ToolCallingDeploymentWorkflow(services), WorkflowRunStore())
-run, reply = chatbot.start("Plan 3 vans for measles in Seattle, WA; equity 0.8.")
-print(reply)
-# Continue when the agent asks a research, optimization, simulation, or report question.
-run, reply = chatbot.continue_run(run.run_id, "Use a 30-day horizon.")
+```console
+vaxim> /new city="Hinds County" state=MS outbreak=measles
+vaxim> /triangle triangle-request.json
+vaxim> /jobs
+vaxim> /show candidates
+vaxim> /select triangle_05
+vaxim> /route route-request.json
+vaxim> /train-behavior behavior-request.json
+vaxim> /simulate-uptake uptake-request.json
+vaxim> Which selected sites have the highest simulated uptake under the current capacities?
 ```
+
+The natural-language messages are routed by the master. Long-running actions
+are always explicit managed jobs. Supply their typed JSON request file with
+`/population`, `/mobility`, `/triangle`, `/route`, `/train-behavior`, or
+`/simulate-uptake`, then inspect the job using `/jobs` or `/job <id>`. Scenario JSON and compact artifact
+metadata are saved in `.vaxim/scenarios/`; raw populations, maps, and other
+large outputs remain file artifacts and are not put in LLM prompts.
+
+For example, `triangle-request.json` provides the county/state, synthetic
+population, weekly trip-leg and POI CSV paths, output directory, and `k_min` /
+`k_max`. The route and uptake request files must name explicit capacities; Vaxim
+does not invent depot capacity or schedule availability.
+
+The behavior trainer uses the synthetic population's `vaccinated` field as a
+baseline propensity label. Because that field has no vaccination date or
+provider/site outcome, uptake and depot/van-choice results are always labeled
+**synthetic behavioral scenarios**, not observed behavioral forecasts.
+
+The terminal's placement tools operate on auditable inputs and never silently
+choose a hospital, open a facility, or select a trade-off profile. Existing
+`vaxim.deployment.pipeline` and its older tool-calling workflow remain available
+for compatibility, but new interactive work should use the master terminal.
 
 ## Operational vehicle routing
 
@@ -189,10 +189,12 @@ Instead of passing the Census key directly, set the `CENSUS_API_KEY`
 environment variable. Existing non-empty files are reused by default; pass
 `overwrite=True` to refresh them.
 
-To invoke every live source for a county, set `CENSUS_API_KEY` and call
-`download_all(county="Fairfax County", state="VA")`.
-The expanded download can be large. Disable individual sources with
-`include_pums=False`, `include_lodes=False`, or `include_osm_activity=False`.
+To invoke the population-generation sources for a county, set
+`CENSUS_API_KEY` and call `download_all(county="Fairfax County", state="VA")`.
+The expanded download can be large; disable individual sources with
+`include_pums=False` or `include_lodes=False`. Activity POIs are intentionally
+excluded by default; pass `include_osm_activity=True` only when needed, or let
+the deployment optimizer download them while generating weekly mobility.
 LODES release years
 lag other datasets, so the newest available state release is discovered unless
 `lodes_year=...` is supplied explicitly.

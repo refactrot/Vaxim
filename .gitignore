@@ -13,3 +13,4 @@ tests/*
 .venv/
 .vaxim/
 output/
+.test*/

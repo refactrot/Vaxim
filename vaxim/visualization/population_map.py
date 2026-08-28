@@ -100,6 +100,10 @@ def _little_endian_bytes(values: array) -> bytes:
     return copy.tobytes()
 
 
+def _encoded_array(values: array) -> str:
+    return base64.b64encode(_little_endian_bytes(values)).decode("ascii")
+
+
 def render_population_map(
     input_path: str | Path,
     output_path: str | Path | None = None,
@@ -120,12 +124,20 @@ def render_population_map(
     destination.parent.mkdir(parents=True, exist_ok=True)
 
     vertices = array("f")
+    agent_ids = array("I")
+    attributes = array("B")
+    attribute_names = (
+        "sex", "race_ethnicity", "age_group", "education", "household_income", "home_source"
+    )
+    categories: dict[str, list[str]] = {name: [] for name in attribute_names}
+    category_index: dict[str, dict[str, int]] = {name: {} for name in attribute_names}
     role_counts = [0] * len(ROLE_LABELS)
     min_x = min_y = math.inf
     max_x = max_y = -math.inf
-    city = state = ""
+    county = state = ""
     row_count = 0
     missing_coordinates = 0
+    unique_homes: set[tuple[str, str]] = set()
 
     with source.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
@@ -146,7 +158,7 @@ def render_population_map(
             )
         for row in reader:
             row_count += 1
-            city = city or str(row.get("city", ""))
+            county = county or str(row.get("county") or row.get("city", ""))
             state = state or str(row.get("state", ""))
             try:
                 latitude = float(row[latitude_field])
@@ -165,6 +177,16 @@ def render_population_map(
             x, y = _mercator(longitude, latitude)
             role_index = ROLE_INDEX.get(str(row.get("role", "")), len(ROLE_LABELS) - 1)
             vertices.extend((x, y, float(role_index)))
+            agent_ids.append(int(row.get("agent_id") or row_count))
+            for name in attribute_names:
+                value = str(row.get(name, "") or "unknown")
+                index = category_index[name].setdefault(value, len(categories[name]))
+                if index == len(categories[name]):
+                    categories[name].append(value)
+                attributes.append(index)
+            attributes.append(1 if str(row.get("health_insured", "")).strip().casefold() in {"1", "true", "yes"} else 0)
+            attributes.append(1 if str(row.get("vaccinated", "")).strip().casefold() in {"1", "true", "yes"} else 0)
+            unique_homes.add((row.get(latitude_field, ""), row.get(longitude_field, "")))
             role_counts[role_index] += 1
             min_x, max_x = min(min_x, x), max(max_x, x)
             min_y, max_y = min(min_y, y), max(max_y, y)
@@ -178,22 +200,29 @@ def render_population_map(
         )
 
     resolved_boundary = Path(boundary_path) if boundary_path else _default_boundary(
-        source, city, state
+        source, county, state
     )
     boundary = _load_boundary(resolved_boundary)
-    payload = base64.b64encode(_little_endian_bytes(vertices)).decode("ascii")
-    title = f"{city}, {state} synthetic population".strip(", ")
+    title = f"{county}, {state} synthetic population".strip(", ")
     metadata = {
         "title": title or source.stem,
         "people": row_count,
+        "renderedPeople": row_count,
+        "sampled": False,
+        "uniqueHomes": len(unique_homes),
         "bounds": [min_x, min_y, max_x, max_y],
         "roles": ROLE_LABELS,
         "roleCounts": role_counts,
+        "attributeNames": attribute_names,
+        "attributeCategories": categories,
+        "attributeStride": len(attribute_names) + 2,
         "boundary": boundary,
         "tileUrl": tile_url,
     }
     html = _HTML_TEMPLATE.replace("__METADATA__", json.dumps(metadata, separators=(",", ":")))
-    html = html.replace("__POINT_DATA__", payload)
+    html = html.replace("__POINT_DATA__", _encoded_array(vertices))
+    html = html.replace("__AGENT_IDS__", _encoded_array(agent_ids))
+    html = html.replace("__AGENT_ATTRIBUTES__", _encoded_array(attributes))
     destination.write_text(html, encoding="utf-8")
     return destination
 
@@ -215,21 +244,23 @@ _HTML_TEMPLATE = r'''<!doctype html>
 #coords{left:16px;bottom:16px;padding:7px 10px;color:#a9bed2;font-variant-numeric:tabular-nums}.hint{margin-top:9px;color:#7f96aa;font-size:12px}
 #attribution{position:fixed;z-index:3;right:5px;bottom:4px;padding:2px 5px;background:#fffd;color:#253443;font-size:11px}#attribution a{color:#245b82}
 button{background:#18334b;color:#e9f2ff;border:1px solid #ffffff20;border-radius:6px;padding:5px 9px;cursor:pointer}
+#agent{left:16px;top:16px;z-index:5;width:430px;max-width:calc(100vw - 32px);padding:14px 16px;background:#fffffff7;color:#293544;border:1px solid #c8d1dc;box-shadow:0 8px 30px #0005}.hidden{display:none}.agent-title{font-size:18px;font-weight:700;margin:0 26px 10px 0}.close{position:absolute;right:12px;top:8px;background:transparent;border:0;color:#3f4d5d;font-size:25px;padding:0 4px}.agent-grid{display:grid;grid-template-columns:1fr auto;gap:5px 20px;font-size:16px}.agent-grid dt{color:#5a6b7d}.agent-grid dd{margin:0;font-weight:700;text-align:right}.agent-note{margin-top:10px;color:#697887;font-size:12px}
 </style>
 </head>
 <body>
 <canvas id="map"></canvas><canvas id="points"></canvas>
-<section id="info" class="panel"><h1 id="title"></h1><div class="sub" id="summary"></div><div id="legend"></div><div class="hint">Drag to pan · wheel to zoom · double-click to reset</div></section>
-<section id="controls" class="panel"><label>Point size <span id="sizeValue">2.0</span><input id="size" type="range" min="1" max="10" step="0.5" value="2"></label><label>Opacity <span id="alphaValue">0.65</span><input id="alpha" type="range" min="0.05" max="1" step="0.05" value="0.65"></label><button id="reset">Reset view</button></section>
+<section id="info" class="panel"><h1 id="title"></h1><div class="sub" id="summary"></div><div id="legend"></div><div class="hint">Drag to pan · wheel to zoom · click a person for details · double-click to reset</div></section>
+<section id="controls" class="panel"><label>Point size <span id="sizeValue">2.0</span><input id="size" type="range" min="1" max="30" step="0.5" value="2"></label><label>Opacity <span id="alphaValue">1.00</span><input id="alpha" type="range" min="0.01" max="1" step="0.01" value="1.00"></label><button id="reset">Reset view</button></section>
+<aside id="agent" class="panel hidden" aria-live="polite"><button class="close" id="closeAgent" aria-label="Close">×</button><h2 class="agent-title">Synthetic agent</h2><dl class="agent-grid" id="agentInfo"></dl><div class="agent-note">All fields describe a synthetic individual. Home coordinates are the stored synthetic-home location.</div></aside>
 <div id="coords" class="panel">WebGL population layer</div>
 <div id="attribution">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a></div>
 <script>
-const meta=__METADATA__;const encoded="__POINT_DATA__";
+const meta=__METADATA__;const encoded="__POINT_DATA__",encodedIds="__AGENT_IDS__",encodedAttributes="__AGENT_ATTRIBUTES__";
 const colors=[[0.22,0.72,1],[0.98,0.72,0.2],[0.54,0.43,1],[1,0.38,0.4],[0.2,0.85,0.57],[0.72,0.62,0.95],[0.55,0.67,0.75],[0.9,0.9,0.9]];
-document.title=meta.title;document.querySelector('#title').textContent=meta.title;document.querySelector('#summary').textContent=meta.people.toLocaleString()+' people · WebGL points';
+document.title=meta.title;document.querySelector('#title').textContent=meta.title;document.querySelector('#summary').textContent=`${meta.people.toLocaleString()} people · all synthetic agents · ${meta.uniqueHomes.toLocaleString()} unique home locations`;
 const legend=document.querySelector('#legend');meta.roles.forEach((role,i)=>{const c=colors[i].map(v=>Math.round(v*255));legend.insertAdjacentHTML('beforeend',`<i class="swatch" style="background:rgb(${c})"></i><span>${role.replaceAll('_',' ')}</span><span class="count">${meta.roleCounts[i].toLocaleString()}</span>`)});
-const raw=atob(encoded),bytes=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);const data=new Float32Array(bytes.buffer);
-const canvas=document.querySelector('#points'),map=document.querySelector('#map'),ctx=map.getContext('2d'),sizeInput=document.querySelector('#size'),alphaInput=document.querySelector('#alpha'),coords=document.querySelector('#coords'),resetButton=document.querySelector('#reset');const gl=canvas.getContext('webgl',{antialias:true,alpha:true});if(!gl)throw Error('WebGL is unavailable in this browser');
+function decode(encoded){const raw=atob(encoded),bytes=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);return bytes.buffer}const data=new Float32Array(decode(encoded)),agentIds=new Uint32Array(decode(encodedIds)),attributes=new Uint8Array(decode(encodedAttributes));
+const canvas=document.querySelector('#points'),map=document.querySelector('#map'),ctx=map.getContext('2d'),sizeInput=document.querySelector('#size'),alphaInput=document.querySelector('#alpha'),coords=document.querySelector('#coords'),resetButton=document.querySelector('#reset'),agentPanel=document.querySelector('#agent'),agentInfo=document.querySelector('#agentInfo');const gl=canvas.getContext('webgl',{antialias:true,alpha:true});if(!gl)throw Error('WebGL is unavailable in this browser');
 const vs=`attribute vec2 a_position;attribute float a_role;uniform vec2 u_center;uniform vec2 u_viewport;uniform float u_scale;uniform float u_size;varying float v_role;void main(){vec2 d=a_position-u_center;gl_Position=vec4(d.x*u_scale*2.0/u_viewport.x,-d.y*u_scale*2.0/u_viewport.y,0,1);gl_PointSize=u_size;v_role=a_role;}`;
 const fs=`precision mediump float;varying float v_role;uniform float u_alpha;vec3 color(float r){if(r<.5)return vec3(.22,.72,1.);if(r<1.5)return vec3(.98,.72,.2);if(r<2.5)return vec3(.54,.43,1.);if(r<3.5)return vec3(1.,.38,.4);if(r<4.5)return vec3(.2,.85,.57);if(r<5.5)return vec3(.72,.62,.95);if(r<6.5)return vec3(.55,.67,.75);return vec3(.9);}void main(){vec2 p=gl_PointCoord-.5;if(dot(p,p)>.25)discard;gl_FragColor=vec4(color(v_role),u_alpha);}`;
 function shader(type,source){const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s}const program=gl.createProgram();gl.attachShader(program,shader(gl.VERTEX_SHADER,vs));gl.attachShader(program,shader(gl.FRAGMENT_SHADER,fs));gl.linkProgram(program);if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));gl.useProgram(program);
@@ -242,7 +273,10 @@ function screen(p){return [(p[0]-center[0])*scale+innerWidth/2,(p[1]-center[1])*
 function getTile(z,x,y){const n=2**z,wrapped=((x%n)+n)%n,key=z+'/'+wrapped+'/'+y;if(tileCache.has(key))return tileCache.get(key);const item={image:new Image(),ready:false,failed:false};item.image.onload=()=>{item.ready=true;background()};item.image.onerror=()=>item.failed=true;item.image.src=meta.tileUrl.replace('{z}',z).replace('{x}',wrapped).replace('{y}',y);tileCache.set(key,item);return item}
 function background(){ctx.clearRect(0,0,map.width,map.height);const dpr=map.width/innerWidth;ctx.save();ctx.scale(dpr,dpr);ctx.fillStyle='#d9d6ce';ctx.fillRect(0,0,innerWidth,innerHeight);const z=Math.max(0,Math.min(19,Math.round(Math.log2(scale/256)))),n=2**z,tileWorld=1/n,left=center[0]-innerWidth/(2*scale),right=center[0]+innerWidth/(2*scale),top=center[1]-innerHeight/(2*scale),bottom=center[1]+innerHeight/(2*scale),x0=Math.floor(left/tileWorld),x1=Math.floor(right/tileWorld),y0=Math.max(0,Math.floor(top/tileWorld)),y1=Math.min(n-1,Math.floor(bottom/tileWorld));for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++){const tile=getTile(z,x,y),q=screen([x*tileWorld,y*tileWorld]),tileSize=tileWorld*scale;if(tile.ready)ctx.drawImage(tile.image,q[0],q[1],tileSize+1,tileSize+1)}ctx.strokeStyle='#163b5ccc';ctx.lineWidth=1.5;for(const ring of meta.boundary){ctx.beginPath();ring.forEach((p,i)=>{const q=screen(p);i?ctx.lineTo(...q):ctx.moveTo(...q)});ctx.stroke()}ctx.restore()}
 function draw(){background();gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);const dpr=canvas.width/innerWidth;gl.uniform2f(uniforms.center,...center);gl.uniform2f(uniforms.viewport,canvas.width,canvas.height);gl.uniform1f(uniforms.scale,scale*dpr);gl.uniform1f(uniforms.size,+sizeInput.value*dpr);gl.uniform1f(uniforms.alpha,+alphaInput.value);gl.drawArrays(gl.POINTS,0,meta.people)}
-canvas.addEventListener('pointerdown',e=>{drag=[e.clientX,e.clientY,...center];canvas.setPointerCapture(e.pointerId)});canvas.addEventListener('pointermove',e=>{if(drag){center=[drag[2]-(e.clientX-drag[0])/scale,drag[3]-(e.clientY-drag[1])/scale];draw()}const x=center[0]+(e.clientX-innerWidth/2)/scale,y=center[1]+(e.clientY-innerHeight/2)/scale;const lon=x*360-180,lat=Math.atan(Math.sinh(Math.PI*(1-2*y)))*180/Math.PI;coords.textContent=`${lat.toFixed(5)}, ${lon.toFixed(5)} · ${(scale/initialScale).toFixed(1)}×`});canvas.addEventListener('pointerup',()=>drag=null);canvas.addEventListener('wheel',e=>{e.preventDefault();const before=[center[0]+(e.clientX-innerWidth/2)/scale,center[1]+(e.clientY-innerHeight/2)/scale];scale*=Math.exp(-e.deltaY*.0015);center=[before[0]-(e.clientX-innerWidth/2)/scale,before[1]-(e.clientY-innerHeight/2)/scale];draw()},{passive:false});canvas.addEventListener('dblclick',reset);resetButton.onclick=reset;for(const input of [sizeInput,alphaInput])input.oninput=()=>{document.querySelector('#'+input.id+'Value').textContent=(+input.value).toFixed(input.id==='size'?1:2);draw()};addEventListener('resize',resize);resize();
+function unmercator(x,y){return [Math.atan(Math.sinh(Math.PI*(1-2*y)))*180/Math.PI,x*360-180]}
+function details(index){const base=index*meta.attributeStride,roleName=meta.roles[Math.round(data[index*3+2])].replaceAll('_',' '),entry=(label,value)=>`<dt>${label}</dt><dd>${value}</dd>`,value=name=>meta.attributeCategories[name][attributes[base+meta.attributeNames.indexOf(name)]]||'unknown',[lat,lon]=unmercator(data[index*3],data[index*3+1]),healthIndex=base+meta.attributeNames.length,vaccineIndex=healthIndex+1;agentInfo.innerHTML=entry('Agent',agentIds[index])+entry('Activity',roleName)+entry('Home Lat',lat.toFixed(8))+entry('Home Lon',lon.toFixed(8))+entry('Home source',value('home_source').replaceAll('_',' '))+entry('Vaccine',attributes[vaccineIndex]?'Yes':'No')+entry('Sex',value('sex'))+entry('Race',value('race_ethnicity'))+entry('Age bracket',value('age_group'))+entry("Bachelor's",value('education')==='bachelors_or_higher'?'Yes':'No')+entry('Income',value('household_income').replaceAll('_',' '))+entry('Health insured',attributes[healthIndex]?'Yes':'No');agentPanel.classList.remove('hidden')}
+function pick(clientX,clientY){const x=center[0]+(clientX-innerWidth/2)/scale,y=center[1]+(clientY-innerHeight/2)/scale,threshold=Math.max(8,+sizeInput.value*.75)/scale,limit=threshold*threshold;let closest=-1,best=limit;for(let i=0;i<meta.people;i++){const dx=data[i*3]-x,dy=data[i*3+1]-y,d=dx*dx+dy*dy;if(d<best){best=d;closest=i}}if(closest>=0)details(closest)}
+let moved=false;canvas.addEventListener('pointerdown',e=>{drag=[e.clientX,e.clientY,...center];moved=false;canvas.setPointerCapture(e.pointerId)});canvas.addEventListener('pointermove',e=>{if(drag){if(Math.abs(e.clientX-drag[0])+Math.abs(e.clientY-drag[1])>4)moved=true;center=[drag[2]-(e.clientX-drag[0])/scale,drag[3]-(e.clientY-drag[1])/scale];draw()}const x=center[0]+(e.clientX-innerWidth/2)/scale,y=center[1]+(e.clientY-innerHeight/2)/scale;const lon=x*360-180,lat=Math.atan(Math.sinh(Math.PI*(1-2*y)))*180/Math.PI;coords.textContent=`${lat.toFixed(5)}, ${lon.toFixed(5)} · ${(scale/initialScale).toFixed(1)}×`});canvas.addEventListener('pointerup',e=>{if(!moved)pick(e.clientX,e.clientY);drag=null});canvas.addEventListener('wheel',e=>{e.preventDefault();const before=[center[0]+(e.clientX-innerWidth/2)/scale,center[1]+(e.clientY-innerHeight/2)/scale];scale*=Math.exp(-e.deltaY*.0015);center=[before[0]-(e.clientX-innerWidth/2)/scale,before[1]-(e.clientY-innerHeight/2)/scale];draw()},{passive:false});canvas.addEventListener('dblclick',reset);document.querySelector('#closeAgent').onclick=()=>agentPanel.classList.add('hidden');resetButton.onclick=reset;for(const input of [sizeInput,alphaInput])input.oninput=()=>{document.querySelector('#'+input.id+'Value').textContent=(+input.value).toFixed(input.id==='size'?1:2);draw()};addEventListener('resize',resize);resize();
 </script>
 </body></html>'''
 

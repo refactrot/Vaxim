@@ -1,0 +1,163 @@
+"""Durable, user-controlled state for the master-agent terminal.
+
+The terminal stores only compact metadata in its scenario JSON.  Large spatial
+and agent-level outputs remain files, referenced by :class:`Artifact` records.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, Field
+
+from .models import DeploymentRequest
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Artifact(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    kind: str
+    producer: str
+    paths: dict[str, str] = Field(default_factory=dict)
+    summary: dict[str, Any] = Field(default_factory=dict)
+    input_artifact_ids: list[str] = Field(default_factory=list)
+    provenance: list[dict[str, str]] = Field(default_factory=list)
+    seed: int | None = None
+    created_at: datetime = Field(default_factory=_now)
+
+
+class PlacementCandidate(BaseModel):
+    """One selectable result from an optimizer frontier; never a recommendation."""
+
+    id: str
+    source: Literal["routine", "triangle", "split_fleet", "manual"]
+    title: str
+    site_ids: list[str] = Field(default_factory=list)
+    metrics: dict[str, float | int | str] = Field(default_factory=dict)
+    artifact_id: str | None = None
+    demand_artifact_id: str | None = None
+    map_artifact_id: str | None = None
+
+
+class RouteArtifact(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    candidate_id: str
+    artifact_id: str
+    feasibility: Literal["feasible", "partial", "blocked"]
+
+
+class BehaviorModelArtifact(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    artifact_id: str
+    population_artifact_id: str | None = None
+    calibration_label: str = "synthetic behavioral scenario"
+
+
+class SimulationArtifact(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    artifact_id: str
+    candidate_id: str
+    behavior_model_id: str
+    caveat: str = "Synthetic behavioral scenario; not an observed behavioral forecast."
+
+
+JobStatus = Literal["queued", "running", "succeeded", "failed", "interrupted", "cancelled"]
+
+
+class JobRecord(BaseModel):
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    kind: str
+    status: JobStatus = "queued"
+    requested_by: str = "user"
+    message: str = ""
+    artifact_ids: list[str] = Field(default_factory=list)
+    error: str | None = None
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+    def set_status(self, status: JobStatus, *, message: str = "", error: str | None = None) -> None:
+        self.status, self.message, self.error, self.updated_at = status, message, error, _now()
+
+
+class Scenario(BaseModel):
+    """A shared artifact graph owned by a user, not by any specialist agent."""
+
+    scenario_id: str = Field(default_factory=lambda: uuid4().hex)
+    request: DeploymentRequest = Field(default_factory=DeploymentRequest)
+    artifacts: dict[str, Artifact] = Field(default_factory=dict)
+    candidates: dict[str, PlacementCandidate] = Field(default_factory=dict)
+    selected_candidate_id: str | None = None
+    routes: dict[str, RouteArtifact] = Field(default_factory=dict)
+    behavior_models: dict[str, BehaviorModelArtifact] = Field(default_factory=dict)
+    simulations: dict[str, SimulationArtifact] = Field(default_factory=dict)
+    jobs: dict[str, JobRecord] = Field(default_factory=dict)
+    history: list[dict[str, str]] = Field(default_factory=list)
+    updated_at: datetime = Field(default_factory=_now)
+
+    def touch(self) -> None:
+        self.updated_at = _now()
+
+    def add_artifact(self, artifact: Artifact) -> Artifact:
+        self.artifacts[artifact.id] = artifact
+        self.touch()
+        return artifact
+
+    def add_candidate(self, candidate: PlacementCandidate) -> PlacementCandidate:
+        if candidate.id in self.candidates:
+            raise ValueError(f"Candidate {candidate.id!r} already exists in this scenario")
+        self.candidates[candidate.id] = candidate
+        self.touch()
+        return candidate
+
+    def select_candidate(self, candidate_id: str) -> PlacementCandidate:
+        try:
+            candidate = self.candidates[candidate_id]
+        except KeyError as exc:
+            raise ValueError(f"Unknown candidate {candidate_id!r}; use /show candidates first") from exc
+        self.selected_candidate_id = candidate.id
+        self.touch()
+        return candidate
+
+    def add_job(self, job: JobRecord) -> JobRecord:
+        if any(item.status in {"queued", "running"} for item in self.jobs.values()):
+            raise ValueError("This scenario already has an active write-producing job; inspect it with /jobs")
+        self.jobs[job.id] = job
+        self.touch()
+        return job
+
+    def append_history(self, role: str, text: str) -> None:
+        self.history.append({"role": role, "text": text})
+        self.touch()
+
+
+class ScenarioStore:
+    """File-backed scenario persistence, including restart-safe job recovery."""
+
+    def __init__(self, directory: str | Path = ".vaxim/scenarios") -> None:
+        self.directory = Path(directory)
+
+    def save(self, scenario: Scenario) -> Path:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = self.directory / f"{scenario.scenario_id}.json"
+        path.write_text(scenario.model_dump_json(indent=2), encoding="utf-8")
+        return path
+
+    def load(self, scenario_id: str) -> Scenario:
+        path = self.directory / f"{scenario_id}.json"
+        if not path.is_file():
+            raise FileNotFoundError(f"No saved Vaxim scenario exists for {scenario_id!r}.")
+        scenario = Scenario.model_validate_json(path.read_text(encoding="utf-8"))
+        changed = False
+        for job in scenario.jobs.values():
+            if job.status in {"queued", "running"}:
+                job.set_status("interrupted", message="Terminal stopped before this job completed; resubmit it explicitly.")
+                changed = True
+        if changed:
+            self.save(scenario)
+        return scenario

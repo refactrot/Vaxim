@@ -21,7 +21,10 @@ def vaxim_population_loader(data_dir: str | Path = "data"):
 
     def load(request: DeploymentRequest) -> Path:
         assert request.city and request.state
-        DatasetDownloader(data_dir=root).download_all(city=request.city, state=request.state)
+        DatasetDownloader(data_dir=root).download_all(
+            county=request.city, state=request.state, include_osm=False,
+            include_osm_activity=False, include_overture=True,
+        )
         return SyntheticPopulationGenerator(data_dir=root).generate(
             request.city,
             request.state,

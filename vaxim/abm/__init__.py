@@ -6,6 +6,8 @@ from .sampling import representative_agent_ids
 
 __all__ = [
     "Agent", "Building", "Leg", "NeedScheduler", "load_config", "run_simulation",
+    "VaccinationOutlet", "VaccinationBehaviorModel", "train_vaccination_behavior",
+    "load_vaccination_behavior", "simulate_vaccination_uptake",
     "shelter_in_place", "vaccinate", "zipf_weights", "generate_webgl_visualization", "representative_agent_ids",
 ]
 
@@ -18,4 +20,7 @@ def __getattr__(name: str):
     if name in {"load_config", "run_simulation"}:
         from . import runner
         return getattr(runner, name)
+    if name in {"VaccinationOutlet", "VaccinationBehaviorModel", "train_vaccination_behavior", "load_vaccination_behavior", "simulate_vaccination_uptake"}:
+        from . import vaccination
+        return getattr(vaccination, name)
     raise AttributeError(name)

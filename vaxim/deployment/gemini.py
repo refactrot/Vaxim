@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import html
+import logging
 import os
 import re
 import sys
@@ -26,11 +27,24 @@ Schema = TypeVar("Schema", bound=BaseModel)
 API_ROOT = "https://generativelanguage.googleapis.com/v1beta"
 GROQ_API_ROOT = "https://api.groq.com/openai/v1"
 GROQ_MODEL_DEFAULT = "openai/gpt-oss-120b"
+LLM_TIMEOUT_SECONDS = float(os.environ.get("VAXIM_LLM_TIMEOUT_SECONDS", "15"))
 
 
 def log(*values: object) -> None:
     """Write diagnostics to stderr so model output remains pipeable."""
     print(*values, file=sys.stderr)
+
+
+class _QuietGoogleAfcWarning:
+    """Hide SDK advisory logs; provider failures are handled by fallback."""
+
+    def __enter__(self):
+        self.logger = logging.getLogger("google_genai.models")
+        self.level = self.logger.level
+        self.logger.setLevel(logging.ERROR)
+
+    def __exit__(self, *_exc: object) -> None:
+        self.logger.setLevel(self.level)
 
 
 def api_key() -> str:
@@ -134,7 +148,7 @@ def _groq_call(payload: dict) -> dict:
     if tools:
         groq_payload["tools"] = tools
         groq_payload["tool_choice"] = "auto"
-    client = Groq()
+    client = Groq(timeout=LLM_TIMEOUT_SECONDS, max_retries=0)
     try:
         message = client.chat.completions.create(**groq_payload).choices[0].message
     except Exception:
@@ -264,7 +278,7 @@ class GeminiLLM:
         try:
             from google import genai
             if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
-                self._client = genai.Client()
+                self._client = genai.Client(http_options={"timeout": int(LLM_TIMEOUT_SECONDS * 1000)})
         except Exception as exc:  # Fallback is selected on the first request.
             log(f"Gemini client unavailable ({type(exc).__name__}); Groq fallback enabled")
 
@@ -288,14 +302,15 @@ class GeminiLLM:
         try:
             if self._client is None:
                 raise RuntimeError("Gemini client is unavailable")
-            response = self._client.models.generate_content(
-                model=self.model,
-                contents=prompt,
-                config={
-                    "response_mime_type": "application/json",
-                    "response_json_schema": schema.model_json_schema(),
-                },
-            )
+            with _QuietGoogleAfcWarning():
+                response = self._client.models.generate_content(
+                    model=self.model,
+                    contents=prompt,
+                    config={
+                        "response_mime_type": "application/json",
+                        "response_json_schema": schema.model_json_schema(),
+                    },
+                )
             if not response.text:
                 raise RuntimeError("Gemini returned an empty structured response")
             return schema.model_validate_json(response.text)
@@ -307,7 +322,8 @@ class GeminiLLM:
         try:
             if self._client is None:
                 raise RuntimeError("Gemini client is unavailable")
-            response = self._client.models.generate_content(model=self.model, contents=prompt)
+            with _QuietGoogleAfcWarning():
+                response = self._client.models.generate_content(model=self.model, contents=prompt)
             if not response.text:
                 raise RuntimeError("Gemini returned an empty response")
             return response.text

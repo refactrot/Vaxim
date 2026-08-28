@@ -1,6 +1,6 @@
-"""Compatibility launcher for the Vaxim deployment chatbot."""
+"""Compatibility launcher for Vaxim's user-directed master terminal."""
 
-from vaxim.deployment.pipeline import main
+from vaxim.deployment.terminal import main
 
 
 if __name__ == "__main__":

@@ -1,0 +1,271 @@
+"""Synthetic Bayesian uptake and capacity simulation for selected Vaxim plans.
+
+This module deliberately distinguishes a scenario model from observed behavior.
+The synthetic population's ``vaccinated`` field is useful as a reproducible
+baseline label, but has no date or site outcome, so results must not be treated
+as empirical forecasts of where people will vaccinate.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+import random
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+import numpy as np
+from scipy.optimize import minimize
+
+
+SYNTHETIC_CAVEAT = (
+    "Synthetic behavioral scenario: the source vaccination flag has no date or provider/site outcome; "
+    "uptake and outlet results are not observed behavioral forecasts."
+)
+
+
+def _truth(value: object) -> bool:
+    return str(value or "").strip().casefold() in {"1", "true", "yes"}
+
+
+def _sigmoid(value: float) -> float:
+    return 1.0 / (1.0 + math.exp(-max(-35.0, min(35.0, value))))
+
+
+def _haversine_km(lon_a: float, lat_a: float, lon_b: float, lat_b: float) -> float:
+    radians = math.pi / 180.0
+    d_lat, d_lon = (lat_b - lat_a) * radians, (lon_b - lon_a) * radians
+    value = math.sin(d_lat / 2) ** 2 + math.cos(lat_a * radians) * math.cos(lat_b * radians) * math.sin(d_lon / 2) ** 2
+    return 6371.0088 * 2 * math.asin(math.sqrt(value))
+
+
+@dataclass(frozen=True)
+class VaccinationOutlet:
+    """A capacity-bearing depot or mobile stop supplied by a user-selected plan."""
+
+    outlet_id: str
+    kind: str  # ``depot`` or ``van``
+    longitude: float
+    latitude: float
+    daily_capacity: int
+    open_days: tuple[int, ...] = ()
+
+    def is_open(self, day: int) -> bool:
+        return not self.open_days or day in self.open_days
+
+
+class VaccinationBehaviorModel:
+    """Laplace-approximated Bayesian logistic propensity model.
+
+    A Gaussian coefficient prior and inverse Hessian posterior approximation
+    provide posterior-predictive draws without adding a heavyweight inference
+    runtime.  The outlet-choice parameters are documented priors because the
+    synthetic population contains no observed provider/site labels.
+    """
+
+    FORMAT = "vaxim.synthetic-vaccination-behavior/v1"
+
+    def __init__(self, *, features: list[str], coefficients: list[float], posterior_std: list[float], campaign_horizon_days: int, training_rows: int, observed_rate: float, seed: int) -> None:
+        self.features = features
+        self.coefficients = coefficients
+        self.posterior_std = posterior_std
+        self.campaign_horizon_days = campaign_horizon_days
+        self.training_rows = training_rows
+        self.observed_rate = observed_rate
+        self.seed = seed
+
+    def to_dict(self) -> dict:
+        return {
+            "format": self.FORMAT, "features": self.features, "coefficients": self.coefficients,
+            "posterior_std": self.posterior_std, "campaign_horizon_days": self.campaign_horizon_days,
+            "training_rows": self.training_rows, "observed_rate": self.observed_rate, "seed": self.seed,
+            "choice_priors": {"distance_km_mean": -0.35, "distance_km_std": 0.08, "depot_intercept_mean": 0.0, "van_intercept_mean": 0.0},
+            "caveat": SYNTHETIC_CAVEAT,
+        }
+
+    @classmethod
+    def from_dict(cls, value: dict) -> "VaccinationBehaviorModel":
+        if value.get("format") != cls.FORMAT:
+            raise ValueError("Unsupported vaccination behavior model format")
+        return cls(
+            features=list(value["features"]), coefficients=[float(item) for item in value["coefficients"]],
+            posterior_std=[float(item) for item in value["posterior_std"]], campaign_horizon_days=int(value["campaign_horizon_days"]),
+            training_rows=int(value["training_rows"]), observed_rate=float(value["observed_rate"]), seed=int(value["seed"]),
+        )
+
+    def _design(self, row: dict[str, str]) -> np.ndarray:
+        values = [1.0]
+        for feature in self.features[1:]:
+            key, _, value = feature.partition("=")
+            values.append(float((row.get(key) or "").strip() == value))
+        return np.asarray(values, dtype=float)
+
+    def campaign_probability(self, row: dict[str, str], rng: random.Random | None = None) -> float:
+        coefficients = self.coefficients
+        if rng is not None:
+            coefficients = [rng.gauss(mean, deviation) for mean, deviation in zip(self.coefficients, self.posterior_std)]
+        return _sigmoid(float(np.dot(self._design(row), np.asarray(coefficients))))
+
+    def daily_hazard(self, row: dict[str, str], rng: random.Random | None = None) -> float:
+        campaign = min(0.999999, max(0.0, self.campaign_probability(row, rng)))
+        return 1.0 - (1.0 - campaign) ** (1.0 / self.campaign_horizon_days)
+
+
+def _feature_schema(rows: list[dict[str, str]]) -> list[str]:
+    # Stable, modest cardinality keeps the model auditable and avoids treating
+    # every individual as a training feature.
+    fields = ("age_group", "sex", "race_ethnicity", "education", "income", "household_income", "health_insured", "role")
+    features = ["intercept"]
+    for field in fields:
+        values = sorted({(row.get(field) or "").strip() for row in rows if (row.get(field) or "").strip()})
+        features.extend(f"{field}={value}" for value in values[:20])
+    return features
+
+
+def train_vaccination_behavior(
+    population_path: str | Path,
+    output_dir: str | Path,
+    *,
+    campaign_horizon_days: int = 30,
+    seed: int = 0,
+    prior_precision: float = 1.0,
+) -> dict[str, Path]:
+    """Fit and persist an auditable synthetic-propensity model."""
+
+    if campaign_horizon_days < 1:
+        raise ValueError("campaign_horizon_days must be positive")
+    with Path(population_path).open(newline="", encoding="utf-8-sig") as handle:
+        rows = list(csv.DictReader(handle))
+    if not rows or "vaccinated" not in rows[0]:
+        raise ValueError("Population CSV must contain at least one row and a vaccinated column")
+    features = _feature_schema(rows)
+    temporary = VaccinationBehaviorModel(features=features, coefficients=[0.0] * len(features), posterior_std=[0.0] * len(features), campaign_horizon_days=campaign_horizon_days, training_rows=len(rows), observed_rate=0.0, seed=seed)
+    matrix = np.vstack([temporary._design(row) for row in rows])
+    target = np.asarray([int(_truth(row.get("vaccinated"))) for row in rows], dtype=float)
+
+    def objective(coefficients: np.ndarray) -> tuple[float, np.ndarray]:
+        logits = np.clip(matrix @ coefficients, -35, 35)
+        probability = 1.0 / (1.0 + np.exp(-logits))
+        value = float(-np.sum(target * np.log(np.maximum(probability, 1e-12)) + (1 - target) * np.log(np.maximum(1 - probability, 1e-12))) + .5 * prior_precision * np.dot(coefficients[1:], coefficients[1:]))
+        gradient = matrix.T @ (probability - target)
+        gradient[1:] += prior_precision * coefficients[1:]
+        return value, gradient
+
+    fit = minimize(lambda coefficient: objective(coefficient)[0], np.zeros(matrix.shape[1]), jac=lambda coefficient: objective(coefficient)[1], method="BFGS")
+    if not fit.success:
+        raise RuntimeError(f"Bayesian propensity fit failed: {fit.message}")
+    probability = 1.0 / (1.0 + np.exp(-np.clip(matrix @ fit.x, -35, 35)))
+    hessian = matrix.T @ (matrix * (probability * (1 - probability))[:, None])
+    hessian[1:, 1:] += np.eye(len(features) - 1) * prior_precision
+    posterior_std = np.sqrt(np.maximum(np.diag(np.linalg.pinv(hessian)), 1e-12))
+    model = VaccinationBehaviorModel(features=features, coefficients=fit.x.tolist(), posterior_std=posterior_std.tolist(), campaign_horizon_days=campaign_horizon_days, training_rows=len(rows), observed_rate=float(target.mean()), seed=seed)
+    root = Path(output_dir); root.mkdir(parents=True, exist_ok=True)
+    model_path, report_path = root / "vaccination_behavior_model.json", root / "vaccination_behavior_training_report.json"
+    model_path.write_text(json.dumps(model.to_dict(), indent=2), encoding="utf-8")
+    # A deterministic holdout diagnostic makes the artifact auditable without
+    # pretending that a synthetic label provides external validation.
+    holdout = np.asarray([(index + seed) % 5 == 0 for index in range(len(rows))])
+    if holdout.any():
+        accuracy = float(np.mean((probability[holdout] >= .5) == target[holdout]))
+    else:
+        accuracy = None
+    report_path.write_text(json.dumps({"training_rows": len(rows), "observed_vaccinated_rate": float(target.mean()), "mean_fitted_probability": float(probability.mean()), "holdout_accuracy": accuracy, "campaign_horizon_days": campaign_horizon_days, "feature_count": len(features), "caveat": SYNTHETIC_CAVEAT}, indent=2), encoding="utf-8")
+    return {"model": model_path, "report": report_path}
+
+
+def load_vaccination_behavior(path: str | Path) -> VaccinationBehaviorModel:
+    return VaccinationBehaviorModel.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def _choice(outlets: list[VaccinationOutlet], row: dict[str, str], rng: random.Random, remaining: dict[str, int]) -> tuple[VaccinationOutlet | None, float, str]:
+    longitude, latitude = float(row["home_longitude"]), float(row["home_latitude"])
+    available = [outlet for outlet in outlets if remaining[outlet.outlet_id] > 0]
+    if not available:
+        return None, 0.0, "unmet_capacity"
+    distance_weight = rng.gauss(-0.35, 0.08)
+    scores = []
+    for outlet in available:
+        distance = _haversine_km(longitude, latitude, outlet.longitude, outlet.latitude)
+        score = distance_weight * distance + (0.0 if outlet.kind == "depot" else 0.0)
+        scores.append(score)
+    maximum = max(scores)
+    weights = [math.exp(score - maximum) for score in scores]
+    outlet = rng.choices(available, weights=weights, k=1)[0]
+    distance = _haversine_km(longitude, latitude, outlet.longitude, outlet.latitude)
+    return outlet, distance, "dedicated_trip"
+
+
+def simulate_vaccination_uptake(
+    population_path: str | Path,
+    behavior_model_path: str | Path,
+    outlets: Iterable[VaccinationOutlet],
+    output_dir: str | Path,
+    *,
+    days: int | None = None,
+    seeds: Iterable[int] = (0,),
+) -> dict[str, Path]:
+    """Simulate user-selected outlet uptake with daily capacities and uncertainty."""
+
+    model = load_vaccination_behavior(behavior_model_path)
+    total_days = days or model.campaign_horizon_days
+    if total_days < 1:
+        raise ValueError("days must be positive")
+    with Path(population_path).open(newline="", encoding="utf-8-sig") as handle:
+        agents = list(csv.DictReader(handle))
+    required = {"agent_id", "home_longitude", "home_latitude", "vaccinated"}
+    if not agents or required - set(agents[0]):
+        raise ValueError("Population CSV lacks required vaccination simulation columns")
+    outlet_list, seed_values = list(outlets), list(seeds)
+    if not outlet_list:
+        raise ValueError("At least one explicit, capacity-bearing depot or van outlet is required")
+    if not seed_values:
+        raise ValueError("At least one seed is required")
+    if any(item.kind not in {"depot", "van"} or item.daily_capacity < 1 for item in outlet_list):
+        raise ValueError("Outlets must be depots or vans with positive daily_capacity")
+    root = Path(output_dir); root.mkdir(parents=True, exist_ok=True)
+    events_path, summary_path = root / "vaccination_uptake_events.csv", root / "vaccination_uptake_summary.json"
+    event_rows: list[dict[str, object]] = []
+    run_totals: list[dict[str, float]] = []
+    for seed in seed_values:
+        rng = random.Random(seed)
+        vaccinated = {row["agent_id"] for row in agents if _truth(row.get("vaccinated"))}
+        totals: Counter[str] = Counter()
+        outlet_totals: Counter[str] = Counter()
+        for day in range(total_days):
+            remaining = {outlet.outlet_id: outlet.daily_capacity if outlet.is_open(day) else 0 for outlet in outlet_list}
+            for row in agents:
+                agent_id = row["agent_id"]
+                if agent_id in vaccinated:
+                    continue
+                totals["eligible_agent_days"] += 1
+                if rng.random() >= model.daily_hazard(row, rng):
+                    totals["no_visit"] += 1
+                    continue
+                outlets_today = [item for item in outlet_list if item.is_open(day)]
+                outlet, distance, mode = _choice(outlets_today, row, rng, remaining)
+                if outlet is None:
+                    totals["unmet_capacity"] += 1
+                    event_rows.append({"seed": seed, "day": day, "agent_id": agent_id, "outlet_id": "", "outlet_kind": "", "outcome": mode, "travel_km": "", "tract_geoid": row.get("tract_geoid", ""), "age_group": row.get("age_group", ""), "race_ethnicity": row.get("race_ethnicity", "")})
+                    continue
+                remaining[outlet.outlet_id] -= 1
+                vaccinated.add(agent_id)
+                totals["vaccinated"] += 1; outlet_totals[outlet.outlet_id] += 1
+                event_rows.append({"seed": seed, "day": day, "agent_id": agent_id, "outlet_id": outlet.outlet_id, "outlet_kind": outlet.kind, "outcome": mode, "travel_km": f"{distance:.6f}", "tract_geoid": row.get("tract_geoid", ""), "age_group": row.get("age_group", ""), "race_ethnicity": row.get("race_ethnicity", "")})
+        run_totals.append({key: float(totals[key]) for key in ("eligible_agent_days", "vaccinated", "no_visit", "unmet_capacity")})
+    fields = ["seed", "day", "agent_id", "outlet_id", "outlet_kind", "outcome", "travel_km", "tract_geoid", "age_group", "race_ethnicity"]
+    with events_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields); writer.writeheader(); writer.writerows(event_rows)
+    metrics = {key: {"mean": float(np.mean([run[key] for run in run_totals])), "low": float(np.quantile([run[key] for run in run_totals], .025)), "high": float(np.quantile([run[key] for run in run_totals], .975))} for key in ("vaccinated", "no_visit", "unmet_capacity")}
+    site_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    demographic_counts: dict[str, Counter[str]] = {"tract_geoid": Counter(), "age_group": Counter(), "race_ethnicity": Counter()}
+    for row in event_rows:
+        if row["outlet_id"]:
+            site_counts[str(row["outlet_id"])]["arrivals"] += 1
+            site_counts[str(row["outlet_id"])]["vaccinated"] += 1
+            for field, counter in demographic_counts.items():
+                counter[str(row[field] or "unknown")] += 1
+    summary_path.write_text(json.dumps({"days": total_days, "seeds": seed_values, "outlets": [item.__dict__ for item in outlet_list], "metrics": metrics, "site_arrivals": {key: dict(value) for key, value in site_counts.items()}, "vaccinations_by_demographic": {key: dict(value) for key, value in demographic_counts.items()}, "caveat": SYNTHETIC_CAVEAT}, indent=2), encoding="utf-8")
+    return {"events": events_path, "summary": summary_path}
