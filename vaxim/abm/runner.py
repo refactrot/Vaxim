@@ -70,7 +70,7 @@ def _choose_anchor(home: Building, candidates: list[Building], seed: int, agent_
     return random.Random(seed + agent_id * 101).choices(ranked, weights=weights, k=1)[0].id
 
 
-def read_agents(population_path: str | Path, poi_path: str | Path, config: dict, population_limit: int | None = None) -> tuple[list[Agent], dict[str, Building]]:
+def read_agents(population_path: str | Path, poi_path: str | Path, config: dict, population_limit: int | None = None, agent_ids: set[str] | None = None) -> tuple[list[Agent], dict[str, Building]]:
     """Adapt a Vaxim synthetic population and mobility POI catalog into ABM state."""
     print("Loading Vaxim population and OSM activity locations...", flush=True)
     poi_categories = _read_pois(poi_path)
@@ -78,8 +78,6 @@ def read_agents(population_path: str | Path, poi_path: str | Path, config: dict,
     agents: list[Agent] = []
     with Path(population_path).open(newline="", encoding="utf-8") as handle:
         for row in csv.DictReader(handle):
-            if population_limit is not None and len(agents) >= population_limit:
-                break
             longitude, latitude = _number(row.get("home_longitude")), _number(row.get("home_latitude"))
             if longitude is None or latitude is None:
                 continue
@@ -87,6 +85,10 @@ def read_agents(population_path: str | Path, poi_path: str | Path, config: dict,
                 agent_id = int(row["agent_id"])
             except (KeyError, ValueError) as exc:
                 raise ValueError("Population CSV requires integer agent_id values") from exc
+            if agent_ids is not None and str(agent_id) not in agent_ids:
+                continue
+            if population_limit is not None and len(agents) >= population_limit:
+                break
             home_id = f"home:{row.get('home_id') or agent_id}"
             home = Building(home_id, "home", longitude, latitude)
             buildings[home_id] = home
@@ -105,7 +107,7 @@ def read_agents(population_path: str | Path, poi_path: str | Path, config: dict,
     return agents, buildings
 
 
-def write_ticks(path: str | Path, agents: list[Agent], legs: list[Leg], buildings: dict[str, Building], days: int, config: dict, *, trace_agent_ids: set[str] | None = None, seird_path: str | Path | None = None) -> None:
+def write_ticks(path: str | Path, agents: list[Agent], legs: list[Leg], buildings: dict[str, Building], days: int, config: dict, *, trace_agent_ids: set[str] | None = None, seird_path: str | Path | None = None, vaccination_arrivals: dict[int, list[int]] | None = None) -> None:
     """Replay mobility using event queues and compact array-backed disease state."""
     tick_minutes, rng = int(config["tick_minutes"]), random.Random(int(config["seed"]))
     total_ticks = days * 1440 // tick_minutes
@@ -151,6 +153,8 @@ def write_ticks(path: str | Path, agents: list[Agent], legs: list[Leg], building
         if seird_path is not None:
             seird_writer.writeheader()
         for tick_number, absolute in enumerate(range(0, days * 1440, tick_minutes), 1):
+            for index in (vaccination_arrivals or {}).get(absolute, []):
+                vaccinated[index] = True; agents[index].vaccinated = 1
             for index in sorted(progress.pop(absolute, [])):
                 if states[index] == exposed:
                     state_counts[exposed] -= 1; state_counts[infectious] += 1
@@ -205,13 +209,13 @@ class _NullWriter:
     def __exit__(self, *_args): return False
 
 
-def run_simulation(population_path: str | Path, poi_path: str | Path, output_dir: str | Path, *, config_path: str | Path | None = None, days: int | None = None, population_limit: int | None = None, trace_agent_count: int | None = 1_000, seed: int | None = None) -> dict[str, Path]:
+def run_simulation(population_path: str | Path, poi_path: str | Path, output_dir: str | Path, *, config_path: str | Path | None = None, days: int | None = None, population_limit: int | None = None, agent_ids: set[str] | None = None, trace_agent_count: int | None = 1_000, seed: int | None = None, vaccination_model_path: str | Path | None = None, vaccination_outlets=None) -> dict[str, Path]:
     """Run the independent need-based ABM and return its output paths."""
     config = load_config(config_path)
     if days is not None: config["simulation_days"] = days
     if seed is not None: config["seed"] = seed
     print("Starting Vaxim need-based ABM...", flush=True)
-    agents, buildings = read_agents(population_path, poi_path, config, population_limit)
+    agents, buildings = read_agents(population_path, poi_path, config, population_limit, agent_ids)
     scheduler, legs = NeedScheduler(buildings, config, int(config["seed"])), []
     total_days = int(config["simulation_days"])
     print(f"Building need-driven schedules for {len(agents):,} agents over {total_days:,} days...", flush=True)
@@ -221,6 +225,32 @@ def run_simulation(population_path: str | Path, poi_path: str | Path, output_dir
         _progress("Daily schedules", day + 1, total_days)
     output = Path(output_dir); output.mkdir(parents=True, exist_ok=True)
     paths = {"legs": output / "need_trip_legs.csv", "chains": output / "need_trip_chains.csv", "ticks": output / "need_agent_ticks.csv", "seird": output / "need_seird_counts.csv"}
+    vaccination_arrivals: dict[int, list[int]] = defaultdict(list)
+    if vaccination_model_path and vaccination_outlets:
+        from .vaccination import _choice, load_vaccination_behavior
+        model, rng = load_vaccination_behavior(vaccination_model_path), random.Random(int(config["seed"]))
+        vaccinated_ids = {agent.id for agent in agents if agent.vaccinated}
+        event_rows = []
+        for outlet in vaccination_outlets:
+            buildings.setdefault(outlet.outlet_id, Building(outlet.outlet_id, "vaccinating", outlet.longitude, outlet.latitude))
+        for day in range(total_days):
+            remaining = {outlet.outlet_id: outlet.daily_capacity if outlet.is_open(day) else 0 for outlet in vaccination_outlets}
+            for index, agent in enumerate(agents):
+                if agent.id in vaccinated_ids or rng.random() >= model.daily_hazard(agent.attributes, rng):
+                    continue
+                outlet, distance, outcome = _choice(list(vaccination_outlets), agent.attributes, rng, remaining)
+                if outlet is None:
+                    continue
+                remaining[outlet.outlet_id] -= 1; vaccinated_ids.add(agent.id)
+                travel = max(1, math.ceil(distance / float(config["effective_speed_kph"]) * 60))
+                depart = day * 1440 + 720; arrive = depart + travel; return_at = arrive + 90
+                legs.extend((Leg(day, agent.id, "home", agent.home_id, "vaccinating", outlet.outlet_id, depart % 1440, arrive % 1440, depart, arrive), Leg(day, agent.id, "vaccinating", outlet.outlet_id, "home", agent.home_id, return_at % 1440, (return_at + travel) % 1440, return_at, return_at + travel)))
+                vaccination_arrivals[math.ceil(arrive / int(config["tick_minutes"])) * int(config["tick_minutes"])].append(index)
+                event_rows.append({"seed": int(config["seed"]), "day": day, "agent_id": agent.id, "outlet_id": outlet.outlet_id, "travel_km": f"{distance:.6f}", "outcome": outcome})
+        events_path = output / "integrated_vaccination_events.csv"
+        with events_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=["seed", "day", "agent_id", "outlet_id", "travel_km", "outcome"]); writer.writeheader(); writer.writerows(event_rows)
+        paths["vaccination_events"] = events_path
     print(f"Writing {len(legs):,} trip legs and daily chains...", flush=True)
     write_legs(paths["legs"], legs); write_trip_chains(paths["chains"], agents, legs, total_days)
     simulated_ids = {str(agent.id) for agent in agents}
@@ -233,7 +263,7 @@ def run_simulation(population_path: str | Path, poi_path: str | Path, output_dir
         if len(trace_ids) < target:
             available = sorted(simulated_ids - trace_ids, key=int)
             trace_ids.update(random.Random(int(config["seed"])).sample(available, target - len(trace_ids)))
-    write_ticks(paths["ticks"], agents, legs, buildings, total_days, config, trace_agent_ids=trace_ids, seird_path=paths["seird"])
+    write_ticks(paths["ticks"], agents, legs, buildings, total_days, config, trace_agent_ids=trace_ids, seird_path=paths["seird"], vaccination_arrivals=vaccination_arrivals)
     print("ABM run complete.", flush=True)
     return paths
 

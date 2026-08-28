@@ -1,5 +1,6 @@
 @echo off
 setlocal EnableExtensions
+cd /d "%~dp0"
 
 REM Usage: run_full_mobile_van_pipeline.bat "County Name" ST [K_MIN] [K_MAX] [COVERAGE_TARGET] [POPULATION_SIZE]
 if "%~1"=="" goto :usage
@@ -36,7 +37,7 @@ if not exist "%PYTHON%" (
 
 echo.
 echo [1/7] Downloading or reusing population-generation inputs for %COUNTY%, %STATE%...
-"%PYTHON%" tests\test_data_downloader.py --county "%COUNTY%" --state "%STATE%"
+"%PYTHON%" -c "from vaxim.preprocessing.data_downloader import DatasetDownloader; import sys; print(DatasetDownloader('data').download_census_tract_geometries(county=sys.argv[1], state=sys.argv[2]))" "%COUNTY%" "%STATE%"
 if errorlevel 1 goto :error
 
 echo.

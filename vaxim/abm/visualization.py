@@ -12,6 +12,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import sys
 import types
 from contextlib import contextmanager
@@ -94,6 +95,13 @@ def _assip_script_modules():
 
 def _assip_network_files(road_edges_path: Path, output: Path) -> tuple[Path, Path]:
     """Adapt Vaxim road edges to the exact CSV contract ASSIP's router reads."""
+    with road_edges_path.open(newline="", encoding="utf-8-sig") as source:
+        fields = set(csv.DictReader(source).fieldnames or ())
+    if {"from_node", "to_node", "length_m"}.issubset(fields):
+        nodes_path = road_edges_path.with_name("need_webgl_nodes.csv")
+        if not nodes_path.is_file():
+            raise FileNotFoundError(f"Pre-adapted road edges require adjacent node coordinates: {nodes_path}")
+        return nodes_path, road_edges_path
     nodes: dict[str, tuple[str, str]] = {}
     edges_path, nodes_path = output / "need_webgl_edges.csv", output / "need_webgl_nodes.csv"
     with road_edges_path.open(newline="", encoding="utf-8-sig") as source, edges_path.open("w", newline="", encoding="utf-8") as destination:
@@ -169,7 +177,7 @@ def _apply_vaxim_card_demographics(output: Path, population_path: Path) -> None:
 
     source = """['Vaccine', 'Depression', 'Sex', 'Race', 'Age bracket', \"Bachelor's\", 'Income', 'Health insured']
           .forEach((label, index) => addAgentRow(rows, label, values[index]));"""
-    replacement = """[['Vaccine', 0], ['Sex', 1], ['Race', 2], ['Age bracket', 3], [\"Bachelor's\", 4], ['Income', 5], ['Health insured', 6]]
+    replacement = """[['Vaccinated', 0], ['Sex', 1], ['Race', 2], ['Age bracket', 3], [\"Bachelor's\", 4], ['Income', 5], ['Health insured', 6]]
           .forEach(([label, index]) => addAgentRow(rows, label, values[index]));"""
     html = output.read_text(encoding="utf-8")
     if source not in html:
@@ -191,6 +199,7 @@ button:hover{background:#a855f7!important;filter:brightness(1.12)}button:disable
 select{background:#18334b!important;color:#e9f2ff!important;border:1px solid #ffffff20!important;border-radius:6px!important}
 input[type=range]{accent-color:#a855f7}#progress{color:#a9bed2!important}.legend-title{color:#e9f2ff}.legend-item{color:#cbd9e7}.legend-swatch{border-color:#ffffff55!important}
 #agent-card .close{color:#e9f2ff!important}#agent-card dt,#agent-card .muted{color:#a9bed2!important}#agent-card dd{color:#e9f2ff!important}
+#color-mode-widget{position:fixed;z-index:10;left:50%;bottom:24px;display:flex;align-items:center;width:260px;padding:5px;background:#101827!important;border:1px solid #a855f7!important;border-radius:999px!important;box-shadow:0 8px 30px #0008!important;transform:translateX(-50%)}#color-mode-widget::before{content:'';position:absolute;inset:5px auto 5px 5px;width:calc(50% - 5px);border-radius:999px;background:#a855f7;box-shadow:0 3px 10px #a855f766;transform:translateX(0);transition:transform .28s cubic-bezier(.2,.8,.2,1),background .2s ease}#color-mode-widget.vaccination-mode::before{transform:translateX(100%)}#color-mode-widget button{position:relative;z-index:1;width:50%!important;margin:0!important;padding:10px 8px!important;border:0!important;border-radius:999px!important;background:transparent!important;color:#cbd5e1!important;font-size:14px;font-weight:650;transition:color .22s ease,transform .22s ease}#color-mode-widget button:hover{filter:none!important;transform:translateY(-1px)}#color-mode-widget button.active{background:transparent!important;color:#fff!important}@media(max-width:900px){#color-mode-widget{bottom:94px;width:250px}}
 </style>"""
     if 'id="vaxim-widget-theme"' in document:
         start = document.index('<style id="vaxim-widget-theme">')
@@ -204,6 +213,7 @@ input[type=range]{accent-color:#a855f7}#progress{color:#a9bed2!important}.legend
         "chartContext.fillStyle = '#334155'; chartContext.fillText(label, legendX + 13, legendY + 8);",
         "chartContext.fillStyle = '#e9f2ff'; chartContext.fillText(label, legendX + 13, legendY + 8);",
     )
+    document = document.replace("chartContext.strokeStyle = '#0f172a';", "chartContext.strokeStyle = '#fff';")
     output.write_text(document, encoding="utf-8")
 
 
@@ -303,13 +313,269 @@ const lerp=(a,b,t)=>a+(b-a)*t;
 function pointAt(agent,tick){{const ts=agent.ticks;let i=ts.findIndex(x=>x>=tick);if(i<0)i=ts.length-1;if(i===0)return [...agent.path[0],agent.states[0],agent.activities[0]];const p=(tick-ts[i-1])/Math.max(1e-9,ts[i]-ts[i-1]);return [lerp(agent.path[i-1][0],agent.path[i][0],p),lerp(agent.path[i-1][1],agent.path[i][1],p),agent.states[i],agent.activities[i]];}}
 function render(){{const tick=lerp(data.tickRange[0],data.tickRange[1],frame/1000);const points=Object.entries(data.agents).map(([id,a])=>{{const p=pointAt(a,tick);return {{id,position:p.slice(0,2),state:p[2],activity:p[3]}}}});overlay.setProps({{layers:[new deck.PathLayer({{id:'routes',data:Object.entries(data.agents),getPath:d=>d[1].path,getColor:[50,50,50,30],widthMinPixels:1,pickable:false}}),new deck.ScatterplotLayer({{id:'agents',data:points,getPosition:d=>d.position,getFillColor:d=>COLORS[d.state]||[124,58,237],getRadius:55,radiusMinPixels:4,pickable:true,onClick:info=>select(info.object?.id)}})]}});const current=Math.round(tick);document.querySelector('#status').textContent=`Tick ${{current}} · ${{points.length}} displayed agents`;document.querySelector('#timeline').value=frame;drawChart(tick);if(followed){{const hit=points.find(p=>p.id===followed);if(hit)map.jumpTo({{center:hit.position}});}}}}
 function select(id){{if(!id)return;selected=id;document.querySelector('#agents').value=id;const b=document.querySelector('#follow');b.disabled=false;b.textContent=followed===id?'Stop following':'Follow selected agent';}}
-function drawChart(tick){{const c=document.querySelector('#chart'),x=c.getContext('2d'),s=data.seirdSeries,w=c.width,h=c.height;x.clearRect(0,0,w,h);if(!s.length)return;const max=Math.max(1,...s.flatMap(d=>d.slice(2))),min=s[0][0],end=s.at(-1)[0],cols=['#2563eb','#f59e0b','#dc2626','#16a34a','#111827'];x.font='12px system-ui';x.fillText('SEIRD — click to scrub',6,14);for(let k=0;k<5;k++){{x.strokeStyle=cols[k];x.beginPath();s.forEach((d,i)=>{{const px=20+(d[0]-min)/Math.max(1,end-min)*(w-25),py=h-18-d[k+2]/max*(h-38);i?x.lineTo(px,py):x.moveTo(px,py)}});x.stroke();}}const px=20+(tick-min)/Math.max(1,end-min)*(w-25);x.strokeStyle='#111';x.beginPath();x.moveTo(px,18);x.lineTo(px,h-18);x.stroke();}}
+function drawChart(tick){{const c=document.querySelector('#chart'),x=c.getContext('2d'),s=data.seirdSeries,w=c.width,h=c.height;x.clearRect(0,0,w,h);if(!s.length)return;const max=Math.max(1,...s.flatMap(d=>d.slice(2))),min=s[0][0],end=s.at(-1)[0],cols=['#2563eb','#f59e0b','#dc2626','#16a34a','#111827'];x.font='12px system-ui';x.fillText('SEIRD — click to scrub',6,14);for(let k=0;k<5;k++){{x.strokeStyle=cols[k];x.beginPath();s.forEach((d,i)=>{{const px=20+(d[0]-min)/Math.max(1,end-min)*(w-25),py=h-18-d[k+2]/max*(h-38);i?x.lineTo(px,py):x.moveTo(px,py)}});x.stroke();}}const px=20+(tick-min)/Math.max(1,end-min)*(w-25);x.strokeStyle='#fff';x.beginPath();x.moveTo(px,18);x.lineTo(px,h-18);x.stroke();}}
 function loop(){{if(playing){{frame=(frame+1)%1001;render();}}requestAnimationFrame(loop);}}
 fetch(DATA_URL).then(r=>r.json()).then(d=>{{data=d;document.querySelector('#timeline').max=1000;const selectBox=document.querySelector('#agents');Object.keys(data.agents).sort((a,b)=>Number(a)-Number(b)).forEach(id=>selectBox.add(new Option(`Agent ${{id}}`,id)));document.querySelector('#legend').innerHTML=Object.entries(COLORS).map(([s,c])=>`<span class=legend style=\"background:rgb(${{c}})\"></span>${{s}}`).join('');map=new maplibregl.Map({{container:'map',style:'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json',center:{json.dumps(center)},zoom:12}});map.on('load',()=>{{overlay=new deck.MapboxOverlay({{interleaved:false,layers:[]}});map.addControl(overlay);render();loop();}});document.querySelector('#timeline').oninput=e=>{{frame=+e.target.value;render();}};document.querySelector('#play').onclick=e=>{{playing=!playing;e.target.textContent=playing?'Pause':'Play';}};selectBox.onchange=e=>select(e.target.value);document.querySelector('#follow').onclick=()=>{{followed=followed===selected?null:selected;select(selected);}};document.querySelector('#chart').onclick=e=>{{const r=e.target.getBoundingClientRect();frame=Math.round(Math.max(0,Math.min(1,(e.clientX-r.left)/r.width))*1000);render();}};}});
 </script></body></html>"""
 
 
-def generate_webgl_visualization(ticks_path: str | Path, road_edges_path: str | Path, output_html: str | Path, *, population_path: str | Path | None = None, seird_path: str | Path | None = None, tick_minutes: int = 5, max_agents: int | None = 1_000, seed: int = 42) -> dict[str, Path]:
+def _add_vaccination_markers(output: Path, outlets) -> None:
+    """Add purple vaccination-site teardrops without altering ASSIP controls."""
+    sites = [{"id": outlet.outlet_id, "label": outlet.label or outlet.outlet_id, "longitude": outlet.longitude, "latitude": outlet.latitude} for outlet in outlets]
+    if not sites:
+        return
+    document = output.read_text(encoding="utf-8")
+    marker_script = f"""const vaximVaccinationSites={json.dumps(sites)};map.on('load',()=>vaximVaccinationSites.forEach(site=>{{const pin=document.createElement('div');pin.title=`Vaccination site: ${{site.label}}`;pin.style.cssText='width:40px;height:50px;cursor:pointer;z-index:10000;pointer-events:auto';pin.innerHTML='<svg viewBox="0 0 40 50" width="40" height="50" aria-hidden="true" style="filter:drop-shadow(0 2px 4px rgba(0,0,0,.45))"><path d="M20 2C10.1 2 2 10.1 2 20c0 13.5 18 28 18 28s18-14.5 18-28C38 10.1 29.9 2 20 2z" fill="#a855f7" stroke="white" stroke-width="3"/><circle cx="20" cy="20" r="7" fill="white"/></svg>';const marker=new maplibregl.Marker({{element:pin,anchor:'bottom'}}).setLngLat([site.longitude,site.latitude]).setPopup(new maplibregl.Popup({{offset:28}}).setHTML(`<strong>Vaccination site</strong><br>${{site.label}}`)).addTo(map);marker.getElement().style.zIndex='10000';}}));"""
+    anchor = "    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');"
+    if anchor not in document:
+        raise ValueError(f"ASSIP viewer map anchor was not found: {output}")
+    output.write_text(document.replace(anchor, marker_script + "\n" + anchor, 1), encoding="utf-8")
+
+
+def _add_vaccination_chart(document: str) -> str:
+    """Switch the chart with the palette while preserving ASSIP's scrubber."""
+    document = document.replace(
+        "demographics, dailyRationales, vaccinationTicks } = data;",
+        "demographics, dailyRationales, vaccinationTicks, vaccinationPopulation } = data;",
+    )
+    document = document.replace("vaccinated: [22, 163, 74]", "vaccinated: [168, 85, 247]")
+    document = document.replace("vaccinated: '#16a34a'", "vaccinated: '#a855f7'")
+    document = document.replace("['Vaccinated', '#16a34a',", "['Vaccinated', '#a855f7',")
+    document = document.replace("chartContext.strokeStyle = '#0f172a';", "chartContext.strokeStyle = '#fff';")
+    if "const vaccinationSeries" not in document:
+        state_anchor = "    let currentSimulationTick = 0;"
+        if state_anchor not in document:
+            raise RuntimeError("Could not locate the vaccination chart simulation state")
+        document = document.replace(state_anchor, state_anchor + """
+    const vaccinationSeries = seirdSeries.map((row) => {
+      const vaccinated = Object.values(vaccinationTicks ?? {}).reduce((count, tick) => count + (Number(tick) <= row[0] ? 1 : 0), 0);
+      return [row[0], Math.max(0, Number(vaccinationPopulation) - vaccinated), vaccinated];
+    });""", 1)
+    widget_mode_line = "      document.getElementById('color-mode-widget').classList.toggle('vaccination-mode', vaccinationView);"
+    if widget_mode_line not in document:
+        document = document.replace(
+            "      document.body.classList.toggle('vaccination-view', vaccinationView);",
+            "      document.body.classList.toggle('vaccination-view', vaccinationView);\n" + widget_mode_line,
+        )
+    document = document.replace(widget_mode_line + "\n" + widget_mode_line, widget_mode_line)
+    if "function drawVaccinationChart" in document:
+        return document
+    anchor = "\n    function updateDashboard(progressValue) {"
+    if anchor not in document:
+        raise RuntimeError("Could not locate the ASSIP SEIRD chart dashboard update")
+    chart = r'''
+    function drawVaccinationChart(currentIndex) {
+      const width = chart.width, height = chart.height;
+      const pad = { left: 34, right: 8, top: 32, bottom: 76 };
+      chartContext.clearRect(0, 0, width, height);
+      if (!vaccinationSeries.length) return;
+      const maxCount = Math.max(1, ...vaccinationSeries.flatMap(row => row.slice(1)));
+      const x = index => pad.left + index * (width - pad.left - pad.right) / Math.max(1, vaccinationSeries.length - 1);
+      const y = count => height - pad.bottom - count * (height - pad.top - pad.bottom) / maxCount;
+      chartContext.font = '20px Arial'; chartContext.fillStyle = '#e9f2ff';
+      chartContext.fillText('Vaccination by simulation tick', pad.left, 20);
+      chartContext.strokeStyle = '#cbd5e1'; chartContext.lineWidth = 1;
+      chartContext.beginPath(); chartContext.moveTo(pad.left, pad.top); chartContext.lineTo(pad.left, height - pad.bottom); chartContext.lineTo(width - pad.right, height - pad.bottom); chartContext.stroke();
+      chartContext.fillText(String(maxCount), 2, pad.top + 6); chartContext.fillText('0', 18, height - pad.bottom + 5);
+      [['Unvaccinated', '#fff', 1], ['Vaccinated', '#a855f7', 2]].forEach(([label, color, column]) => {
+        chartContext.strokeStyle = color; chartContext.lineWidth = 3; chartContext.beginPath();
+        vaccinationSeries.forEach((row, index) => {
+          if (index === 0) chartContext.moveTo(x(index), y(row[column]));
+          else chartContext.lineTo(x(index), y(row[column]));
+        });
+        chartContext.stroke();
+      });
+      chartContext.strokeStyle = '#fff'; chartContext.lineWidth = 4; chartContext.beginPath(); chartContext.moveTo(x(currentIndex), pad.top); chartContext.lineTo(x(currentIndex), height - pad.bottom); chartContext.stroke();
+      chartContext.font = '18px Arial';
+      [['Unvaccinated', '#fff', 34], ['Vaccinated', '#a855f7', 220]].forEach(([label, color, legendX]) => {
+        const legendY = height - 40;
+        chartContext.fillStyle = color; chartContext.fillRect(legendX, legendY, 9, 9);
+        chartContext.fillStyle = '#e9f2ff'; chartContext.fillText(label, legendX + 13, legendY + 8);
+      });
+    }
+
+    function drawActiveChart(currentIndex) {
+      if (colorMode === 'vaccination') drawVaccinationChart(currentIndex);
+      else drawSeirdChart(currentIndex);
+    }
+'''
+    document = document.replace(anchor, "\n" + chart + anchor, 1)
+    document = document.replace("      drawSeirdChart(index);", "      drawActiveChart(index);")
+    return document
+
+
+def _add_vaccination_color_mode(output: Path, population_path: Path | None = None) -> None:
+    """Add a disease/vaccination palette toggle to the unmodified ASSIP viewer."""
+    data_path = output.with_suffix(".json")
+    payload = json.loads(data_path.read_text(encoding="utf-8"))
+    demographics = payload.get("demographics") or {}
+    vaccination_ticks: dict[str, float] = {}
+    event_ticks: dict[str, float] = {}
+    population_ids: set[str] = set()
+    if population_path is not None:
+        with population_path.open(newline="", encoding="utf-8-sig") as source:
+            for row in csv.DictReader(source):
+                agent_id = str(row.get("agent_id") or "").strip()
+                if not agent_id:
+                    continue
+                population_ids.add(agent_id)
+    events_path = output.parent / "integrated_seed" / "integrated_vaccination_events.csv"
+    if events_path.is_file():
+        with events_path.open(newline="", encoding="utf-8") as source:
+            for row in csv.DictReader(source):
+                agent_id = str(row.get("agent_id") or "").strip()
+                day = _number(row.get("day"))
+                if agent_id and day is not None:
+                    # Vaccination appointments depart at noon.  Preserve an
+                    # exact arrival tick below when the routed trace has one.
+                    event_ticks.setdefault(agent_id, day * 24 + 12)
+    for agent_id, tick in event_ticks.items():
+        vaccination_ticks.setdefault(agent_id, tick)
+    for agent in payload.get("agents", []):
+        if len(agent) < 5:
+            continue
+        agent_id = str(agent[0])
+        activities, ticks = agent[2] or [], agent[4] or []
+        for index, activity in enumerate(activities):
+            if str(activity).strip().lower() == "vaccinating":
+                vaccination_ticks[agent_id] = float(ticks[min(index, len(ticks) - 1)]) if ticks else 0
+                break
+        else:
+            if agent_id in event_ticks:
+                vaccination_ticks[agent_id] = event_ticks[agent_id]
+    payload["vaccinationTicks"] = vaccination_ticks
+    payload["vaccinationPopulation"] = len(population_ids) or sum(payload.get("seirdSeries", [[0, 0]])[0][2:])
+    data_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+
+    document = output.read_text(encoding="utf-8")
+    old_toggle = '''    <div class="color-toggle" role="group" aria-label="Agent color scheme">
+      <button id="disease-colors" class="active" type="button" aria-pressed="true">Disease</button>
+      <button id="vaccination-colors" type="button" aria-pressed="false">Vaccination</button>
+    </div>
+'''
+    toggle = '''  <div id="color-mode-widget" role="group" aria-label="Agent color scheme">
+    <button id="disease-colors" class="active" type="button" aria-pressed="true">Disease</button>
+    <button id="vaccination-colors" type="button" aria-pressed="false">Vaccination</button>
+  </div>
+'''
+    has_existing_color_mode = "const diseaseColorsButton" in document
+    if old_toggle in document:
+        document = document.replace(old_toggle, "", 1)
+    document = re.sub(r'  <div id="color-mode-widget" role="group" aria-label="Agent color scheme">\n.*?\n  </div>\n', "", document, flags=re.DOTALL)
+    widget_anchor = '  </div>\n  <div id="legend">'
+    if widget_anchor not in document:
+        raise RuntimeError("Could not locate the ASSIP viewer controls for the separate color-mode widget")
+    document = document.replace(widget_anchor, '  </div>\n' + toggle + '  <div id="legend">', 1)
+    if has_existing_color_mode:
+        document = document.replace(
+            "    const vaccinationColors = { unvaccinated: '#dc2626', vaccinated: '#16a34a' };",
+            "    const vaccinationColors = { unvaccinated: [17, 24, 39], vaccinated: [168, 85, 247] };\n    const vaccinationLegendColors = { unvaccinated: '#111827', vaccinated: '#a855f7' };",
+            1,
+        )
+        document = document.replace(
+            "[{ state: 'Unvaccinated', color: vaccinationColors.unvaccinated }, { state: 'Vaccinated', color: vaccinationColors.vaccinated }]",
+            "[{ state: 'Unvaccinated', color: vaccinationLegendColors.unvaccinated }, { state: 'Vaccinated', color: vaccinationLegendColors.vaccinated }]",
+            1,
+        )
+        output.write_text(_add_vaccination_chart(document), encoding="utf-8")
+        return
+    controls_anchor = '    <label>Dot size <input id="dot-size" type="range" min="1" max="24" step="1" value="4"><output id="dot-size-value">4</output></label>'
+    if controls_anchor not in document:
+        raise RuntimeError("Could not locate the ASSIP viewer controls for the color-mode toggle")
+    widget_anchor = '  </div>\n  <div id="legend">'
+    if widget_anchor not in document:
+        raise RuntimeError("Could not locate the ASSIP viewer controls for the separate color-mode widget")
+    document = document.replace(widget_anchor, '  </div>\n' + toggle + '  <div id="legend">', 1)
+    legend_anchor = '<div id="legend"><div class="legend-title">Disease state</div></div>'
+    if legend_anchor not in document:
+        raise RuntimeError("Could not locate the ASSIP viewer legend for the color-mode toggle")
+    document = document.replace(legend_anchor, '<div id="legend"></div>', 1)
+    variables_anchor = "    const dotSizeValue = document.getElementById('dot-size-value');"
+    variables = variables_anchor + """
+    const diseaseColorsButton = document.getElementById('disease-colors');
+    const vaccinationColorsButton = document.getElementById('vaccination-colors');
+    const vaccinationColors = { unvaccinated: [17, 24, 39], vaccinated: [168, 85, 247] };
+    const vaccinationLegendColors = { unvaccinated: '#111827', vaccinated: '#a855f7' };
+    let colorMode = 'disease';
+    let currentSimulationTick = 0;
+    const vaccinationSeries = seirdSeries.map((row) => {
+      const vaccinated = Object.values(vaccinationTicks ?? {}).reduce((count, tick) => count + (Number(tick) <= row[0] ? 1 : 0), 0);
+      return [row[0], Math.max(0, Number(vaccinationPopulation) - vaccinated), vaccinated];
+    });
+"""
+    if variables_anchor not in document:
+        raise RuntimeError("Could not locate the ASSIP viewer color controls")
+    document = document.replace(variables_anchor, variables, 1)
+    document = document.replace(
+        "          validAgents, pathPoints, maxPathPoints, demographics, dailyRationales } = data;",
+        "          validAgents, pathPoints, maxPathPoints, demographics, dailyRationales, vaccinationTicks, vaccinationPopulation } = data;",
+        1,
+    )
+    legend_block = """    legendItems.forEach((item) => {
+      const row = document.createElement('div');
+      row.className = 'legend-item';
+      row.innerHTML = `<span class="legend-swatch" style="background:${item.color}"></span><span>${item.state}</span>`;
+      legend.appendChild(row);
+    });"""
+    replacement = """    function isVaccinated(point) {
+      const tick = Number(vaccinationTicks?.[getAgentId(point)]);
+      return Number.isFinite(tick) && tick <= currentSimulationTick;
+    }
+
+    function agentColor(point) {
+      return colorMode === 'vaccination'
+        ? (isVaccinated(point) ? vaccinationColors.vaccinated : vaccinationColors.unvaccinated)
+        : stateColors[point[2]];
+    }
+
+    function updateColorMode() {
+      const vaccinationView = colorMode === 'vaccination';
+      document.body.classList.toggle('vaccination-view', vaccinationView);
+      document.getElementById('color-mode-widget').classList.toggle('vaccination-mode', vaccinationView);
+      diseaseColorsButton.classList.toggle('active', !vaccinationView);
+      vaccinationColorsButton.classList.toggle('active', vaccinationView);
+      diseaseColorsButton.setAttribute('aria-pressed', String(!vaccinationView));
+      vaccinationColorsButton.setAttribute('aria-pressed', String(vaccinationView));
+      legend.replaceChildren();
+      const title = document.createElement('div');
+      title.className = 'legend-title';
+      title.textContent = vaccinationView ? 'Vaccination state' : 'Disease state';
+      legend.appendChild(title);
+      const items = vaccinationView
+        ? [{ state: 'Unvaccinated', color: vaccinationLegendColors.unvaccinated }, { state: 'Vaccinated', color: vaccinationLegendColors.vaccinated }]
+        : legendItems;
+      items.forEach((item) => {
+        const row = document.createElement('div');
+        row.className = 'legend-item';
+        row.innerHTML = `<span class="legend-swatch" style="background:${item.color}"></span><span>${item.state}</span>`;
+        legend.appendChild(row);
+      });
+      const currentIndex = Math.min(Math.floor(currentSimulationTick / Math.max(1, seirdSeries.at(-1)?.[0] || 1) * Math.max(0, seirdSeries.length - 1)), Math.max(0, seirdSeries.length - 1));
+      drawActiveChart(currentIndex);
+    }
+
+    diseaseColorsButton.addEventListener('click', () => { colorMode = 'disease'; updateColorMode(); overlay.setProps({ layers: [makePointLayer(makeAnimatedPoints(performance.now()))] }); });
+    vaccinationColorsButton.addEventListener('click', () => { colorMode = 'vaccination'; updateColorMode(); overlay.setProps({ layers: [makePointLayer(makeAnimatedPoints(performance.now()))] }); });
+    updateColorMode();"""
+    if legend_block not in document:
+        raise RuntimeError("Could not locate the ASSIP viewer legend initialization")
+    document = document.replace(legend_block, replacement, 1)
+    document = document.replace(
+        "      currentSimulationMinutes = seirdSeries[index][1];",
+        "      currentSimulationMinutes = seirdSeries[index][1];\n      currentSimulationTick = seirdSeries[index][0];",
+        1,
+    )
+    document = document.replace("      getFillColor: d => stateColors[d[2]],", "      getFillColor: d => agentColor(d),", 1)
+    document = document.replace("      getLineColor: d => stateColors[d[2]],", "      getLineColor: d => agentColor(d),", 1)
+    document = document.replace(
+        "        getFillColor: stateColors,\n        getLineColor: stateColors,",
+        "        getFillColor: [colorMode, currentSimulationTick],\n        getLineColor: [colorMode, currentSimulationTick],",
+        1,
+    )
+    output.write_text(_add_vaccination_chart(document), encoding="utf-8")
+
+
+def generate_webgl_visualization(ticks_path: str | Path, road_edges_path: str | Path, output_html: str | Path, *, population_path: str | Path | None = None, seird_path: str | Path | None = None, tick_minutes: int = 5, max_agents: int | None = 1_000, seed: int = 42, vaccination_outlets=None) -> dict[str, Path]:
     """Use ASSIP-26's unmodified path router and WebGL renderer."""
     output = Path(output_html); output.parent.mkdir(parents=True, exist_ok=True)
     path_builder, renderer = _assip_script_modules()
@@ -329,8 +595,10 @@ def generate_webgl_visualization(ticks_path: str | Path, road_edges_path: str | 
     print("Rendering the original ASSIP-26 WebGL viewer...", flush=True)
     renderer.make_html(paths_path, output, "agent_id", "path", "disease_states", 45.0, max_agents, 30.0, 1, 200, series, None)
     _apply_vaxim_widget_theme(output)
+    _add_vaccination_markers(output, vaccination_outlets or ())
     if population_path is not None:
         _apply_vaxim_card_demographics(output, Path(population_path))
+    _add_vaccination_color_mode(output, Path(population_path) if population_path is not None else None)
     return {"html": output, "data": output.with_suffix(".json"), "paths": paths_path}
 
 

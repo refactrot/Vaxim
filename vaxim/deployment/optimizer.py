@@ -431,6 +431,10 @@ class MobileVaccinationOptimizer:
         if not parking_sites:
             raise OptimizationError("At least one candidate parking location is required")
         self.verbose = verbose
+        # Radius searches call the set-cover solver repeatedly.  Keep their
+        # detailed solver diagnostics out of the terminal so each budget can
+        # be represented by one stable progress bar.
+        self._search_in_progress = False
         if max_distance_pairs < 1:
             raise ValueError("max_distance_pairs must be at least 1")
         if min_van_separation_km < 0:
@@ -534,7 +538,7 @@ class MobileVaccinationOptimizer:
                     candidate_sets[site_index].add(client_id)
                 if is_healthcare_covered:
                     healthcare_covered.add(client_id)
-                if self.verbose:
+                if self.verbose and not self._search_in_progress:
                     last = _print_progress(f"Building spatial coverage sets at {radius_km:.3f} km", client_index, total, last=last)
             result = tuple(frozenset(client_ids) for client_ids in candidate_sets), frozenset(healthcare_covered)
             self._cache_coverage_sets(radius_km, result)
@@ -563,7 +567,7 @@ class MobileVaccinationOptimizer:
                 if healthcare_matches[activity_id]:
                     healthcare_covered.add(client_id)
                     break
-            if self.verbose:
+            if self.verbose and not self._search_in_progress:
                 last = _print_progress(f"Building coverage sets at {radius_km:.3f} km", client_index, total, last=last)
         result = tuple(frozenset(client_ids) for client_ids in candidate_sets), frozenset(healthcare_covered)
         self._cache_coverage_sets(radius_km, result)
@@ -589,7 +593,7 @@ class MobileVaccinationOptimizer:
             from ortools.sat.python import cp_model
         except ImportError as exc:  # pragma: no cover - environment dependent
             raise OptimizationError("OR-Tools is required; install requirements.txt") from exc
-        if self.verbose:
+        if self.verbose and not self._search_in_progress:
             print(f"\nSolving exact set cover at radius {radius_km:.6f} km (target {coverage_target:.0%})...")
         coverage_sets, healthcare_covered = self.build_coverage_sets(radius_km)
         total_clients = len(self.client_ids)
@@ -612,7 +616,7 @@ class MobileVaccinationOptimizer:
                     continue
                 retained.append((site_index, covered))
             candidate_specs = retained
-        if self.verbose:
+        if self.verbose and not self._search_in_progress:
             print(f"Set-cover presolve retained {len(candidate_specs):,}/{len(self.parking_sites):,} non-dominated parking candidates.")
         by_client: dict[str, list[int]] = defaultdict(list)
         for model_index, (_site_index, covered) in enumerate(candidate_specs):
@@ -632,7 +636,7 @@ class MobileVaccinationOptimizer:
                     ) < self.min_van_separation_km - 1e-9:
                         model.Add(sites[left] + sites[right] <= 1)
                         conflict_count += 1
-            if self.verbose:
+            if self.verbose and not self._search_in_progress:
                 print(f"Applied {conflict_count:,} candidate conflicts for {self.min_van_separation_km:g} km minimum van separation.")
         covered = {client_id: model.NewBoolVar(f"covered_{client_id}") for client_id in uncovered_ids}
         for client_id in uncovered_ids:
@@ -652,13 +656,13 @@ class MobileVaccinationOptimizer:
         status = solver.Solve(model)
         status_name = solver.StatusName(status)
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            if self.verbose:
+            if self.verbose and not self._search_in_progress:
                 print(f"Set-cover status: {status_name}")
             raise OptimizationError(f"Set-cover solver returned {status_name} at radius {radius_km:.6f} km")
         selected = tuple(self.parking_sites[site_index] for model_index, (site_index, _covered) in enumerate(candidate_specs) if solver.Value(sites[model_index]))
         covered_clients = len(healthcare_covered) + sum(solver.Value(variable) for variable in covered.values())
         result = OptimizationResult(len(selected), radius_km, selected, covered_clients, target_clients, len(healthcare_covered), total_clients, status_name)
-        if self.verbose:
+        if self.verbose and not self._search_in_progress:
             print(f"Set-cover status: {status_name}; {len(selected)} mobile vans cover {covered_clients:,}/{total_clients:,} clients ({len(healthcare_covered):,} via existing healthcare).")
         return result
 
@@ -922,9 +926,25 @@ class MobileVaccinationOptimizer:
         for site_index in selected_indexes:
             actually_covered.update(client_sets[site_index])
         refined = OptimizationResult(result.budget, result.radius_km, selected_sites, len(actually_covered), result.target_clients, len(healthcare_covered), result.total_clients, f"{solver.StatusName(status)}_LOCAL_EQUITY")
-        if self.verbose:
+        if self.verbose and not self._search_in_progress:
             print(f"Budget {result.budget}: local-coverage refinement selected {len(selected_sites)} vans across {len(served_cells):,} candidate activity cells.")
         return refined
+
+    def _print_budget_progress(self, budget: int, current: int, total: int, detail: str, *, complete: bool = False) -> None:
+        """Render one in-place search bar for a single fleet budget."""
+
+        if not self.verbose:
+            return
+        current = min(current, total)
+        percent = round(100 * current / total) if total else 100
+        width = 28
+        filled = round(width * percent / 100)
+        print(
+            f"\rk={budget}: [{'#' * filled}{'-' * (width - filled)}] "
+            f"{current}/{total} ({percent:3d}%) {detail}",
+            end="\n" if complete else "",
+            flush=True,
+        )
 
     def find_min_radius(self, budget: int, coverage_target: float = 1.0, time_limit_seconds: int | None = None) -> OptimizationResult:
         """Binary-search the smallest distance threshold feasible within ``budget`` vans."""
@@ -934,29 +954,38 @@ class MobileVaccinationOptimizer:
         if self.uses_spatial_index:
             return self._find_min_radius_spatial(budget, coverage_target, time_limit_seconds)
         low, high, best = 0, len(self.dist_list) - 1, None
-        while low <= high:
-            middle = (low + high) // 2
-            if self.verbose:
-                print(f"\nBudget {budget}: binary-search threshold {middle + 1:,}/{len(self.dist_list):,} ({self.dist_list[middle]:.6f} km).")
-            try:
-                result = self.solve_set_cover(self.dist_list[middle], coverage_target, time_limit_seconds)
-            except OptimizationError as exc:
-                # A radius can be infeasible before any parking ball reaches a
-                # particular client. It is simply too tight for this search.
-                if "solver returned INFEASIBLE" in str(exc):
+        total_steps = max(1, math.ceil(math.log2(len(self.dist_list) + 1)))
+        step = 0
+        self._search_in_progress = True
+        try:
+            while low <= high:
+                middle = (low + high) // 2
+                step += 1
+                self._print_budget_progress(budget, step, total_steps, f"radius {self.dist_list[middle]:.3f} km")
+                try:
+                    result = self.solve_set_cover(self.dist_list[middle], coverage_target, time_limit_seconds)
+                except OptimizationError as exc:
+                    # A radius can be infeasible before any parking ball reaches a
+                    # particular client. It is simply too tight for this search.
+                    if "solver returned INFEASIBLE" in str(exc):
+                        low = middle + 1
+                        continue
+                    raise
+                if result.budget <= budget:
+                    best, high = result, middle - 1
+                else:
                     low = middle + 1
-                    continue
-                raise
-            if result.budget <= budget:
-                best, high = result, middle - 1
-            else:
-                low = middle + 1
+        finally:
+            self._search_in_progress = False
         if best is None:
             raise OptimizationError(f"No solution meets the coverage target with {budget} mobile vans")
         result = OptimizationResult(budget, best.radius_km, best.selected_sites, best.covered_clients, best.target_clients, best.healthcare_covered_clients, best.total_clients, best.solver_status)
-        result = self._refine_for_local_coverage(result, coverage_target, time_limit_seconds)
-        if self.verbose:
-            print(f"Budget {budget} complete: minimum radius {result.radius_km:.6f} km using {len(result.selected_sites)} mobile vans.")
+        self._search_in_progress = True
+        try:
+            result = self._refine_for_local_coverage(result, coverage_target, time_limit_seconds)
+        finally:
+            self._search_in_progress = False
+        self._print_budget_progress(budget, total_steps, total_steps, f"{result.radius_km:.3f} km, {len(result.selected_sites)} vans", complete=True)
         return result
 
     def _spatial_search_upper_bound(self) -> float:
@@ -970,31 +999,38 @@ class MobileVaccinationOptimizer:
     def _find_min_radius_spatial(self, budget: int, coverage_target: float, time_limit_seconds: int | None) -> OptimizationResult:
         """Find a radius to one-meter precision without a full distance matrix."""
         low, high, best = 0.0, self._spatial_search_upper_bound(), None
-        if self.verbose:
-            print(f"Budget {budget}: spatial radius search from 0 to {high:.3f} km at {RADIUS_SEARCH_TOLERANCE_KM * 1000:.0f} m precision.")
-        while high - low > RADIUS_SEARCH_TOLERANCE_KM:
-            middle = (low + high) / 2
-            if self.verbose:
-                print(f"\nBudget {budget}: spatial binary-search radius {middle:.3f} km.")
-            try:
-                result = self.solve_set_cover(middle, coverage_target, time_limit_seconds)
-            except OptimizationError as exc:
-                if "solver returned INFEASIBLE" not in str(exc):
-                    raise
-                low = middle
-                continue
-            if result.budget <= budget:
-                best, high = result, middle
-            else:
-                low = middle
+        total_steps = max(1, math.ceil(math.log2(max(high / RADIUS_SEARCH_TOLERANCE_KM, 1))))
+        step = 0
+        self._search_in_progress = True
+        try:
+            while high - low > RADIUS_SEARCH_TOLERANCE_KM:
+                middle = (low + high) / 2
+                step += 1
+                self._print_budget_progress(budget, step, total_steps, f"radius {middle:.3f} km")
+                try:
+                    result = self.solve_set_cover(middle, coverage_target, time_limit_seconds)
+                except OptimizationError as exc:
+                    if "solver returned INFEASIBLE" not in str(exc):
+                        raise
+                    low = middle
+                    continue
+                if result.budget <= budget:
+                    best, high = result, middle
+                else:
+                    low = middle
+        finally:
+            self._search_in_progress = False
         if best is None:
             best = self.solve_set_cover(high, coverage_target, time_limit_seconds)
         if best.budget > budget:
             raise OptimizationError(f"No spatial-index solution meets the coverage target with {budget} mobile vans")
         result = OptimizationResult(budget, best.radius_km, best.selected_sites, best.covered_clients, best.target_clients, best.healthcare_covered_clients, best.total_clients, best.solver_status)
-        result = self._refine_for_local_coverage(result, coverage_target, time_limit_seconds)
-        if self.verbose:
-            print(f"Budget {budget} complete: approximately minimal radius {result.radius_km:.6f} km using {len(result.selected_sites)} mobile vans.")
+        self._search_in_progress = True
+        try:
+            result = self._refine_for_local_coverage(result, coverage_target, time_limit_seconds)
+        finally:
+            self._search_in_progress = False
+        self._print_budget_progress(budget, total_steps, total_steps, f"{result.radius_km:.3f} km, {len(result.selected_sites)} vans", complete=True)
         return result
 
     def pareto_frontier(self, k_min: int, k_max: int, coverage_target: float = 1.0, time_limit_seconds: int | None = None) -> list[OptimizationResult]:
@@ -1002,10 +1038,7 @@ class MobileVaccinationOptimizer:
         if k_min < 0 or k_max < k_min:
             raise ValueError("Require 0 <= k_min <= k_max")
         results: list[OptimizationResult] = []
-        total = k_max - k_min + 1
-        for index, budget in enumerate(range(k_min, k_max + 1), 1):
-            if self.verbose:
-                print(f"\n=== Pareto frontier budget {index}/{total}: k={budget} ===")
+        for budget in range(k_min, k_max + 1):
             results.append(self.find_min_radius(budget, coverage_target, time_limit_seconds))
         return results
 

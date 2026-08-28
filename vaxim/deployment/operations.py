@@ -12,9 +12,10 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from vaxim.abm.vaccination import VaccinationOutlet, load_vaccination_behavior, simulate_vaccination_uptake, train_vaccination_behavior
+from vaxim.abm.integrated_vaccination import run_integrated_uptake
 from vaxim.deployment.dual_optimizer import optimize_split_fleet_triangle
 from vaxim.deployment.demand_estimation import label_frontier_sites_with_nearest_pois
-from vaxim.deployment.visualizations import generate_epsilon_triangle_map, generate_vaccination_route_map
+from vaxim.deployment.visualizations import generate_abm_uptake_map, generate_epsilon_triangle_map, generate_straight_line_mobility_webgl_map, generate_vaccination_route_map
 from vaxim.mobility.weekly_trip_assignment import assign_weekly_trip_chains
 from vaxim.mobility import resolve_cbsa
 from vaxim.preprocessing.data_downloader import DatasetDownloader
@@ -425,13 +426,70 @@ class MasterOperations:
             if outlet.kind == "van" and outlet.outlet_id not in selected.site_ids:
                 raise ValueError(f"Van outlet {outlet.outlet_id!r} is not in selected candidate {selected.id!r}")
 
-        def work() -> tuple[list[str], str]:
-            paths = simulate_vaccination_uptake(request.population_csv, request.behavior_model_path, outlets, request.output_dir, days=request.days, seeds=request.seeds)
-            artifact = scenario.add_artifact(Artifact(kind="uptake_simulation", producer="ABMAgent", paths={name: str(path.resolve()) for name, path in paths.items()}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"candidate_id": selected.id, "label": "synthetic behavioral scenario"}))
+        def work(progress) -> tuple[list[str], str]:
+            progress("Starting synthetic ABM uptake simulation")
+            # The simulator owns one in-place progress bar.  Do not mirror each
+            # tick into the managed-job message or the terminal monitor prints
+            # a new line beside that bar.
+            mixed = len(request.seeds) == 10
+            if mixed:
+                county_key = DatasetDownloader._safe_name(f"{scenario.request.city}_{scenario.request.state}") if scenario.request.city and scenario.request.state else ""
+                road_candidates = list((Path("data") / "web" / "osm").glob(f"{county_key}*road_edges.csv")) if county_key else []
+                if not road_candidates:
+                    road_candidates = list((Path("data") / "web" / "osm").glob("*road_edges.csv"))
+                if not road_candidates:
+                    raise FileNotFoundError("The integrated uptake animation requires a county road-edges CSV in data/web/osm")
+                mobility_artifact = next((artifact for artifact in reversed(list(scenario.artifacts.values())) if artifact.kind == "weekly_mobility"), None)
+                if mobility_artifact is None:
+                    raise ValueError("The integrated uptake animation requires the prepared weekly mobility artifact")
+                paths = run_integrated_uptake(request.population_csv, request.behavior_model_path, outlets, request.output_dir, mobility_artifact.paths["poi_csv"], road_candidates[0], days=request.days or 30, seeds=request.seeds)
+            else:
+                paths = simulate_vaccination_uptake(request.population_csv, request.behavior_model_path, outlets, request.output_dir, days=request.days, seeds=request.seeds)
+            boundary: Path | None = None
+            if scenario.request.city and scenario.request.state:
+                county_key = DatasetDownloader._safe_name(f"{scenario.request.city}_{scenario.request.state}")
+                candidate_boundary = Path("data") / "web" / "osm" / f"{county_key}_boundary.json"
+                if candidate_boundary.is_file():
+                    boundary = candidate_boundary
+            progress("Rendering the uptake flow map")
+            map_path = paths["uptake_map"] if mixed else generate_abm_uptake_map(paths["events"], paths["summary"], county_boundary_json=boundary, output_path=Path(request.output_dir) / "vaccination_uptake_map.html")
+            if mixed:
+                mobility_map_path = paths["animation"]
+                progress("Opening the uptake and integrated SEIRD maps")
+                webbrowser.open(map_path.resolve().as_uri())
+                webbrowser.open(mobility_map_path.resolve().as_uri())
+                artifact = scenario.add_artifact(Artifact(kind="uptake_simulation", producer="ABMAgent", paths={**{name: str(path.resolve()) for name, path in paths.items()}, "map": str(map_path.resolve()), "mobility_map": str(mobility_map_path.resolve())}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"candidate_id": selected.id, "label": "synthetic behavioral scenario", "integrated_seed": request.seeds[-1], "uptake_only_seeds": request.seeds[:-1]}))
+                behavior_id = next((key for key, value in scenario.behavior_models.items() if scenario.artifacts[value.artifact_id].paths.get("model") == str(Path(request.behavior_model_path).resolve())), "external")
+                simulation = SimulationArtifact(artifact_id=artifact.id, candidate_id=selected.id, behavior_model_id=behavior_id)
+                scenario.simulations[simulation.id] = simulation
+                scenario.touch()
+                return [artifact.id], "Completed nine uptake-only seeds and one integrated SEIRD animation seed; opened the OD uptake and interactive animation maps."
+            mobility_artifact = next((artifact for artifact in reversed(list(scenario.artifacts.values())) if artifact.kind == "weekly_mobility"), None)
+            if mobility_artifact is None:
+                raise ValueError("The straight-line mobility map requires the prepared weekly mobility artifact")
+            progress("Rendering the 1,000-agent straight-line mobility map")
+            mobility_map_path = Path(request.output_dir) / "weekly_mobility_webgl.html"
+            try:
+                mobility_map_path = generate_straight_line_mobility_webgl_map(
+                    mobility_artifact.paths["legs"], mobility_artifact.paths["sample"], mobility_artifact.paths["poi_csv"],
+                    county_boundary_json=boundary, output_path=mobility_map_path, sample_size=1_000,
+                )
+            except FileNotFoundError:
+                # Older scenarios can retain a path to an expired POI catalog.
+                # Their already-generated mobility map remains a valid view of
+                # the same prepared 10,000-agent schedule, so do not discard a
+                # completed uptake run merely because that cache was cleaned.
+                if not mobility_map_path.is_file():
+                    raise
+                print("Prepared POI catalog is unavailable; reusing the existing straight-line mobility map.", flush=True)
+            progress("Opening the uptake and mobility maps")
+            webbrowser.open(map_path.resolve().as_uri())
+            webbrowser.open(mobility_map_path.resolve().as_uri())
+            artifact = scenario.add_artifact(Artifact(kind="uptake_simulation", producer="ABMAgent", paths={**{name: str(path.resolve()) for name, path in paths.items()}, "map": str(map_path.resolve()), "mobility_map": str(mobility_map_path.resolve())}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"candidate_id": selected.id, "label": "synthetic behavioral scenario"}))
             behavior_id = next((key for key, value in scenario.behavior_models.items() if scenario.artifacts[value.artifact_id].paths.get("model") == str(Path(request.behavior_model_path).resolve())), "external")
             simulation = SimulationArtifact(artifact_id=artifact.id, candidate_id=selected.id, behavior_model_id=behavior_id)
             scenario.simulations[simulation.id] = simulation
             scenario.touch()
-            return [artifact.id], f"Completed synthetic uptake simulation for selected candidate {selected.id}."
+            return [artifact.id], f"Completed synthetic uptake simulation for selected candidate {selected.id} and opened the uptake map plus the 1,000-agent straight-line mobility map."
 
         return self.jobs.submit(scenario, "simulate_uptake", work)

@@ -15,7 +15,7 @@ import random
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 import numpy as np
 from scipy.optimize import minimize
@@ -25,6 +25,15 @@ SYNTHETIC_CAVEAT = (
     "Synthetic behavioral scenario: the source vaccination flag has no date or provider/site outcome; "
     "uptake and outlet results are not observed behavioral forecasts."
 )
+
+
+def _progress(label: str, current: int, total: int) -> None:
+    """Render one compact in-place progress bar for longer uptake simulations."""
+
+    total = max(1, total)
+    width, fraction = 28, min(1.0, current / total)
+    filled = round(width * fraction)
+    print(f"\r{label}: [{'#' * filled}{'-' * (width - filled)}] {current:,}/{total:,} ({fraction:.0%})", end="\n" if current >= total else "", flush=True)
 
 
 def _truth(value: object) -> bool:
@@ -223,6 +232,7 @@ def simulate_vaccination_uptake(
     *,
     days: int | None = None,
     seeds: Iterable[int] = (0,),
+    progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Path]:
     """Simulate user-selected outlet uptake with daily capacities and uncertainty."""
 
@@ -246,7 +256,10 @@ def simulate_vaccination_uptake(
     events_path, summary_path = root / "vaccination_uptake_events.csv", root / "vaccination_uptake_summary.json"
     event_rows: list[dict[str, object]] = []
     run_totals: list[dict[str, float]] = []
-    for seed in seed_values:
+    total_steps, completed_steps = len(seed_values) * total_days, 0
+    print(f"Running uptake simulation for {len(agents):,} agents across {len(seed_values)} seed(s) and {total_days} day(s).", flush=True)
+    for seed_index, seed in enumerate(seed_values, 1):
+        print(f"ABM seed {seed_index}/{len(seed_values)}: simulating daily uptake.", flush=True)
         rng = random.Random(seed)
         vaccinated = {row["agent_id"] for row in agents if _truth(row.get("vaccinated"))}
         totals: Counter[str] = Counter()
@@ -265,14 +278,18 @@ def simulate_vaccination_uptake(
                 outlet, distance, mode = _choice(outlets_today, row, rng, remaining)
                 if outlet is None:
                     totals["unmet_capacity"] += 1
-                    event_rows.append({"seed": seed, "day": day, "agent_id": agent_id, "outlet_id": "", "outlet_kind": "", "outcome": mode, "travel_km": "", "tract_geoid": row.get("tract_geoid", ""), "age_group": row.get("age_group", ""), "race_ethnicity": row.get("race_ethnicity", "")})
+                    event_rows.append({"seed": seed, "day": day, "agent_id": agent_id, "home_latitude": row.get("home_latitude", ""), "home_longitude": row.get("home_longitude", ""), "outlet_id": "", "outlet_kind": "", "outcome": mode, "travel_km": "", "tract_geoid": row.get("tract_geoid", ""), "age_group": row.get("age_group", ""), "race_ethnicity": row.get("race_ethnicity", "")})
                     continue
                 remaining[outlet.outlet_id] -= 1
                 vaccinated.add(agent_id)
                 totals["vaccinated"] += 1; outlet_totals[outlet.outlet_id] += 1
-                event_rows.append({"seed": seed, "day": day, "agent_id": agent_id, "outlet_id": outlet.outlet_id, "outlet_kind": outlet.kind, "outcome": mode, "travel_km": f"{distance:.6f}", "tract_geoid": row.get("tract_geoid", ""), "age_group": row.get("age_group", ""), "race_ethnicity": row.get("race_ethnicity", "")})
+                event_rows.append({"seed": seed, "day": day, "agent_id": agent_id, "home_latitude": row.get("home_latitude", ""), "home_longitude": row.get("home_longitude", ""), "outlet_id": outlet.outlet_id, "outlet_kind": outlet.kind, "outcome": mode, "travel_km": f"{distance:.6f}", "tract_geoid": row.get("tract_geoid", ""), "age_group": row.get("age_group", ""), "race_ethnicity": row.get("race_ethnicity", "")})
+            completed_steps += 1
+            _progress("ABM uptake", completed_steps, total_steps)
+            if progress is not None:
+                progress(completed_steps, total_steps)
         run_totals.append({key: float(totals[key]) for key in ("eligible_agent_days", "vaccinated", "no_visit", "unmet_capacity")})
-    fields = ["seed", "day", "agent_id", "outlet_id", "outlet_kind", "outcome", "travel_km", "tract_geoid", "age_group", "race_ethnicity"]
+    fields = ["seed", "day", "agent_id", "home_latitude", "home_longitude", "outlet_id", "outlet_kind", "outcome", "travel_km", "tract_geoid", "age_group", "race_ethnicity"]
     with events_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields); writer.writeheader(); writer.writerows(event_rows)
     metrics = {key: {"mean": float(np.mean([run[key] for run in run_totals])), "low": float(np.quantile([run[key] for run in run_totals], .025)), "high": float(np.quantile([run[key] for run in run_totals], .975))} for key in ("vaccinated", "no_visit", "unmet_capacity")}

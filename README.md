@@ -438,6 +438,11 @@ On Windows, [run_need_based_abm.bat](run_need_based_abm.bat) runs the complete
 population-to-WebGL workflow. Edit its scenario section to choose matching
 population, POI catalog, road-edge, output, and optional YAML config paths.
 
+For the mixed uptake experiment, [run_integrated_vaccination_abm.bat](run_integrated_vaccination_abm.bat)
+runs nine full-population uptake-only seeds plus one 1,000-agent, seven-day
+vaccination-and-SEIRD animation seed. Edit its request, POI, and road-edge
+paths before running it.
+
 On Windows, [run_weekly_mobility.bat](run_weekly_mobility.bat) performs the
 download, seven-day assignment, and NHTS validation figure in one run. Edit
 `COUNTY`, `STATE`, and `POPULATION_CSV` at the top of the file. It resolves

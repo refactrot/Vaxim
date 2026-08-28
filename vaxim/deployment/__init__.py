@@ -9,7 +9,7 @@ from .research import GeminiGroundedResearcher
 from .services import DeploymentServices
 from .visualizations import (
     generate_all_optimizer_maps,
-    generate_nhts_mobility_validation,
+    generate_abm_uptake_map, generate_nhts_mobility_validation,
     generate_epsilon_triangle_map,
     generate_optimizer_map,
     generate_optimizer_slider_map,
@@ -55,7 +55,7 @@ def __getattr__(name: str):
 __all__ = [
     "DeploymentPlan", "DeploymentReport", "DeploymentRequest", "DeploymentServices",
     "EpidemiologyBrief", "GeminiLLM", "GeminiGroundedResearcher", "WorkflowRun",
-    "WorkflowRunStore", "generate_nhts_mobility_validation", "generate_epsilon_triangle_map", "generate_optimizer_map",
+    "WorkflowRunStore", "generate_abm_uptake_map", "generate_nhts_mobility_validation", "generate_epsilon_triangle_map", "generate_optimizer_map",
     "Artifact", "BehaviorModelArtifact", "JobRecord", "PlacementCandidate", "Scenario", "ScenarioStore", "SimulationArtifact", "AgentResult", "MasterAgent", "MasterOperations", "MobilityRequest", "PopulationRequest", "RouteRequest", "TriangleRequest", "UptakeRequest",
     "generate_all_optimizer_maps", "generate_optimizer_slider_map", "generate_optimizer_visualizations",
     "generate_pareto_frontier_plot", "generate_split_fleet_slider_map", "generate_split_triangle_priority_plot", "generate_split_triangle_radius_tradeoff_plot", "generate_split_triangle_tradeoff_plots", "generate_vaccination_route_map",
