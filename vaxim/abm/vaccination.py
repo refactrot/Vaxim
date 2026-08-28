@@ -52,6 +52,7 @@ class VaccinationOutlet:
     latitude: float
     daily_capacity: int
     open_days: tuple[int, ...] = ()
+    label: str = ""
 
     def is_open(self, day: int) -> bool:
         return not self.open_days or day in self.open_days
@@ -154,9 +155,25 @@ def train_vaccination_behavior(
         gradient[1:] += prior_precision * coefficients[1:]
         return value, gradient
 
-    fit = minimize(lambda coefficient: objective(coefficient)[0], np.zeros(matrix.shape[1]), jac=lambda coefficient: objective(coefficient)[1], method="BFGS")
+    value = lambda coefficient: objective(coefficient)[0]
+    gradient = lambda coefficient: objective(coefficient)[1]
+    fit = minimize(value, np.zeros(matrix.shape[1]), jac=gradient, method="BFGS")
+    fit_method = "BFGS"
     if not fit.success:
-        raise RuntimeError(f"Bayesian propensity fit failed: {fit.message}")
+        # Synthetic populations often have sparse, strongly correlated dummy
+        # features.  BFGS can report precision loss even with a usable descent
+        # point; L-BFGS-B avoids explicitly updating an ill-conditioned dense
+        # inverse Hessian and is substantially more stable at county scale.
+        retry = minimize(
+            value, fit.x if np.all(np.isfinite(fit.x)) else np.zeros(matrix.shape[1]), jac=gradient,
+            method="L-BFGS-B", options={"maxiter": 1_000, "ftol": 1e-10, "gtol": 1e-6},
+        )
+        if retry.success:
+            fit, fit_method = retry, "L-BFGS-B"
+        else:
+            raise RuntimeError(
+                f"Bayesian propensity fit failed after BFGS ({fit.message}) and L-BFGS-B ({retry.message})."
+            )
     probability = 1.0 / (1.0 + np.exp(-np.clip(matrix @ fit.x, -35, 35)))
     hessian = matrix.T @ (matrix * (probability * (1 - probability))[:, None])
     hessian[1:, 1:] += np.eye(len(features) - 1) * prior_precision
@@ -172,7 +189,7 @@ def train_vaccination_behavior(
         accuracy = float(np.mean((probability[holdout] >= .5) == target[holdout]))
     else:
         accuracy = None
-    report_path.write_text(json.dumps({"training_rows": len(rows), "observed_vaccinated_rate": float(target.mean()), "mean_fitted_probability": float(probability.mean()), "holdout_accuracy": accuracy, "campaign_horizon_days": campaign_horizon_days, "feature_count": len(features), "caveat": SYNTHETIC_CAVEAT}, indent=2), encoding="utf-8")
+    report_path.write_text(json.dumps({"training_rows": len(rows), "observed_vaccinated_rate": float(target.mean()), "mean_fitted_probability": float(probability.mean()), "holdout_accuracy": accuracy, "campaign_horizon_days": campaign_horizon_days, "feature_count": len(features), "fit_method": fit_method, "caveat": SYNTHETIC_CAVEAT}, indent=2), encoding="utf-8")
     return {"model": model_path, "report": report_path}
 
 
@@ -267,5 +284,14 @@ def simulate_vaccination_uptake(
             site_counts[str(row["outlet_id"])]["vaccinated"] += 1
             for field, counter in demographic_counts.items():
                 counter[str(row[field] or "unknown")] += 1
-    summary_path.write_text(json.dumps({"days": total_days, "seeds": seed_values, "outlets": [item.__dict__ for item in outlet_list], "metrics": metrics, "site_arrivals": {key: dict(value) for key, value in site_counts.items()}, "vaccinations_by_demographic": {key: dict(value) for key, value in demographic_counts.items()}, "caveat": SYNTHETIC_CAVEAT}, indent=2), encoding="utf-8")
+    site_capacity = {
+        outlet.outlet_id: {
+            "delivered": site_counts[outlet.outlet_id]["vaccinated"],
+            "available": outlet.daily_capacity * sum(outlet.is_open(day) for day in range(total_days)) * len(seed_values),
+        }
+        for outlet in outlet_list
+    }
+    for value in site_capacity.values():
+        value["utilization"] = value["delivered"] / value["available"] if value["available"] else 0.0
+    summary_path.write_text(json.dumps({"days": total_days, "seeds": seed_values, "outlets": [item.__dict__ for item in outlet_list], "metrics": metrics, "site_arrivals": {key: dict(value) for key, value in site_counts.items()}, "site_capacity": site_capacity, "vaccinations_by_demographic": {key: dict(value) for key, value in demographic_counts.items()}, "caveat": SYNTHETIC_CAVEAT}, indent=2), encoding="utf-8")
     return {"events": events_path, "summary": summary_path}

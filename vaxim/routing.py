@@ -50,6 +50,7 @@ class VaccinationStop:
     longitude: float
     doses_required: int
     service_minutes: int
+    display_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,7 @@ class RouteStop:
     longitude: float
     doses_delivered: int
     service_minutes: int
+    display_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -407,7 +409,7 @@ def _assign_trips(candidates: Sequence[_TripCandidate], start: date, horizon_day
         slot["minutes"] += candidate.total_minutes
         slot["trip_count"] += 1
         locations_by_date.setdefault(slot["date"], set()).update(candidate_locations)
-        result.append(VanTrip(slot["date"], slot["van_id"], slot["trip_count"], candidate.depot.depot_id, tuple(RouteStop(stop.stop_id, stop.latitude, stop.longitude, stop.doses_required, stop.service_minutes) for stop in candidate.ordered_stops), candidate.doses, candidate.doses, candidate.travel_minutes, candidate.service_minutes))
+        result.append(VanTrip(slot["date"], slot["van_id"], slot["trip_count"], candidate.depot.depot_id, tuple(RouteStop(stop.stop_id, stop.latitude, stop.longitude, stop.doses_required, stop.service_minutes, stop.display_name) for stop in candidate.ordered_stops), candidate.doses, candidate.doses, candidate.travel_minutes, candidate.service_minutes))
     return sorted(result, key=lambda item: (item.date, item.van_id, item.trip_number)), overflow
 
 

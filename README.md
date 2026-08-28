@@ -47,6 +47,20 @@ baseline propensity label. Because that field has no vaccination date or
 provider/site outcome, uptake and depot/van-choice results are always labeled
 **synthetic behavioral scenarios**, not observed behavioral forecasts.
 
+### Bayesian uptake-proxy training
+
+When observed vaccination data are unavailable, train the Bayesian synthetic
+uptake proxy from the population's `vaccinated` field. It saves the model,
+training report, and a provenance manifest under `training/artifacts` by
+default:
+
+```console
+.venv\Scripts\python.exe training\train_vaccination_proxy.py --population data\Hinds_County_MS_synthetic_population.csv --output-dir training\artifacts\hinds_county_ms
+```
+
+Use the saved model only for synthetic site-capacity and access scenarios; it
+is not observed uptake or a real-world forecast.
+
 The terminal's placement tools operate on auditable inputs and never silently
 choose a hospital, open a facility, or select a trade-off profile. Existing
 `vaxim.deployment.pipeline` and its older tool-calling workflow remain available

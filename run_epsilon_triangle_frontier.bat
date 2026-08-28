@@ -28,6 +28,7 @@ set "SPLIT_OUTPUT=%WEEK_OUTPUT%\split_triangle"
 set "FRONTIER_CSV=%SPLIT_OUTPUT%\split_triangle.csv"
 set "HEALTHCARE_CSV=data\web\osm\%COUNTY_KEY%_%STATE%_healthcare_locations.csv"
 set "MUA_GEOJSON=data\web\hrsa\%COUNTY_KEY%_%STATE%_mua.geojson"
+set "COUNTY_BOUNDARY=data\web\osm\%COUNTY_KEY%_%STATE%_boundary.json"
 set "TRIANGLE_MAP=%SPLIT_OUTPUT%\split_triangle_triangle_map.html"
 
 if not exist "%PYTHON%" (
@@ -55,7 +56,7 @@ if errorlevel 1 goto :error
 
 echo.
 echo [2/2] Creating the snapping barycentric split-fleet map HTML...
-"%PYTHON%" -c "from vaxim.deployment.visualizations import generate_epsilon_triangle_map; import sys; print(generate_epsilon_triangle_map(sys.argv[1], sys.argv[2], mua_geojson=sys.argv[3], output_path=sys.argv[4]))" "%FRONTIER_CSV%" "%HEALTHCARE_CSV%" "%MUA_GEOJSON%" "%TRIANGLE_MAP%"
+"%PYTHON%" -c "from vaxim.deployment.visualizations import generate_epsilon_triangle_map; import sys; print(generate_epsilon_triangle_map(sys.argv[1], sys.argv[2], mua_geojson=sys.argv[3], county_boundary_json=sys.argv[4], output_path=sys.argv[5]))" "%FRONTIER_CSV%" "%HEALTHCARE_CSV%" "%MUA_GEOJSON%" "%COUNTY_BOUNDARY%" "%TRIANGLE_MAP%"
 if errorlevel 1 goto :error
 
 echo.

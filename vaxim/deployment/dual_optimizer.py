@@ -4,11 +4,12 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import shutil
 from pathlib import Path
 
 from vaxim.deployment.demand_estimation import estimate_mobile_van_demand
 from vaxim.deployment.mua_optimizer import optimize_mua_frontier
-from vaxim.deployment.optimizer import DEFAULT_MIN_VAN_SEPARATION_KM, EPSILON_TRIANGLE_PROFILES, EpsilonTriangleProfile, OptimizationError, run_optimizer
+from vaxim.deployment.optimizer import DEFAULT_MIN_VAN_SEPARATION_KM, EPSILON_TRIANGLE_PROFILES, EpsilonTriangleProfile, MobileVaccinationOptimizer, OptimizationError, prepare_mobile_van_optimizer, run_optimizer
 from vaxim.deployment.visualizations import generate_epsilon_triangle_map, generate_split_fleet_slider_map, generate_split_triangle_tradeoff_plots
 from vaxim.preprocessing.data_downloader import DatasetDownloader
 
@@ -29,7 +30,7 @@ def split_fleet_budget(total_van_budget: int, mua_van_fraction: float) -> tuple[
     return total_van_budget - mua_vans, mua_vans
 
 
-def optimize_split_fleet(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv: str | Path, population_csv: str | Path, output_dir: str | Path, total_van_budget: int, mua_van_fraction: float = 1 / 3, routine_coverage_target: float = .95, mua_coverage_target: float = .95, data_dir: str | Path = "data", time_limit_seconds: int | None = 30, max_distance_pairs: int = 10_000_000, enable_clustering: bool = False, min_van_separation_km: float = DEFAULT_MIN_VAN_SEPARATION_KM, mua_infeasibility_policy: str = "underfill") -> dict[str, Path]:
+def optimize_split_fleet(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv: str | Path, population_csv: str | Path, output_dir: str | Path, total_van_budget: int, mua_van_fraction: float = 1 / 3, routine_coverage_target: float = .95, mua_coverage_target: float = .95, data_dir: str | Path = "data", time_limit_seconds: int | None = 30, max_distance_pairs: int = 10_000_000, enable_clustering: bool = False, min_van_separation_km: float = DEFAULT_MIN_VAN_SEPARATION_KM, mua_infeasibility_policy: str = "underfill", prepared_routine_optimizer: MobileVaccinationOptimizer | None = None, prepared_parking_csv: str | Path | None = None, prepared_healthcare_csv: str | Path | None = None, routine_cache: dict[int, Path] | None = None, mua_cache: dict[int, Path] | None = None) -> dict[str, Path]:
     """Run one routine deployment plus one dedicated MUA deployment."""
     routine_vans, mua_vans = split_fleet_budget(total_van_budget, mua_van_fraction)
     if mua_infeasibility_policy not in {"underfill", "strict"}:
@@ -39,11 +40,25 @@ def optimize_split_fleet(*, county: str, state: str, trip_legs_csv: str | Path, 
     mua_csv = destination / "mua_van_solution.csv"
     print(f"Total fleet: {total_van_budget} vans -> {routine_vans} routine + {mua_vans} MUA-reserved.")
     if routine_vans:
-        run_optimizer(county=county, state=state, trip_legs_csv=trip_legs_csv, poi_csv=poi_csv, output_csv=routine_csv, data_dir=data_dir, k_min=routine_vans, k_max=routine_vans, coverage_target=routine_coverage_target, time_limit_seconds=time_limit_seconds, max_distance_pairs=max_distance_pairs, enable_clustering=enable_clustering, min_van_separation_km=min_van_separation_km)
+        cached_routine = routine_cache.get(routine_vans) if routine_cache is not None else None
+        if cached_routine is not None:
+            print(f"Reusing exact routine solution for k={routine_vans}.")
+            shutil.copyfile(cached_routine, routine_csv)
+        else:
+            run_optimizer(county=county, state=state, trip_legs_csv=trip_legs_csv, poi_csv=poi_csv, output_csv=routine_csv, data_dir=data_dir, k_min=routine_vans, k_max=routine_vans, coverage_target=routine_coverage_target, time_limit_seconds=time_limit_seconds, max_distance_pairs=max_distance_pairs, enable_clustering=enable_clustering, min_van_separation_km=min_van_separation_km, prepared_optimizer=prepared_routine_optimizer, parking_csv=prepared_parking_csv, healthcare_csv=prepared_healthcare_csv)
+            if routine_cache is not None:
+                routine_cache[routine_vans] = routine_csv
     else:
         routine_csv.write_text("allocation_status\nnot allocated for this total-budget split\n", encoding="utf-8")
     if mua_vans:
-        optimize_mua_frontier(county=county, state=state, population_csv=population_csv, output_csv=mua_csv, k_min=mua_vans, k_max=mua_vans, coverage_target=mua_coverage_target, data_dir=data_dir, time_limit_seconds=time_limit_seconds, min_van_separation_km=min_van_separation_km, allow_underfilled=mua_infeasibility_policy == "underfill")
+        cached_mua = mua_cache.get(mua_vans) if mua_cache is not None else None
+        if cached_mua is not None:
+            print(f"Reusing exact MUA solution for k={mua_vans}.")
+            shutil.copyfile(cached_mua, mua_csv)
+        else:
+            optimize_mua_frontier(county=county, state=state, population_csv=population_csv, output_csv=mua_csv, k_min=mua_vans, k_max=mua_vans, coverage_target=mua_coverage_target, data_dir=data_dir, time_limit_seconds=time_limit_seconds, min_van_separation_km=min_van_separation_km, allow_underfilled=mua_infeasibility_policy == "underfill")
+            if mua_cache is not None:
+                mua_cache[mua_vans] = mua_csv
     else:
         mua_csv.write_text("allocation_status\nnot allocated for this total-budget split\n", encoding="utf-8")
     demand_csv = destination / "site_demand_estimates.csv"
@@ -150,6 +165,17 @@ def optimize_split_fleet_triangle(*, county: str, state: str, trip_legs_csv: str
     if k_min < 1 or k_max < k_min:
         raise ValueError("Require 1 <= k_min <= k_max for a split-fleet triangle")
     root = Path(output_dir); root.mkdir(parents=True, exist_ok=True)
+    # All routine profiles share mobility and facility inputs.  Preparing this
+    # exact model once avoids rebuilding its distance matrix per triangle point.
+    routine_optimizer, parking_csv, healthcare_csv = prepare_mobile_van_optimizer(
+        county=county, state=state, trip_legs_csv=trip_legs_csv, poi_csv=poi_csv,
+        data_dir=kwargs.get("data_dir", "data"),
+        max_distance_pairs=int(kwargs.get("max_distance_pairs", 10_000_000)),
+        enable_clustering=bool(kwargs.get("enable_clustering", False)),
+        min_van_separation_km=float(kwargs.get("min_van_separation_km", DEFAULT_MIN_VAN_SEPARATION_KM)),
+    )
+    routine_cache: dict[int, Path] = {}
+    mua_cache: dict[int, Path] = {}
     completed: list[tuple[EpsilonTriangleProfile, int, float, dict[str, Path]]] = []
     for profile in EPSILON_TRIANGLE_PROFILES:
         fleet_cap = _triangle_fleet_cap(profile, k_min, k_max)
@@ -159,6 +185,9 @@ def optimize_split_fleet_triangle(*, county: str, state: str, trip_legs_csv: str
             county=county, state=state, trip_legs_csv=trip_legs_csv, poi_csv=poi_csv,
             population_csv=population_csv, output_dir=root / profile.profile_id,
             total_van_budget=fleet_cap, mua_van_fraction=fraction, **kwargs,
+            prepared_routine_optimizer=routine_optimizer,
+            prepared_parking_csv=parking_csv, prepared_healthcare_csv=healthcare_csv,
+            routine_cache=routine_cache, mua_cache=mua_cache,
         )
         completed.append((profile, fleet_cap, fraction, paths))
     return write_split_triangle_csv(completed, output_csv)

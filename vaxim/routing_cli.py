@@ -31,10 +31,11 @@ def _load_depots(path: str | Path) -> list[Depot]:
 def _load_stops(path: str | Path, *, van_capacity: int, service_minutes_per_visit: int) -> list[VaccinationStop]:
     """Load site demand, splitting a site into capacity-sized repeat visits."""
 
-    site_demand: dict[str, tuple[float, float, int]] = {}
+    site_demand: dict[str, tuple[float, float, int, str]] = {}
     with Path(path).open(newline="", encoding="utf-8-sig") as handle:
         for line_number, row in enumerate(csv.DictReader(handle), 2):
             site_id = (row.get("site_id") or "").strip()
+            site_name = (row.get("site_name") or site_id).strip()
             try:
                 demand = math.ceil(float(row["estimated_vaccine_users"]))
                 latitude, longitude = float(row["latitude"]), float(row["longitude"])
@@ -45,15 +46,15 @@ def _load_stops(path: str | Path, *, van_capacity: int, service_minutes_per_visi
             previous = site_demand.get(site_id)
             if previous is not None and previous[:2] != (latitude, longitude):
                 raise ValueError(f"Site {site_id!r} has conflicting coordinates in {path}")
-            site_demand[site_id] = (latitude, longitude, demand + (previous[2] if previous else 0))
+            site_demand[site_id] = (latitude, longitude, demand + (previous[2] if previous else 0), site_name)
 
     stops: list[VaccinationStop] = []
-    for site_id, (latitude, longitude, demand) in sorted(site_demand.items()):
+    for site_id, (latitude, longitude, demand, site_name) in sorted(site_demand.items()):
         for visit_number, delivered in enumerate(range(0, demand, van_capacity), 1):
             doses = min(van_capacity, demand - delivered)
             stops.append(VaccinationStop(
                 f"stop:{site_id}#visit-{visit_number:03d}", latitude, longitude,
-                doses_required=doses, service_minutes=service_minutes_per_visit,
+                doses_required=doses, service_minutes=service_minutes_per_visit, display_name=site_name,
             ))
     if not stops:
         raise ValueError(f"No positive-demand sites found in {path}")

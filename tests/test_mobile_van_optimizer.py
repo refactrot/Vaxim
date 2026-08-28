@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -110,6 +111,30 @@ class MobileVanOptimizerTests(unittest.TestCase):
         self.assertEqual(result.radius_km, 0.0)
         self.assertEqual({site.location_id for site in result.selected_sites}, {"west", "east"})
         self.assertEqual(result.covered_clients, 3)
+
+    def test_coverage_set_cache_preserves_mutable_return_values(self) -> None:
+        coverage, healthcare = self.optimizer.build_coverage_sets(0.0)
+        coverage[0].add("mutated")
+        healthcare.add("mutated")
+        repeated_coverage, repeated_healthcare = self.optimizer.build_coverage_sets(0.0)
+        self.assertEqual(repeated_coverage[0], {"two"})
+        self.assertEqual(repeated_healthcare, {"one"})
+
+    def test_activity_level_coverage_matches_previous_client_scan(self) -> None:
+        radius = 11.2
+        coverage, healthcare = self.optimizer.build_coverage_sets(radius)
+        expected_coverage = [set() for _site in self.optimizer.parking_sites]
+        expected_healthcare = set()
+        for client_id, activity_ids in self.optimizer.client_activities.items():
+            for activity_id in activity_ids:
+                for site_index, distance in enumerate(self.optimizer.parking_distances[activity_id]):
+                    if distance <= radius + 1e-9:
+                        expected_coverage[site_index].add(client_id)
+                if any(distance <= radius + 1e-9 for distance in self.optimizer.healthcare_distances[activity_id]):
+                    expected_healthcare.add(client_id)
+                    break
+        self.assertEqual(coverage, expected_coverage)
+        self.assertEqual(healthcare, expected_healthcare)
 
     def test_existing_healthcare_excludes_nearby_parking_and_mua_home_demand(self) -> None:
         healthcare = {"clinic": Location("clinic", 0.0, 0.0)}
@@ -272,11 +297,25 @@ class MobileVanOptimizerTests(unittest.TestCase):
             with healthcare.open("w", newline="", encoding="utf-8") as handle:
                 writer = csv.DictWriter(handle, fieldnames=("source_id", "name", "longitude", "latitude"))
                 writer.writeheader(); writer.writerow({"source_id": "clinic", "name": "Clinic", "longitude": 0, "latitude": 0})
-            triangle_page = generate_epsilon_triangle_map(output, healthcare)
+            mua = Path(temporary) / "mua.geojson"
+            mua.write_text(json.dumps({"type": "FeatureCollection", "features": [{
+                "type": "Feature", "properties": {}, "geometry": {
+                    "type": "Polygon", "coordinates": [[[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]]],
+                },
+            }]}), encoding="utf-8")
+            boundary = Path(temporary) / "boundary.json"
+            boundary.write_text(json.dumps([{"geojson": {
+                "type": "Polygon", "coordinates": [[[-.5, -.5], [.5, -.5], [.5, .5], [-.5, .5], [-.5, -.5]]],
+            }}]), encoding="utf-8")
+            triangle_page = generate_epsilon_triangle_map(output, healthcare, mua_geojson=mua, county_boundary_json=boundary)
             content = triangle_page.read_text(encoding="utf-8")
             self.assertIn('id="triangle"', content)
             self.assertIn("setPointerCapture", content)
             self.assertIn("triangle_10", content)
+            self.assertIn("@turf/turf", content)
+            self.assertIn("turf.intersect(feature,county)", content)
+            self.assertIn('class="legend-line"', content)
+            self.assertIn("County boundary", content)
 
     def test_split_triangle_uses_service_edge_for_routine_mua_ratio(self) -> None:
         self.assertEqual(split_fleet_budget(6, 0), (6, 0))

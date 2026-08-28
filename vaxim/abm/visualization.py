@@ -177,6 +177,36 @@ def _apply_vaxim_card_demographics(output: Path, population_path: Path) -> None:
     output.write_text(html.replace(source, replacement, 1), encoding="utf-8")
 
 
+def _apply_vaxim_widget_theme(output: Path) -> None:
+    """Apply Vaxim's shared map-widget theme to the ASSIP-generated viewer."""
+
+    document = output.read_text(encoding="utf-8")
+    theme = """<style id=\"vaxim-widget-theme\">
+:root{color-scheme:dark;font:14px/1.35 system-ui,sans-serif;background:#07111d;color:#e9f2ff}
+body{font-family:system-ui,sans-serif!important;color:#e9f2ff}
+#status,#controls,#legend,#dashboard,#agent-card{background:#0a1725e8!important;color:#e9f2ff!important;border:1px solid #ffffff20!important;border-radius:10px!important;box-shadow:0 8px 30px #0008!important;backdrop-filter:blur(8px)}
+#status,#controls,#legend,#dashboard,#agent-card,button,input,select{font-family:system-ui,sans-serif!important}
+button{background:#a855f7!important;color:#e9f2ff!important;border:1px solid #ffffff20!important;border-radius:6px!important}
+button:hover{background:#a855f7!important;filter:brightness(1.12)}button:disabled{opacity:.5;cursor:not-allowed}
+select{background:#18334b!important;color:#e9f2ff!important;border:1px solid #ffffff20!important;border-radius:6px!important}
+input[type=range]{accent-color:#a855f7}#progress{color:#a9bed2!important}.legend-title{color:#e9f2ff}.legend-item{color:#cbd9e7}.legend-swatch{border-color:#ffffff55!important}
+#agent-card .close{color:#e9f2ff!important}#agent-card dt,#agent-card .muted{color:#a9bed2!important}#agent-card dd{color:#e9f2ff!important}
+</style>"""
+    if 'id="vaxim-widget-theme"' in document:
+        start = document.index('<style id="vaxim-widget-theme">')
+        end = document.index("</style>", start) + len("</style>")
+        document = document[:start] + theme + document[end:]
+    elif "</head>" in document:
+        document = document.replace("</head>", theme + "</head>", 1)
+    else:
+        raise ValueError(f"ABM viewer has no HTML head to theme: {output}")
+    document = document.replace(
+        "chartContext.fillStyle = '#334155'; chartContext.fillText(label, legendX + 13, legendY + 8);",
+        "chartContext.fillStyle = '#e9f2ff'; chartContext.fillText(label, legendX + 13, legendY + 8);",
+    )
+    output.write_text(document, encoding="utf-8")
+
+
 def _load_ticks(path: Path, max_agents: int | None, tick_minutes: int, selected_agent_ids: set[str] | None = None) -> tuple[dict[str, list[dict]], list[list[int]]]:
     """Stream tick CSV data, limiting rendered agents but retaining full SEIRD counts."""
     selected: set[str] = set(selected_agent_ids or ())
@@ -298,6 +328,7 @@ def generate_webgl_visualization(ticks_path: str | Path, road_edges_path: str | 
     path_builder.generate_temporal_paths(ticks, nodes, edges_path, paths_path, 8, max_agents, 16)
     print("Rendering the original ASSIP-26 WebGL viewer...", flush=True)
     renderer.make_html(paths_path, output, "agent_id", "path", "disease_states", 45.0, max_agents, 30.0, 1, 200, series, None)
+    _apply_vaxim_widget_theme(output)
     if population_path is not None:
         _apply_vaxim_card_demographics(output, Path(population_path))
     return {"html": output, "data": output.with_suffix(".json"), "paths": paths_path}

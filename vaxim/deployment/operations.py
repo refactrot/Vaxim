@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import csv
 import webbrowser
 from dataclasses import asdict
 from datetime import date
@@ -10,8 +11,9 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from vaxim.abm.vaccination import VaccinationOutlet, simulate_vaccination_uptake, train_vaccination_behavior
+from vaxim.abm.vaccination import VaccinationOutlet, load_vaccination_behavior, simulate_vaccination_uptake, train_vaccination_behavior
 from vaxim.deployment.dual_optimizer import optimize_split_fleet_triangle
+from vaxim.deployment.demand_estimation import label_frontier_sites_with_nearest_pois
 from vaxim.deployment.visualizations import generate_epsilon_triangle_map, generate_vaccination_route_map
 from vaxim.mobility.weekly_trip_assignment import assign_weekly_trip_chains
 from vaxim.mobility import resolve_cbsa
@@ -165,12 +167,15 @@ class MasterOperations:
                 routine_coverage_target=request.routine_coverage_target, mua_coverage_target=request.mua_coverage_target,
                 data_dir=request.data_dir, time_limit_seconds=request.time_limit_seconds,
             )
+            label_frontier_sites_with_nearest_pois(frontier, request.poi_csv)
             county_key = DatasetDownloader._safe_name(f"{request.county}_{request.state}")
             healthcare = Path(request.data_dir) / "web" / "osm" / f"{county_key}_healthcare_locations.csv"
             mua = Path(request.data_dir) / "web" / "hrsa" / f"{county_key}_mua.geojson"
+            boundary = Path(request.data_dir) / "web" / "osm" / f"{county_key}_boundary.json"
             map_path = output_dir / "split_triangle_triangle_map.html"
             if healthcare.is_file():
-                generate_epsilon_triangle_map(frontier, healthcare, mua_geojson=mua if mua.is_file() else None, output_path=map_path)
+                generate_epsilon_triangle_map(frontier, healthcare, mua_geojson=mua if mua.is_file() else None,
+                                             county_boundary_json=boundary if boundary.is_file() else None, output_path=map_path)
             if map_path.is_file():
                 # The triangle is the optimizer's decision surface. Open it
                 # when the run finishes instead of returning to a text-only
@@ -214,12 +219,15 @@ class MasterOperations:
                 routine_coverage_target=request.routine_coverage_target, mua_coverage_target=request.mua_coverage_target,
                 data_dir=request.data_dir, time_limit_seconds=request.time_limit_seconds,
             )
+            label_frontier_sites_with_nearest_pois(frontier, inputs["mobility_pois"])
             county_key = DatasetDownloader._safe_name(f"{request.county}_{request.state}")
             healthcare = root / "web" / "osm" / f"{county_key}_healthcare_locations.csv"
             mua = root / "web" / "hrsa" / f"{county_key}_mua.geojson"
+            boundary = root / "web" / "osm" / f"{county_key}_boundary.json"
             map_path = Path(request.output_dir) / "split_triangle_triangle_map.html"
             if healthcare.is_file():
-                generate_epsilon_triangle_map(frontier, healthcare, mua_geojson=mua if mua.is_file() else None, output_path=map_path)
+                generate_epsilon_triangle_map(frontier, healthcare, mua_geojson=mua if mua.is_file() else None,
+                                             county_boundary_json=boundary if boundary.is_file() else None, output_path=map_path)
             if map_path.is_file():
                 webbrowser.open(map_path.resolve().as_uri())
             candidates = import_frontier_csv(scenario, frontier, source="triangle", map_path=map_path if map_path.is_file() else None)
@@ -336,6 +344,77 @@ class MasterOperations:
             return [artifact.id], "Trained a synthetic vaccination-propensity model; review its calibration artifact before simulation."
 
         return self.jobs.submit(scenario, "train_vaccination_behavior", work)
+
+    def link_abm(self, scenario: Scenario, behavior_model_path: str | Path) -> Path:
+        """Register an existing proxy model and create a site-level uptake request.
+
+        The generated request intentionally leaves the capacity assumptions
+        visible and editable before the user submits the simulation job.
+        """
+
+        if scenario.selected_candidate_id is None:
+            raise ValueError("Select a triangle profile before linking the ABM.")
+        selected = scenario.candidates[scenario.selected_candidate_id]
+        model_path = Path(behavior_model_path).resolve()
+        if not model_path.is_file():
+            raise FileNotFoundError(f"Behavior model was not found: {model_path}")
+        load_vaccination_behavior(model_path)  # validate its version and shape
+        population = next((artifact.paths.get("csv") for artifact in scenario.artifacts.values()
+                           if artifact.kind == "synthetic_population" and artifact.paths.get("csv")), None)
+        if not population or not Path(population).is_file():
+            raise ValueError("The active scenario has no usable synthetic population artifact.")
+        if selected.demand_artifact_id and selected.demand_artifact_id in scenario.artifacts:
+            demand_path = Path(scenario.artifacts[selected.demand_artifact_id].paths["csv"])
+        else:
+            frontier = scenario.artifacts.get(selected.artifact_id or "")
+            demand_path = Path(frontier.paths.get("csv", "")).parent / selected.id / "site_demand_estimates.csv" if frontier else Path()
+        if not demand_path.is_file():
+            raise FileNotFoundError(f"Modeled site demand was not found for {selected.id}: {demand_path}")
+        sites: dict[str, dict[str, object]] = {}
+        with demand_path.open(newline="", encoding="utf-8-sig") as handle:
+            for row in csv.DictReader(handle):
+                site_id = (row.get("site_id") or "").strip()
+                if not site_id or not row.get("longitude") or not row.get("latitude"):
+                    continue
+                sites[site_id] = {
+                    "outlet_id": site_id, "kind": "van", "longitude": float(row["longitude"]),
+                    "latitude": float(row["latitude"]), "daily_capacity": 1000, "open_days": [],
+                }
+        if not sites:
+            raise ValueError(f"No coordinate-bearing sites were found in {demand_path}")
+        county, state = scenario.request.city, scenario.request.state
+        parking_names: dict[str, str] = {}
+        if county and state:
+            key = DatasetDownloader._safe_name(f"{county}_{state}")
+            parking_path = Path("data") / "web" / "osm" / f"{key}_parking_locations.csv"
+            if parking_path.is_file():
+                with parking_path.open(newline="", encoding="utf-8-sig") as handle:
+                    parking_names = {
+                        row["source_id"]: (row.get("name") or row.get("operator") or "").strip()
+                        for row in csv.DictReader(handle) if (row.get("source_id") or "").strip()
+                    }
+        for site_id in sites:
+            label = parking_names.get(site_id) or "Unnamed MUA parking site"
+            sites[site_id]["label"] = label
+        existing = next((artifact for artifact in scenario.artifacts.values()
+                         if artifact.kind == "vaccination_behavior_model" and artifact.paths.get("model") == str(model_path)), None)
+        if existing is None:
+            existing = scenario.add_artifact(Artifact(
+                kind="vaccination_behavior_model", producer="ABMAgent", paths={"model": str(model_path)},
+                summary={"label": "synthetic behavioral scenario", "proxy_target": "synthetic_population.vaccinated"},
+            ))
+            behavior = BehaviorModelArtifact(artifact_id=existing.id, calibration_label="synthetic behavioral scenario")
+            scenario.behavior_models[behavior.id] = behavior
+        request_path = demand_path.parent / "abm_uptake_request.json"
+        request_path.write_text(json.dumps({
+            "population_csv": str(Path(population).resolve()), "behavior_model_path": str(model_path),
+            "outlets": list(sites.values()), "output_dir": str((demand_path.parent / "abm_uptake").resolve()),
+            "days": 30, "seeds": list(range(10)),
+            "notes": "Review each outlet's daily_capacity and open_days before simulation. Defaults are 1,000 doses/day and every day.",
+        }, indent=2), encoding="utf-8")
+        scenario.add_artifact(Artifact(kind="abm_uptake_request", producer="ABMAgent", paths={"json": str(request_path.resolve())}, input_artifact_ids=[existing.id, selected.artifact_id] if selected.artifact_id else [existing.id], summary={"candidate_id": selected.id, "site_count": len(sites), "default_daily_capacity": 1000, "seeds": 10}))
+        scenario.touch()
+        return request_path
 
     def queue_uptake(self, scenario: Scenario, request: UptakeRequest):
         if scenario.selected_candidate_id is None:

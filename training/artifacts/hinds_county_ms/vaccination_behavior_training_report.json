@@ -1,0 +1,10 @@
+{
+  "training_rows": 174880,
+  "observed_vaccinated_rate": 0.7319990850869167,
+  "mean_fitted_probability": 0.731999084389729,
+  "holdout_accuracy": 0.7340747941445562,
+  "campaign_horizon_days": 30,
+  "feature_count": 25,
+  "fit_method": "L-BFGS-B",
+  "caveat": "Synthetic behavioral scenario: the source vaccination flag has no date or provider/site outcome; uptake and outlet results are not observed behavioral forecasts."
+}

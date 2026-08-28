@@ -19,6 +19,52 @@ class _Site:
     access_radius_km: float
 
 
+def _nearest_poi(site: _Site, poi_locations: dict[str, object]) -> tuple[str, str, float]:
+    """Return the closest real activity POI for a mobile-stop display label."""
+
+    nearest_id, nearest = min(
+        poi_locations.items(),
+        key=lambda item: geodesic_distance_km(site.longitude, site.latitude, item[1].longitude, item[1].latitude),
+    )
+    name = nearest.name or ""
+    if not name or name == nearest_id or name.casefold().startswith("osm:"):
+        category = (nearest.metadata or {}).get("category", "activity").replace("_", " ")
+        name = f"Unnamed {category} POI"
+    return nearest_id, name, geodesic_distance_km(
+        site.longitude, site.latitude, nearest.longitude, nearest.latitude,
+    )
+
+
+def label_frontier_sites_with_nearest_pois(frontier_csv: str | Path, poi_csv: str | Path) -> Path:
+    """Add nearest-POI labels to an optimizer frontier without changing IDs.
+
+    ``site_id`` remains the stable OSM identifier used by the optimizers; the
+    user-facing ``site_name`` becomes the nearest named activity POI.
+    """
+
+    source = Path(frontier_csv)
+    with source.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        fields, rows = list(reader.fieldnames or ()), list(reader)
+    for field in ("site_name", "nearest_poi_id", "nearest_poi_distance_km"):
+        if field not in fields:
+            fields.append(field)
+    poi_locations = load_poi_locations(poi_csv)
+    for row in rows:
+        if not row.get("site_id") or not row.get("longitude") or not row.get("latitude"):
+            continue
+        site = _Site(
+            site_id=row["site_id"], fleet_type=row.get("row_type") or "site",
+            longitude=_number(row["longitude"], label="site longitude"),
+            latitude=_number(row["latitude"], label="site latitude"), access_radius_km=0,
+        )
+        poi_id, poi_name, distance = _nearest_poi(site, poi_locations)
+        row.update({"site_name": poi_name, "nearest_poi_id": poi_id, "nearest_poi_distance_km": f"{distance:.3f}"})
+    with source.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields); writer.writeheader(); writer.writerows(rows)
+    return source
+
+
 def _number(value: object, *, label: str) -> float:
     try:
         result = float(str(value).strip())
@@ -60,20 +106,23 @@ def _agent_activities(trip_legs_csv: str | Path, poi_ids: set[str]) -> dict[str,
     return activities
 
 
-def _augment_solution_csv(path: str | Path, fleet_type: str, estimates: dict[tuple[str, str], dict[str, float]]) -> None:
+def _augment_solution_csv(path: str | Path, fleet_type: str, estimates: dict[tuple[str, str], dict[str, float]], labels: dict[tuple[str, str], tuple[str, str, float]]) -> None:
     source = Path(path)
     with source.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
         fields = list(reader.fieldnames or ())
         rows = list(reader)
-    added_fields = ("estimated_vaccine_users", "represented_assigned_population", "sampled_assigned_agents")
+    added_fields = ("site_name", "nearest_poi_id", "nearest_poi_distance_km", "estimated_vaccine_users", "represented_assigned_population", "sampled_assigned_agents")
     for field in added_fields:
         if field not in fields:
             fields.append(field)
     for row in rows:
         estimate = estimates.get((fleet_type, row.get("site_id", "")))
         if estimate:
+            nearest_id, nearest_name, nearest_distance = labels[(fleet_type, row.get("site_id", ""))]
             row.update({
+                "site_name": nearest_name, "nearest_poi_id": nearest_id,
+                "nearest_poi_distance_km": f"{nearest_distance:.3f}",
                 "estimated_vaccine_users": f"{estimate['expected_users']:.3f}",
                 "represented_assigned_population": f"{estimate['represented_population']:.3f}",
                 "sampled_assigned_agents": f"{estimate['sampled_agents']:.3f}",
@@ -100,13 +149,14 @@ def estimate_mobile_van_demand(*, trip_legs_csv: str | Path, poi_csv: str | Path
     sites = (*routine_sites, *mua_sites)
     destination = Path(output_csv)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    fields = ("site_id", "fleet_type", "longitude", "latitude", "access_radius_km", "estimated_vaccine_users", "represented_assigned_population", "sampled_assigned_agents")
+    fields = ("site_id", "site_name", "nearest_poi_id", "nearest_poi_distance_km", "fleet_type", "longitude", "latitude", "access_radius_km", "estimated_vaccine_users", "represented_assigned_population", "sampled_assigned_agents")
     if not sites:
         with destination.open("w", newline="", encoding="utf-8") as handle:
             csv.DictWriter(handle, fieldnames=fields).writeheader()
         return destination
 
     poi_locations = load_poi_locations(poi_csv)
+    labels = {(site.fleet_type, site.site_id): _nearest_poi(site, poi_locations) for site in sites}
     activities = _agent_activities(trip_legs_csv, set(poi_locations))
     totals: dict[tuple[str, str], dict[str, float]] = {
         (site.fleet_type, site.site_id): {"expected_users": 0.0, "represented_population": 0.0, "sampled_agents": 0.0}
@@ -153,13 +203,15 @@ def estimate_mobile_van_demand(*, trip_legs_csv: str | Path, poi_csv: str | Path
         for site in sites:
             total = totals[(site.fleet_type, site.site_id)]
             writer.writerow({
-                "site_id": site.site_id, "fleet_type": site.fleet_type,
+                "site_id": site.site_id, "site_name": labels[(site.fleet_type, site.site_id)][1],
+                "nearest_poi_id": labels[(site.fleet_type, site.site_id)][0],
+                "nearest_poi_distance_km": f"{labels[(site.fleet_type, site.site_id)][2]:.3f}", "fleet_type": site.fleet_type,
                 "longitude": site.longitude, "latitude": site.latitude,
                 "access_radius_km": site.access_radius_km,
                 "estimated_vaccine_users": f"{total['expected_users']:.3f}",
                 "represented_assigned_population": f"{total['represented_population']:.3f}",
                 "sampled_assigned_agents": f"{total['sampled_agents']:.3f}",
             })
-    _augment_solution_csv(routine_solution_csv, "routine", totals)
-    _augment_solution_csv(mua_solution_csv, "mua", totals)
+    _augment_solution_csv(routine_solution_csv, "routine", totals, labels)
+    _augment_solution_csv(mua_solution_csv, "mua", totals, labels)
     return destination

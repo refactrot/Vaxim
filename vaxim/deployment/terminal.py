@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import re
@@ -41,6 +42,7 @@ HELP = """Commands:
   /show candidates | /select <candidate-id> inspect/select a plan
   /population <request.json> | /mobility <request.json> | /triangle <request.json>
   /route <request.json> | /train-behavior <request.json>
+  /link-abm <behavior-model.json>            register a proxy model and create an uptake request
   /simulate-uptake <request.json>          queue explicit background work
   /help | /exit
 
@@ -81,6 +83,32 @@ class MasterTerminal:
         if active is not None:
             return self._job_update(active)
         results = self.master.dispatch(message, scenario)
+        if self._natural_abm_setup_requested(message):
+            try:
+                model_path = self._find_behavior_model(scenario)
+                if model_path is None:
+                    raise FileNotFoundError(
+                        "No saved Bayesian proxy model was found. Train one first with the synthetic population."
+                    )
+                uptake_request = self.operations.link_abm(scenario, model_path)
+                payload = json.loads(Path(uptake_request).read_text(encoding="utf-8"))
+                job = self.operations.queue_uptake(scenario, UptakeRequest.model_validate(payload))
+            except Exception as exc:
+                results.append(AgentResult(summary="The ABM uptake simulation was not queued.", blockers=[str(exc)]))
+            else:
+                response = (
+                    f"Linked the saved Bayesian proxy to {scenario.selected_candidate_id} and started the site-level "
+                    f"uptake simulation ({job.id}). I’ll use its site arrivals, vaccinations, capacity shortfalls, "
+                    "travel distances, and demographic/tract results to answer your questions when it finishes."
+                )
+                scenario.append_history("master", response)
+                self.store.save(scenario)
+                return response
+        site_answer = self._abm_site_answer(message, scenario)
+        if site_answer is not None:
+            scenario.append_history("master", site_answer)
+            self.store.save(scenario)
+            return site_answer
         selected_triangle = self._routing_triangle_selection(message, scenario)
         if selected_triangle is not None:
             try:
@@ -195,6 +223,119 @@ class MasterTerminal:
             return None
         count = int(match.group(1))
         return count if count >= 1 else None
+
+    @staticmethod
+    def _natural_abm_setup_requested(message: str) -> bool:
+        """Recognize a request to let the agent connect and run the site ABM."""
+        text = message.casefold()
+        has_abm_scope = bool(re.search(r"\b(?:abm|uptake simulation|site simulation|site questions)\b", text))
+        has_action = bool(re.search(r"\b(?:link|connect|run|start|simulate|analy[sz]e)\b", text))
+        return has_abm_scope and has_action
+
+    @staticmethod
+    def _find_behavior_model(scenario: Scenario) -> Path | None:
+        """Prefer a scenario-linked model, then the locally trained proxy artifact."""
+        for artifact in reversed(list(scenario.artifacts.values())):
+            model = artifact.paths.get("model") if artifact.kind == "vaccination_behavior_model" else None
+            if model and Path(model).is_file():
+                return Path(model)
+        trained = sorted(Path("training/artifacts").glob("*/vaccination_behavior_model.json"),
+                         key=lambda path: path.stat().st_mtime, reverse=True)
+        return trained[0] if trained else None
+
+    @staticmethod
+    def _abm_site_answer(message: str, scenario: Scenario) -> str | None:
+        """Answer ordinary site questions from the latest completed ABM output."""
+        if not re.search(r"\b(?:site|uptake|arrival|capacity|vaccinat|unmet|tract|demographic)\b", message, re.I):
+            return None
+        summary_path = next((artifact.paths.get("summary") for artifact in reversed(list(scenario.artifacts.values()))
+                             if artifact.kind == "uptake_simulation" and artifact.paths.get("summary")), None)
+        if not summary_path or not Path(summary_path).is_file():
+            return None
+        try:
+            summary = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+            metrics, arrivals = summary["metrics"], summary.get("site_arrivals", {})
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        vaccinated = float(metrics.get("vaccinated", {}).get("mean", 0))
+        unmet = float(metrics.get("unmet_capacity", {}).get("mean", 0))
+        no_visit = float(metrics.get("no_visit", {}).get("mean", 0))
+        ranked = sorted(arrivals.items(), key=lambda item: (-float(item[1].get("vaccinated", 0)), item[0]))
+        labels = {str(item.get("outlet_id")): str(item.get("label") or "").strip()
+                  for item in summary.get("outlets", []) if isinstance(item, dict)}
+        labels = {site: (labels.get(site) or MasterTerminal._site_label(site, scenario)) for site, _ in ranked}
+        question = message.casefold()
+        if re.search(r"\b(?:unmet|capacity|bottleneck|full)\b", question):
+            if unmet <= 0:
+                return (
+                    f"For {scenario.selected_candidate_id or 'the selected plan'}, the synthetic scenario shows no "
+                    "network-level capacity shortfall. No site is identified as a capacity bottleneck in this run. "
+                    "This is a relative synthetic finding, not an operational guarantee."
+                )
+            utilization = summary.get("site_capacity", {})
+            ranked_utilization = sorted(utilization.items(), key=lambda item: (-float(item[1].get("utilization", 0)), item[0]))
+            if ranked_utilization:
+                leading = labels.get(ranked_utilization[0][0], MasterTerminal._site_label(ranked_utilization[0][0], scenario))
+                return (
+                    f"The synthetic scenario shows network-level capacity pressure. {leading} has the highest relative "
+                    "capacity utilization and is the first site to review. Unmet visits are modeled at network level, "
+                    "so they are not attributed to a single site."
+                )
+            return (
+                "The synthetic scenario shows network-level capacity pressure, but this legacy result lacks the "
+                "per-site utilization detail needed to rank bottlenecks. Rerun the ABM to generate it."
+            )
+        if re.search(r"\b(?:tract|demographic|age|race|ethnicity)\b", question):
+            groups = summary.get("vaccinations_by_demographic", {})
+            field = next((name for name in ("tract_geoid", "age_group", "race_ethnicity") if name.replace("_", " ") in question or name.split("_")[0] in question), "tract_geoid")
+            values = groups.get(field, {})
+            if not values:
+                return "This simulation did not produce the requested demographic breakdown."
+            leading = max(values, key=values.get)
+            group_label = "an unnamed census tract" if field == "tract_geoid" else leading
+            return (
+                f"In this synthetic scenario, {group_label} has the highest relative modeled uptake for the requested "
+                f"{field.replace('_', ' ')} grouping. Treat this as a directional access pattern, not a population estimate."
+            )
+        if not re.search(r"\b(?:site|uptake|arrival|vaccinat|most|highest|lowest)\b", question):
+            return (
+                "I can compare relative site uptake, capacity pressure, and tract or demographic patterns from the "
+                "synthetic ABM. Ask, for example, which site has the highest relative uptake or whether capacity is constrained."
+            )
+        if not ranked:
+            site_pattern = "The simulation recorded no site arrivals."
+        elif len(ranked) == 1:
+            site_pattern = f"{ranked[0][0]} is the only modeled site with uptake."
+        else:
+            leading = labels[ranked[0][0]]
+            trailing = labels[ranked[-1][0]]
+            middle = ", ".join(labels[site] for site, _ in ranked[1:-1])
+            site_pattern = f"{leading} has the highest relative simulated uptake, while {trailing} has the lowest."
+            if middle:
+                site_pattern += f" {middle} fall between those endpoints."
+        capacity_pattern = "The scenario shows capacity pressure somewhere in the network." if unmet > 0 else "The configured capacity appears sufficient in this scenario."
+        attendance_pattern = "Non-attendance is the larger modeled constraint than completed uptake." if no_visit > vaccinated else "Completed uptake is at least as prominent as modeled non-attendance."
+        return (
+            f"Synthetic ABM trend for {scenario.selected_candidate_id or 'the selected plan'}: {site_pattern} "
+            f"{capacity_pattern} {attendance_pattern} These are relative synthetic patterns, not observed uptake forecasts."
+        )
+
+    @staticmethod
+    def _site_label(site_id: str, scenario: Scenario) -> str:
+        """Resolve an internal OSM identifier to a stable user-facing site label."""
+        county, state = scenario.request.city, scenario.request.state
+        if county and state:
+            key = f"{county}_{state}".replace(" ", "_")
+            parking = Path("data") / "web" / "osm" / f"{key}_parking_locations.csv"
+            if parking.is_file():
+                with parking.open(newline="", encoding="utf-8-sig") as handle:
+                    rows = {row.get("source_id", ""): row for row in csv.DictReader(handle)}
+                row = rows.get(site_id)
+                if row:
+                    label = (row.get("name") or row.get("operator") or "").strip()
+                    if label:
+                        return label
+        return "Unnamed MUA parking site"
 
     @staticmethod
     def _planning_request_for(message: str, scenario: Scenario) -> TriangleRequest | None:
@@ -437,6 +578,18 @@ class MasterTerminal:
             candidate = scenario.select_candidate(remainder)
             self.store.save(scenario)
             return f"Selected candidate: {candidate.id}. No routing or simulation was started."
+        if command == "/link-abm":
+            if not remainder:
+                return "Usage: /link-abm <behavior-model.json>"
+            try:
+                request_path = self.operations.link_abm(scenario, remainder.strip('"'))
+            except Exception as exc:
+                return f"Cannot link ABM: {type(exc).__name__}: {exc}"
+            self.store.save(scenario)
+            return (
+                f"Linked the Bayesian proxy to {scenario.selected_candidate_id} and wrote {request_path}. "
+                "Review each outlet's daily_capacity/open_days, then run /simulate-uptake with that file."
+            )
         if command in {"/population", "/mobility", "/triangle", "/route", "/train-behavior", "/simulate-uptake"}:
             if not remainder:
                 return f"Usage: {command} <request.json>"
