@@ -30,7 +30,7 @@ from vaxim.deployment.workflow_models import WorkflowRun
 def build_default_services() -> DeploymentServices:
     """Build the development service set used by the terminal chatbot."""
     load_dotenv()
-    text_model = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.6-flash")
+    text_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
     search_model = os.getenv("GEMINI_SEARCH_MODEL", "gemini-2.5-flash")
     data_dir = os.getenv("VAXIM_DATA_DIR", "data")
     return DeploymentServices(
@@ -68,7 +68,7 @@ def _print_turn(run: WorkflowRun, reply: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Vaxim's tool-calling vaccination-deployment chatbot")
-    parser.add_argument("-m", "--model", default=os.getenv("VAXIM_AGENT_MODEL", "gemini-3.1-flash-lite"))
+    parser.add_argument("-m", "--model", default=os.getenv("VAXIM_AGENT_MODEL", "openai/gpt-oss-120b"))
     parser.add_argument("-1", "--once", metavar="MESSAGE", help="send one message and exit")
     parser.add_argument("--resume", metavar="RUN_ID", help="continue a previously saved run")
     parser.add_argument("--runs-dir", default=os.getenv("VAXIM_RUNS_DIR", ".vaxim/runs"))

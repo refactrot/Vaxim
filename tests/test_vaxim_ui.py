@@ -285,4 +285,6 @@ def test_frontend_contains_requested_interaction_and_visual_contracts() -> None:
     assert "/api/scenarios/delete" in script
     assert "scenario-delete" in styles
     assert "indeterminate-progress" in styles
+    assert "waiting-cursor" in page
+    assert "waitingCursor.hidden = true" in script
     assert "next.live_event" in script

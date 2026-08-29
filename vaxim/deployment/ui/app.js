@@ -13,7 +13,6 @@ const composerState = document.querySelector('#composer-state');
 const cancelButton = document.querySelector('#cancel-button');
 const notices = document.querySelector('#notices');
 const liveWork = document.querySelector('#live-work');
-const activeStatus = document.querySelector('#active-status');
 const progressCard = document.querySelector('#progress-card');
 const progressLabel = document.querySelector('#progress-label');
 const progressPercent = document.querySelector('#progress-percent');
@@ -151,7 +150,6 @@ function setBusy(value) {
   liveWork.hidden = !value;
   waitingCursor.hidden = !value;
   if (!value) {
-    activeStatus.hidden = true;
     progressCard.hidden = true;
   }
 }
@@ -159,10 +157,9 @@ function setBusy(value) {
 function showStatus(label) {
   if (!label) return;
   liveWork.hidden = false;
-  waitingCursor.hidden = false;
-  activeStatus.textContent = label;
-  activeStatus.hidden = false;
+  waitingCursor.hidden = true;
   progressCard.hidden = false;
+  progressCard.classList.add('in-progress');
   progressLabel.textContent = label;
   progressPercent.textContent = 'In progress';
   progressFill.classList.add('indeterminate');
@@ -172,9 +169,9 @@ function showStatus(label) {
 
 function showProgress(label, percent) {
   liveWork.hidden = false;
-  waitingCursor.hidden = false;
-  activeStatus.hidden = true;
+  waitingCursor.hidden = true;
   progressCard.hidden = false;
+  progressCard.classList.remove('in-progress');
   progressLabel.textContent = label;
   progressPercent.textContent = `${percent}%`;
   progressFill.classList.remove('indeterminate');

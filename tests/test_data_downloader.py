@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 import sys
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vaxim.preprocessing.data_downloader import DatasetDownloader, DownloadError
@@ -13,6 +14,33 @@ from vaxim.progress import reporting_to
 
 
 class RoadEdgeDownloadTests(unittest.TestCase):
+    def test_overpass_uses_independent_mirror_after_primary_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            downloader = DatasetDownloader(temporary)
+            calls: list[str] = []
+
+            def request(endpoint: str, **_kwargs):
+                calls.append(endpoint)
+                if endpoint == downloader.OVERPASS_URLS[0]:
+                    raise DownloadError("primary overloaded")
+                return {"elements": []}
+
+            downloader._request_json = request  # type: ignore[method-assign]
+            self.assertEqual(downloader._request_overpass_json("node(1);out;"), {"elements": []})
+
+        self.assertEqual(calls, list(DatasetDownloader.OVERPASS_URLS[:2]))
+
+    def test_rate_limited_request_waits_before_retrying(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            downloader = DatasetDownloader(temporary, retries=2)
+            rate_limited = HTTPError("https://example.test", 429, "Too Many Requests", None, None)
+            with patch("vaxim.preprocessing.data_downloader.urlopen", side_effect=[rate_limited, URLError("offline")]), \
+                 patch("vaxim.preprocessing.data_downloader.time.sleep") as sleep:
+                with self.assertRaises(DownloadError):
+                    downloader._request_json("https://example.test")
+
+        sleep.assert_called_once_with(DatasetDownloader.OVERPASS_RATE_LIMIT_COOLDOWN_SECONDS)
+
     def test_mobility_catalog_repair_reuses_activity_download_without_nhts(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             downloader = DatasetDownloader(temporary)

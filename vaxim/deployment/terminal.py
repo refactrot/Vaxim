@@ -61,9 +61,8 @@ class MasterTerminal:
         open_visualizations: bool = True,
         job_event_sink=None,
     ) -> None:
-        # GeminiLLM itself attempts Gemini first and uses Groq on failure.  It
-        # is constructed even when only GROQ_API_KEY is configured; dispatch
-        # then falls back to the deterministic parser if neither provider works.
+        # Groq handles normal requests; Gemini is only invoked if Groq fails.
+        # Dispatch falls back to the deterministic parser if both are unavailable.
         llm = GeminiLLM() if use_llm else None
         self.store, self.master = store, master or MasterAgent(llm=llm)
         self.jobs = ManagedJobRunner(store, event_sink=job_event_sink)

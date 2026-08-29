@@ -43,9 +43,14 @@ class DatasetDownloader:
     OVERPASS_URL = "https://overpass-api.de/api/interpreter"
     OVERPASS_URLS = (
         "https://overpass-api.de/api/interpreter",
+        # An independent global instance.  Keeping this ahead of the
+        # private.coffee mirror makes a transient failure at either service
+        # less likely to stop a county-level candidate run.
+        "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
         # The former overpass.kumi.systems service is now operated at this URL.
         "https://overpass.private.coffee/api/interpreter",
     )
+    OVERPASS_RATE_LIMIT_COOLDOWN_SECONDS = 30
     NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
     NPPES_URL = "https://npiregistry.cms.hhs.gov/api/"
     HRSA_MUA_PERIMETER_URL = (
@@ -2021,7 +2026,14 @@ class DatasetDownloader:
             except (HTTPError, URLError, OSError, json.JSONDecodeError) as exc:
                 last_error = exc
                 if attempt < self.retries:
-                    time.sleep(min(2 ** (attempt - 1), 4))
+                    # The primary public Overpass instance explicitly asks
+                    # clients that receive HTTP 429 to wait 30 seconds.  A
+                    # short exponential retry immediately repeats a rejected
+                    # query, consumes all retries, and can extend the block.
+                    delay = min(2 ** (attempt - 1), 4)
+                    if isinstance(exc, HTTPError) and exc.code == 429:
+                        delay = self.OVERPASS_RATE_LIMIT_COOLDOWN_SECONDS
+                    time.sleep(delay)
         raise DownloadError(
             f"Failed to download {self._redact_url(url)} after "
             f"{self.retries} attempts: {last_error}"
