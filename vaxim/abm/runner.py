@@ -12,6 +12,8 @@ from pathlib import Path
 import yaml
 import numpy as np
 
+from vaxim.progress import report_progress
+
 from .model import Agent, Building, Leg, NeedScheduler, _haversine_km, _role, assign_candidates, write_legs, write_trip_chains
 from .sampling import representative_agent_ids
 
@@ -21,6 +23,8 @@ DEFAULT_CONFIG = Path(__file__).with_name("config") / "need_mobility.yaml"
 def _progress(label: str, current: int, total: int) -> None:
     """Render a compact terminal progress bar without an extra dependency."""
     total = max(1, total)
+    if report_progress(label, current, total):
+        return
     if current != total and current % max(1, total // 100) != 0:
         return
     width, fraction = 28, min(1.0, current / total)

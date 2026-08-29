@@ -52,14 +52,22 @@ specialists for that request, but never selects a plan or starts unrelated work.
 
 
 class MasterTerminal:
-    def __init__(self, store: ScenarioStore, master: MasterAgent | None = None, *, use_llm: bool = True) -> None:
+    def __init__(
+        self,
+        store: ScenarioStore,
+        master: MasterAgent | None = None,
+        *,
+        use_llm: bool = True,
+        open_visualizations: bool = True,
+        job_event_sink=None,
+    ) -> None:
         # GeminiLLM itself attempts Gemini first and uses Groq on failure.  It
         # is constructed even when only GROQ_API_KEY is configured; dispatch
         # then falls back to the deterministic parser if neither provider works.
         llm = GeminiLLM() if use_llm else None
         self.store, self.master = store, master or MasterAgent(llm=llm)
-        self.jobs = ManagedJobRunner(store)
-        self.operations = MasterOperations(self.jobs)
+        self.jobs = ManagedJobRunner(store, event_sink=job_event_sink)
+        self.operations = MasterOperations(self.jobs, open_visualizations=open_visualizations)
         self.scenario: Scenario | None = None
 
     def _require_scenario(self) -> Scenario:
@@ -82,7 +90,19 @@ class MasterTerminal:
         active = self._active_job(scenario)
         if active is not None:
             return self._job_update(active)
-        results = self.master.dispatch(message, scenario)
+        # One schema-constrained model call owns intent extraction.  The
+        # later master response is a separate natural-language model call.
+        intent = self.master.extract_turn_intent(message, scenario)
+        results = self.master.dispatch(message, scenario, intent=intent)
+        # A completed ABM takes precedence over the shorthand "rank site
+        # popularity" request.  Before a run, that wording starts the ABM;
+        # afterwards it must answer from the saved artifact rather than queue
+        # an identical second run.
+        site_answer = self._abm_site_answer(message, scenario)
+        if site_answer is not None:
+            scenario.append_history("master", site_answer)
+            self.store.save(scenario)
+            return site_answer
         if self._natural_abm_setup_requested(message):
             try:
                 model_path = self._find_behavior_model(scenario)
@@ -104,16 +124,18 @@ class MasterTerminal:
                 scenario.append_history("master", response)
                 self.store.save(scenario)
                 return response
-        site_answer = self._abm_site_answer(message, scenario)
-        if site_answer is not None:
-            scenario.append_history("master", site_answer)
+        unavailable_abm_answer = self._abm_result_unavailable_answer(message, scenario)
+        if unavailable_abm_answer is not None:
+            # Site-uptake questions must never fall through to the conversational
+            # model without an ABM artifact.  A placement-profile identifier is
+            # not a provider/site utilization observation.
+            scenario.append_history("master", unavailable_abm_answer)
             self.store.save(scenario)
-            return site_answer
-        selected_triangle = self._routing_triangle_selection(message, scenario)
+            return unavailable_abm_answer
+        selected_triangle, requested_vans = self._resolved_routing_request(message, scenario, intent)
         if selected_triangle is not None:
             try:
                 scenario.select_candidate(selected_triangle)
-                requested_vans = self._requested_route_van_count(message)
                 if requested_vans is None:
                     self.operations.queue_default_route(scenario)
                 else:
@@ -121,17 +143,22 @@ class MasterTerminal:
             except Exception as exc:
                 results.append(AgentResult(summary="The routing plan was not queued.", blockers=[str(exc)]))
             else:
-                response = (
+                results.append(AgentResult(summary=(
                     f"Selected {selected_triangle} and started its routing plan with "
                     f"{requested_vans if requested_vans is not None else 'the profile-default'} vans and the default healthcare depots. "
                     "Vaxim will calculate road routes, create the schedule, and open the interactive route map when it finishes."
-                )
-                scenario.append_history("master", response)
+                )))
+                response = self.master.respond(message, scenario, results)
                 self.store.save(scenario)
                 return response
         van_count = self.master.record_mobile_van_count(message, scenario)
         planning_request = self._planning_request_for(message, scenario)
-        if van_count is not None and planning_request is None and any(artifact.kind == "synthetic_population" for artifact in scenario.artifacts.values()):
+        if (
+            van_count is not None
+            and planning_request is None
+            and not scenario.candidates
+            and any(artifact.kind == "synthetic_population" for artifact in scenario.artifacts.values())
+        ):
             response = self.master.plan_setup_followup(scenario, van_count)
             self.store.save(scenario)
             return response
@@ -172,7 +199,13 @@ class MasterTerminal:
         # A completed or failed population job is historical state, not a
         # lock.  A new, explicit request from the user is a new run.  The
         # active-job check above remains the concurrency guard.
-        if self._population_build_requested(message, scenario) or self._has_new_valid_location(results, scenario):
+        if (
+            self._population_build_requested(message, scenario)
+            or (
+                self._has_new_valid_location(results, scenario)
+                and not self._has_usable_population(scenario)
+            )
+        ):
             try:
                 job = self.operations.queue_data_preparation(
                     scenario, county=scenario.request.city or "", state=scenario.request.state or ""
@@ -213,24 +246,61 @@ class MasterTerminal:
             return scenario.selected_candidate_id
         return None
 
+    @classmethod
+    def _resolved_routing_request(cls, message: str, scenario: Scenario, intent) -> tuple[str | None, int | None]:
+        """Resolve an explicit routing request before generic fleet setup.
+
+        Structured extraction is authoritative.  The lexical check is a narrow
+        recovery guard for an omitted model action flag: it requires an actual
+        routing verb and can only reuse an already selected candidate or a
+        candidate explicitly named in the message.  It cannot select a plan.
+        """
+
+        explicit_route = bool(re.search(r"\b(?:route|routing|reroute|schedule)\b", message, re.I))
+        routing_requested = bool(intent.routing_requested or explicit_route)
+        if not routing_requested:
+            # Legacy confirmation language is only needed offline, when no
+            # structured model successfully parsed the turn.
+            candidate_id = cls._routing_triangle_selection(message, scenario) if not intent.model_parsed else None
+            return candidate_id, cls._requested_route_van_count(message) if candidate_id else None
+        candidate_id = intent.route_candidate_id if intent.route_candidate_id in scenario.candidates else None
+        if candidate_id is None:
+            candidate_id = cls._routing_triangle_selection(message, scenario)
+        if candidate_id is None and scenario.selected_candidate_id in scenario.candidates:
+            candidate_id = scenario.selected_candidate_id
+        if candidate_id is None:
+            return None, None
+        return candidate_id, intent.route_van_count or cls._requested_route_van_count(message)
+
     @staticmethod
     def _requested_route_van_count(message: str) -> int | None:
         """Extract an explicit fleet override for a routing request only."""
         if not re.search(r"\b(?:route|routing|schedule|vans?)\b", message, re.I):
             return None
-        match = re.search(r"\b(?:using|with|for)\s+(\d{1,2})\s*(?:mobile\s+)?vans?\b", message, re.I)
+        match = re.search(r"\b(?:using|with|for|my)\s+(\d{1,2})\s*(?:mobile\s+)?vans?\b", message, re.I)
         if match is None:
-            return None
+            words = {
+                "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+                "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+            }
+            word_match = re.search(r"\b(?:using|with|for|my)\s+(one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:mobile\s+)?vans?\b", message, re.I)
+            return words.get(word_match.group(1).casefold()) if word_match else None
         count = int(match.group(1))
         return count if count >= 1 else None
 
     @staticmethod
     def _natural_abm_setup_requested(message: str) -> bool:
-        """Recognize a request to let the agent connect and run the site ABM."""
+        """Recognize all ordinary ways a user asks to run the site ABM."""
         text = message.casefold()
-        has_abm_scope = bool(re.search(r"\b(?:abm|uptake simulation|site simulation|site questions)\b", text))
-        has_action = bool(re.search(r"\b(?:link|connect|run|start|simulate|analy[sz]e)\b", text))
-        return has_abm_scope and has_action
+        explicit_run = bool(re.search(
+            r"\b(?:link|connect|run|start|simulate)\s+(?:the\s+)?(?:abm|simulation|uptake|site\s+simulation)\b",
+            text,
+        ))
+        popularity_ranking = bool(re.search(
+            r"\b(?:rank|compare)\b.{0,60}\b(?:popularity|uptake|attendance)\b.{0,60}\bsites?\b",
+            text,
+        ))
+        return explicit_run or popularity_ranking
 
     @staticmethod
     def _find_behavior_model(scenario: Scenario) -> Path | None:
@@ -248,8 +318,15 @@ class MasterTerminal:
         """Answer ordinary site questions from the latest completed ABM output."""
         if not re.search(r"\b(?:site|uptake|arrival|capacity|vaccinat|unmet|tract|demographic)\b", message, re.I):
             return None
-        summary_path = next((artifact.paths.get("summary") for artifact in reversed(list(scenario.artifacts.values()))
-                             if artifact.kind == "uptake_simulation" and artifact.paths.get("summary")), None)
+        # The standalone simulator calls this file ``summary``; the integrated
+        # nine-seed workflow records it as ``uptake_summary``.  Both are valid
+        # completed uptake artifacts.
+        summary_path = next((
+            artifact.paths.get("summary") or artifact.paths.get("uptake_summary")
+            for artifact in reversed(list(scenario.artifacts.values()))
+            if artifact.kind == "uptake_simulation"
+            and (artifact.paths.get("summary") or artifact.paths.get("uptake_summary"))
+        ), None)
         if not summary_path or not Path(summary_path).is_file():
             return None
         try:
@@ -261,9 +338,15 @@ class MasterTerminal:
         unmet = float(metrics.get("unmet_capacity", {}).get("mean", 0))
         no_visit = float(metrics.get("no_visit", {}).get("mean", 0))
         ranked = sorted(arrivals.items(), key=lambda item: (-float(item[1].get("vaccinated", 0)), item[0]))
-        labels = {str(item.get("outlet_id")): str(item.get("label") or "").strip()
-                  for item in summary.get("outlets", []) if isinstance(item, dict)}
-        labels = {site: (labels.get(site) or MasterTerminal._site_label(site, scenario)) for site, _ in ranked}
+        selected = scenario.candidates.get(scenario.selected_candidate_id or "")
+        location_ids = {
+            site_id: index for index, site_id in enumerate(sorted(selected.site_ids), start=1)
+        } if selected else {}
+        labels = {
+            site: f"Location {location_ids[site]}" if site in location_ids
+            else MasterTerminal._site_label(site, scenario)
+            for site, _ in ranked
+        }
         question = message.casefold()
         if re.search(r"\b(?:unmet|capacity|bottleneck|full)\b", question):
             if unmet <= 0:
@@ -305,7 +388,7 @@ class MasterTerminal:
         if not ranked:
             site_pattern = "The simulation recorded no site arrivals."
         elif len(ranked) == 1:
-            site_pattern = f"{ranked[0][0]} is the only modeled site with uptake."
+            site_pattern = f"{labels[ranked[0][0]]} is the only modeled site with uptake."
         else:
             leading = labels[ranked[0][0]]
             trailing = labels[ranked[-1][0]]
@@ -315,9 +398,46 @@ class MasterTerminal:
                 site_pattern += f" {middle} fall between those endpoints."
         capacity_pattern = "The scenario shows capacity pressure somewhere in the network." if unmet > 0 else "The configured capacity appears sufficient in this scenario."
         attendance_pattern = "Non-attendance is the larger modeled constraint than completed uptake." if no_visit > vaccinated else "Completed uptake is at least as prominent as modeled non-attendance."
+        if re.search(r"\b(?:rank|ranking|popularity|compare)\b", question) and ranked:
+            ranking = "; ".join(f"{index}. {labels[site]}" for index, (site, _) in enumerate(ranked, start=1))
+            return (
+                f"Synthetic site-popularity ranking for {scenario.selected_candidate_id or 'the selected plan'}: "
+                f"{ranking}. {capacity_pattern} {attendance_pattern} This ordering is a relative simulated "
+                "pattern, not observed utilization or an uptake forecast."
+            )
         return (
             f"Synthetic ABM trend for {scenario.selected_candidate_id or 'the selected plan'}: {site_pattern} "
             f"{capacity_pattern} {attendance_pattern} These are relative synthetic patterns, not observed uptake forecasts."
+        )
+
+    @staticmethod
+    def _abm_result_unavailable_answer(message: str, scenario: Scenario) -> str | None:
+        """Refuse unsupported site-uptake claims before they reach the LLM."""
+
+        asks_for_uptake_result = bool(re.search(
+            r"\b(?:uptake|popularity|arrival|attendance|capacity|unmet)\b", message, re.I,
+        ))
+        asks_for_site_comparison = bool(re.search(r"\bsites?\b", message, re.I)) and bool(re.search(
+            r"\b(?:rank|compare|most|highest|lowest)\b", message, re.I,
+        ))
+        if not (asks_for_uptake_result or asks_for_site_comparison):
+            return None
+        has_summary = any(
+            artifact.kind == "uptake_simulation"
+            and (summary := artifact.paths.get("summary") or artifact.paths.get("uptake_summary"))
+            and Path(summary).is_file()
+            for artifact in scenario.artifacts.values()
+        )
+        if has_summary:
+            return None
+        candidate = scenario.selected_candidate_id
+        scope = f" for {candidate}" if candidate else ""
+        return (
+            f"There is no completed site-level uptake simulation{scope}, so I cannot report or rank site popularity. "
+            "I have not pulled live county vaccination figures or observed provider/site uptake data. "
+            "A label such as triangle_01 is a placement profile, not a clinic-utilization record. "
+            "To compare sites, select a plan, link the synthetic behavior proxy, review its capacities, and explicitly run "
+            "/simulate-uptake; the resulting ranking will be labeled synthetic and relative."
         )
 
     @staticmethod
@@ -465,6 +585,21 @@ class MasterTerminal:
                 if artifact and artifact.kind == "study_validation" and artifact.summary.get("location", {}).get("valid") is True:
                     return True
         return False
+
+    @staticmethod
+    def _has_usable_population(scenario: Scenario) -> bool:
+        """Whether scenario state already has the population needed downstream.
+
+        A later turn can re-validate the same county while adding an outbreak.
+        That refresh must not be treated as authorization to replace an already
+        prepared population; only an explicit population request may do that.
+        """
+        return any(
+            artifact.kind == "synthetic_population"
+            and (population_csv := artifact.paths.get("csv"))
+            and Path(population_csv).is_file()
+            for artifact in scenario.artifacts.values()
+        )
 
     @staticmethod
     def _active_job(scenario: Scenario):

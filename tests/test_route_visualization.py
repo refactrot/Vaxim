@@ -9,6 +9,8 @@ import types
 import unittest
 from pathlib import Path
 
+from vaxim.progress import reporting_to
+
 
 def _load_visualizations_module():
     # Route-map generation does not use Matplotlib; provide a tiny stand-in so
@@ -27,7 +29,7 @@ def _load_visualizations_module():
 
 
 class RouteVisualizationTests(unittest.TestCase):
-    def test_writes_numbered_a_star_route_map(self) -> None:
+    def test_writes_location_id_a_star_route_map(self) -> None:
         visualizations = _load_visualizations_module()
         fields = ("from_node_id", "to_node_id", "from_latitude", "from_longitude", "to_latitude", "to_longitude", "length_meters")
         edges = (
@@ -47,14 +49,22 @@ class RouteVisualizationTests(unittest.TestCase):
                 writer = csv.DictWriter(handle, fieldnames=fields); writer.writeheader(); writer.writerows(edges)
             health_csv.write_text("source_id,latitude,longitude,name\nd,0,0,Depot D\ne,0,2,Depot E\n", encoding="utf-8")
             schedule_json.write_text(json.dumps(schedule), encoding="utf-8")
-            visualizations.generate_vaccination_route_map(schedule_json, edge_csv, health_csv, output_path=output)
+            progress_events = []
+            with reporting_to(lambda label, current, total: progress_events.append((label, current, total))):
+                visualizations.generate_vaccination_route_map(schedule_json, edge_csv, health_csv, output_path=output)
             page = output.read_text(encoding="utf-8")
+        self.assertEqual(progress_events[0], ("Routes", 0, 2))
+        self.assertEqual(progress_events[-1], ("Routes", 2, 2))
         self.assertIn('"van_id":"van-1"', page)
         self.assertIn("L.polyline(route.segments", page)
         self.assertIn("[[0.0,0.0],[0.0,2.0]]", page)  # d -> e inter-trip repositioning leg
         self.assertIn('"kind":"depot_start"', page)
         self.assertIn('"kind":"depot_return"', page)
+        self.assertIn('"number":0', page)
+        self.assertIn('"number":1', page)
         self.assertIn('id="animation-mode"', page)
+        self.assertIn('.mode-toggle{display:none!important}', page)
+        self.assertIn("get('embed')==='workspace')modeToggle.hidden=true", page)
         self.assertIn('id="timeline"', page)
         self.assertIn('value="480" aria-label="Scrubbable campaign timeline"', page)
         self.assertIn('id="previous-day"', page)

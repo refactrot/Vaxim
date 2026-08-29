@@ -7,7 +7,9 @@ machines that have not yet configured the optional WHO ICD credentials.
 from __future__ import annotations
 
 import os
+import re
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -45,6 +47,30 @@ def _us_place_exists(place: str, state: str) -> bool:
         and state_name.casefold() in item.get("display_name", "").casefold()
         for item in response.json()
     )
+
+
+def _cached_county_exists(place: str, state: str) -> bool:
+    """Return whether the local Vaxim cache already identifies this county.
+
+    Nominatim is the primary authority, but a network outage must not turn a
+    county whose Census/OSM inputs are already present into an invalid place.
+    The cache names are produced from an explicit county/state request, so they
+    are sufficient local evidence for this narrowly scoped offline fallback.
+    """
+
+    if not re.fullmatch(r"[A-Za-z][A-Za-z .'-]*County", place.strip(), re.I):
+        return False
+    if state.upper() not in STATE_NAMES:
+        return False
+    county_key = re.sub(r"[^a-z0-9]+", "_", place.casefold()).strip("_")
+    state_key = state.upper()
+    data_root = Path(__file__).resolve().parents[2] / "data"
+    patterns = (
+        f"{county_key}_{state_key}_tracts.geojson",
+        f"{county_key}_{state_key}_boundary.json",
+        f"{county_key}_{state_key}_synthetic_population.csv",
+    )
+    return any(any(data_root.rglob(pattern)) for pattern in patterns)
 
 
 class VaccineEligibilityChecker:
@@ -119,7 +145,11 @@ class VaccineEligibilityChecker:
         try:
             return _us_place_exists(city, state)
         except requests.RequestException:
-            pass
+            # County records are not represented by uszipcode's city search.
+            # Use Vaxim's existing Census/OSM-derived inputs before trying that
+            # city-only fallback.
+            if re.fullmatch(r"[A-Za-z][A-Za-z .'-]*County", city.strip(), re.I):
+                return _cached_county_exists(city, state)
         # The existing ZIP-code database remains a last local fallback for
         # installations without network access.
         try:

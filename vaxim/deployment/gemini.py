@@ -8,10 +8,12 @@ import logging
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Protocol, TypeVar
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Callable, Protocol, TypeVar
 
 from dotenv import load_dotenv
 from pydantic import BaseModel
@@ -271,16 +273,90 @@ def web_search(query: str, n: int = 5, backend: str | None = None) -> tuple[str,
 class GeminiLLM:
     """Gemini adapter with automatic Groq/gpt fallback."""
 
-    def __init__(self, model: str = "gemini-3.6-flash") -> None:
+    def __init__(
+        self,
+        model: str = "gemini-3.6-flash",
+        *,
+        fallback_callback: Callable[[str], None] | None = None,
+    ) -> None:
         load_dotenv()
         self.model = model
+        self.fallback_callback = fallback_callback
         self._client = None
+        self._preferred_provider: str | None = None
+        self._provider_timing_complete = False
         try:
             from google import genai
             if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
                 self._client = genai.Client(http_options={"timeout": int(LLM_TIMEOUT_SECONDS * 1000)})
         except Exception as exc:  # Fallback is selected on the first request.
             log(f"Gemini client unavailable ({type(exc).__name__}); Groq fallback enabled")
+
+    def _fallback(self) -> None:
+        if self.fallback_callback is not None:
+            self.fallback_callback("Using backup AI model")
+
+    def _gemini_text(self, prompt: str, schema: type[Schema] | None = None) -> str:
+        if self._client is None:
+            raise RuntimeError("Gemini client is unavailable")
+        config = None
+        if schema is not None:
+            config = {
+                "response_mime_type": "application/json",
+                "response_json_schema": schema.model_json_schema(),
+            }
+        with _QuietGoogleAfcWarning():
+            response = self._client.models.generate_content(model=self.model, contents=prompt, config=config)
+        if not response.text:
+            raise RuntimeError("Gemini returned an empty response")
+        return response.text
+
+    def _select_fastest_provider(self) -> str:
+        """Benchmark configured providers once, concurrently, using a harmless probe."""
+
+        if self._provider_timing_complete:
+            return self._preferred_provider or "groq"
+        self._provider_timing_complete = True
+        gemini_ready = self._client is not None and bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+        groq_ready = bool(os.environ.get("GROQ_API_KEY"))
+        if not gemini_ready:
+            self._preferred_provider = "groq"
+            return self._preferred_provider
+        if not groq_ready:
+            self._preferred_provider = "gemini"
+            return self._preferred_provider
+
+        def timed(name: str, request: Callable[[], str]) -> tuple[str, float]:
+            started = time.perf_counter()
+            request()
+            return name, time.perf_counter() - started
+
+        timings: dict[str, float] = {}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(timed, "gemini", lambda: self._gemini_text("Reply exactly: OK")),
+                pool.submit(timed, "groq", lambda: self._groq_text("Reply exactly: OK")),
+            ]
+            for future in as_completed(futures):
+                try:
+                    name, elapsed = future.result()
+                    timings[name] = elapsed
+                except Exception as exc:
+                    log(f"{type(exc).__name__} while timing an AI provider")
+        if not timings:
+            raise RuntimeError("Neither Gemini nor Groq completed the AI timing probe")
+        self._preferred_provider = min(timings, key=timings.get)
+        if len(timings) == 2:
+            other = "groq" if self._preferred_provider == "gemini" else "gemini"
+            ratio = timings[other] / timings[self._preferred_provider]
+            message = (
+                f"Using faster AI model: {self._preferred_provider.title()} "
+                f"({timings[self._preferred_provider]:.2f}s vs {other.title()} {timings[other]:.2f}s; {ratio:.1f}x faster)"
+            )
+            log(message)
+            if self.fallback_callback is not None:
+                self.fallback_callback(message)
+        return self._preferred_provider
 
     def _groq_text(self, prompt: str, schema: type[Schema] | None = None) -> str:
         if schema is not None:
@@ -299,37 +375,26 @@ class GeminiLLM:
         return text
 
     def structured(self, prompt: str, schema: type[Schema]) -> Schema:
+        provider = self._select_fastest_provider()
         try:
-            if self._client is None:
-                raise RuntimeError("Gemini client is unavailable")
-            with _QuietGoogleAfcWarning():
-                response = self._client.models.generate_content(
-                    model=self.model,
-                    contents=prompt,
-                    config={
-                        "response_mime_type": "application/json",
-                        "response_json_schema": schema.model_json_schema(),
-                    },
-                )
-            if not response.text:
-                raise RuntimeError("Gemini returned an empty structured response")
-            return schema.model_validate_json(response.text)
+            text = self._gemini_text(prompt, schema) if provider == "gemini" else self._groq_text(prompt, schema)
+            return schema.model_validate_json(text)
         except Exception as exc:
-            log(f"Gemini structured request failed ({type(exc).__name__}); falling back to Groq")
-            return schema.model_validate_json(self._groq_text(prompt, schema))
+            fallback = "groq" if provider == "gemini" else "gemini"
+            log(f"{provider.title()} structured request failed ({type(exc).__name__}); trying {fallback.title()}")
+            self._fallback()
+            text = self._groq_text(prompt, schema) if fallback == "groq" else self._gemini_text(prompt, schema)
+            return schema.model_validate_json(text)
 
     def text(self, prompt: str) -> str:
+        provider = self._select_fastest_provider()
         try:
-            if self._client is None:
-                raise RuntimeError("Gemini client is unavailable")
-            with _QuietGoogleAfcWarning():
-                response = self._client.models.generate_content(model=self.model, contents=prompt)
-            if not response.text:
-                raise RuntimeError("Gemini returned an empty response")
-            return response.text
+            return self._gemini_text(prompt) if provider == "gemini" else self._groq_text(prompt)
         except Exception as exc:
-            log(f"Gemini text request failed ({type(exc).__name__}); falling back to Groq")
-            return self._groq_text(prompt)
+            fallback = "groq" if provider == "gemini" else "gemini"
+            log(f"{provider.title()} text request failed ({type(exc).__name__}); trying {fallback.title()}")
+            self._fallback()
+            return self._groq_text(prompt) if fallback == "groq" else self._gemini_text(prompt)
 
 
 def json_for_prompt(value: object) -> str:

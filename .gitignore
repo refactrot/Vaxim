@@ -10,6 +10,7 @@ tests/*
 !tests/test_data_downloader.py
 !tests/test_route_visualization.py
 !tests/test_picture_tint.py
+!tests/test_vaxim_ui.py
 .venv/
 .vaxim/
 output/

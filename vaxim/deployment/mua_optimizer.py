@@ -20,6 +20,8 @@ from vaxim.deployment.optimizer import (
 )
 from vaxim.preprocessing.data_downloader import DatasetDownloader
 
+from vaxim.progress import report_progress
+
 
 DEFAULT_HOME_CLUSTER_KM = 0.5
 DEFAULT_HEALTHCARE_SERVICE_KM = 5.0
@@ -49,6 +51,8 @@ class MuaPlacementInfeasibility(OptimizationError):
 def _print_progress(label: str, current: int, total: int, *, last: int = -1) -> int:
     """Render a compact progress bar and return the last displayed percentage."""
     percent = int(100 * current / total) if total else 100
+    if report_progress(label, current, total):
+        return percent
     if percent == last and current != total:
         return last
     width = 28

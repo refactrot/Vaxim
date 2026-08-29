@@ -30,6 +30,7 @@ from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
 from .data_downloader import DatasetDownloader
+from vaxim.progress import report_progress
 
 
 class PopulationGenerationError(RuntimeError):
@@ -417,6 +418,8 @@ class SyntheticPopulationGenerator:
         """Render an in-place progress bar and return the displayed percent."""
 
         percent = 100 if total == 0 else int(completed * 100 / total)
+        if report_progress(label, completed, total):
+            return percent
         if percent == last and completed < total:
             return last
         width = 30

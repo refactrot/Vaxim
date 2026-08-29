@@ -20,6 +20,8 @@ from typing import Callable, Iterable
 import numpy as np
 from scipy.optimize import minimize
 
+from vaxim.progress import report_progress
+
 
 SYNTHETIC_CAVEAT = (
     "Synthetic behavioral scenario: the source vaccination flag has no date or provider/site outcome; "
@@ -31,6 +33,8 @@ def _progress(label: str, current: int, total: int) -> None:
     """Render one compact in-place progress bar for longer uptake simulations."""
 
     total = max(1, total)
+    if report_progress(label, current, total):
+        return
     width, fraction = 28, min(1.0, current / total)
     filled = round(width * fraction)
     print(f"\r{label}: [{'#' * filled}{'-' * (width - filled)}] {current:,}/{total:,} ({fraction:.0%})", end="\n" if current >= total else "", flush=True)

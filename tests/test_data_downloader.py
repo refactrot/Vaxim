@@ -5,12 +5,28 @@ import tempfile
 import unittest
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vaxim.preprocessing.data_downloader import DatasetDownloader
+from vaxim.preprocessing.data_downloader import DatasetDownloader, DownloadError
 
 
 class RoadEdgeDownloadTests(unittest.TestCase):
+    def test_mobility_catalog_repair_reuses_activity_download_without_nhts(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            downloader = DatasetDownloader(temporary)
+            activity = Path(temporary) / "activity.osm.json"
+            activity.write_text('{"elements": []}', encoding="utf-8")
+            downloader.download_osm_activity_locations = lambda **_kwargs: activity  # type: ignore[method-assign]
+            with patch("vaxim.mobility.weekly_trip_assignment.build_poi_catalog") as build:
+                def write_catalog(_activity: Path, destination: Path) -> None:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_text("poi_id,category,longitude,latitude\n", encoding="utf-8")
+                build.side_effect = write_catalog
+                catalog = downloader.download_mobility_poi_catalog(county="Example County", state="WA")
+            self.assertTrue(catalog.is_file())
+            self.assertEqual(catalog.name, "Example_County_WA_pois.csv")
+
     def test_overture_housing_downloads_county_bounded_buildings_and_addresses(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             downloader = DatasetDownloader(temporary)
@@ -71,6 +87,22 @@ class RoadEdgeDownloadTests(unittest.TestCase):
                     county="Example County", state="WA"
                 ),
                 path,
+            )
+
+    def test_overture_housing_falls_back_to_osm_when_native_client_is_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            downloader = DatasetDownloader(temporary)
+            fallback = Path(temporary) / "fallback.osm.json"
+            downloader.download_overture_housing_locations = lambda **_kwargs: (_ for _ in ()).throw(  # type: ignore[method-assign]
+                DownloadError("PyArrow dataset extension was blocked")
+            )
+            downloader.download_osm_residential_buildings = lambda **_kwargs: fallback  # type: ignore[method-assign]
+
+            self.assertEqual(
+                downloader._download_housing_locations_with_fallback(
+                    county="Hinds County", state="MS", overwrite=False
+                ),
+                fallback,
             )
 
     def test_normalizes_two_way_and_one_way_osm_segments(self) -> None:

@@ -67,6 +67,52 @@ class SimulationArtifact(BaseModel):
     caveat: str = "Synthetic behavioral scenario; not an observed behavioral forecast."
 
 
+class UIMessage(BaseModel):
+    """One durable message rendered by the local browser interface."""
+
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    role: Literal["user", "assistant"]
+    text: str
+    turn_id: str
+    elapsed_seconds: float | None = None
+    processes: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=_now)
+
+
+class UIEvent(BaseModel):
+    """A concise, presentation-safe event for a single browser turn."""
+
+    id: int
+    turn_id: str
+    kind: Literal["status", "job", "progress", "fallback", "response", "visualization"]
+    label: str = ""
+    text: str = ""
+    percent: int | None = Field(default=None, ge=0, le=100)
+    visualization: str | None = None
+    created_at: datetime = Field(default_factory=_now)
+
+
+class UIVisualization(BaseModel):
+    """One visualization slot backed by a registered artifact path."""
+
+    key: Literal["population", "candidates", "routes", "animation", "uptake", "abm"]
+    label: str
+    path: str
+    artifact_id: str
+    mode: Literal["map", "animation"] | None = None
+    created_at: datetime = Field(default_factory=_now)
+
+
+class UIPresentationState(BaseModel):
+    """Browser-only state kept alongside the durable workflow scenario."""
+
+    messages: list[UIMessage] = Field(default_factory=list)
+    events: list[UIEvent] = Field(default_factory=list)
+    visualizations: dict[str, UIVisualization] = Field(default_factory=dict)
+    active_visualization: str | None = None
+    next_event_id: int = 1
+
+
 JobStatus = Literal["queued", "running", "succeeded", "failed", "interrupted", "cancelled"]
 
 
@@ -98,6 +144,7 @@ class Scenario(BaseModel):
     simulations: dict[str, SimulationArtifact] = Field(default_factory=dict)
     jobs: dict[str, JobRecord] = Field(default_factory=dict)
     history: list[dict[str, str]] = Field(default_factory=list)
+    ui: UIPresentationState = Field(default_factory=UIPresentationState)
     updated_at: datetime = Field(default_factory=_now)
 
     def touch(self) -> None:

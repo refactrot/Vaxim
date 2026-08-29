@@ -20,6 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from dotenv import load_dotenv
+from vaxim.progress import report_progress
 
 load_dotenv()
 
@@ -244,6 +245,29 @@ class DatasetDownloader:
             "osm_activity_locations": activity,
             "mobility_pois": pois,
         }
+
+    def download_mobility_poi_catalog(
+        self,
+        *,
+        county: str,
+        state: str,
+        overwrite: bool = False,
+    ) -> Path:
+        """Restore just the county mobility catalog without re-downloading NHTS."""
+        state = self._normalize_state(state)
+        if not county.strip():
+            raise ValueError("county must not be empty")
+        safe_name = self._safe_name(f"{county}_{state}")
+        pois = self.web_data_dir / "mobility" / f"{safe_name}_pois.csv"
+        if self._is_cached(pois, overwrite):
+            return pois
+        activity = self.download_osm_activity_locations(
+            county=county, state=state, overwrite=overwrite,
+        )
+        # Local import keeps population-only users independent of mobility.
+        from vaxim.mobility.weekly_trip_assignment import build_poi_catalog
+        build_poi_catalog(activity, pois)
+        return pois
 
     def download_acs_tract_groups(
         self,
@@ -874,8 +898,10 @@ class DatasetDownloader:
             ("workplaces", ('nwr["office"]', 'nwr["craft"]')),
         )
         elements: dict[tuple[str, object], object] = {}
-        for label, activity_filters in filters:
-            print(f"Downloading OSM {label}...", flush=True)
+        for index, (label, activity_filters) in enumerate(filters):
+            handled = report_progress("Downloading OSM locations", index, len(filters))
+            if not handled:
+                print(f"Downloading OSM {label}...", flush=True)
             clauses = "".join(f"{activity_filter}{area_filter};" for activity_filter in activity_filters)
             query = f"[out:json][timeout:300];({clauses});out center tags;"
             payload = self._request_overpass_json(query)
@@ -884,6 +910,7 @@ class DatasetDownloader:
             for element in payload.get("elements", []):
                 if isinstance(element, dict) and "type" in element and "id" in element:
                     elements[(str(element["type"]), element["id"])] = element
+        report_progress("Downloading OSM locations", len(filters), len(filters))
         destination.parent.mkdir(parents=True, exist_ok=True)
         partial = destination.with_name(f"{destination.name}.part")
         try:
@@ -1360,15 +1387,24 @@ class DatasetDownloader:
 
         self._clear_web_data()
 
+        download_total = 4 + sum((include_osm, include_overture, include_pums, include_lodes, include_osm_activity))
+        download_completed = 0
+
         def download_with_timing(
             name: str,
             download: Callable[[], object],
         ) -> object:
-            print(f"Downloading {name}...", flush=True)
+            nonlocal download_completed
+            handled = report_progress("Downloading population data", download_completed, download_total)
+            if not handled:
+                print(f"Downloading {name}...", flush=True)
             started_at = time.perf_counter()
             result = download()
             elapsed = time.perf_counter() - started_at
-            print(f"Finished {name} in {elapsed:.2f} seconds.", flush=True)
+            download_completed += 1
+            report_progress("Downloading population data", download_completed, download_total)
+            if not handled:
+                print(f"Finished {name} in {elapsed:.2f} seconds.", flush=True)
             return result
 
         tract_geometry = download_with_timing(
@@ -1423,7 +1459,7 @@ class DatasetDownloader:
         if include_overture:
             results["overture_housing_locations"] = download_with_timing(
                 "Overture building and address locations",
-                lambda: self.download_overture_housing_locations(
+                lambda: self._download_housing_locations_with_fallback(
                     county=county, state=state, overwrite=overwrite
                 ),
             )
@@ -1455,6 +1491,42 @@ class DatasetDownloader:
                 ),
             )
         return results
+
+    def _download_housing_locations_with_fallback(
+        self,
+        *,
+        county: str,
+        state: str,
+        overwrite: bool,
+    ) -> dict[str, Path] | Path:
+        """Prefer Overture housing geometry, with OSM as a usable fallback.
+
+        The population generator already understands both inventories.  OSM is
+        only used when the preferred Overture client cannot run (for example,
+        when a Windows application-control policy blocks PyArrow's native
+        dataset extension), so healthy installations keep their current path.
+        """
+
+        try:
+            return self.download_overture_housing_locations(
+                county=county, state=state, overwrite=overwrite
+            )
+        except DownloadError as overture_error:
+            print(
+                "Overture housing download failed; falling back to the "
+                "county-bounded OSM building inventory.",
+                flush=True,
+            )
+            try:
+                return self.download_osm_residential_buildings(
+                    county=county, state=state, overwrite=overwrite
+                )
+            except Exception as osm_error:
+                raise DownloadError(
+                    "Overture housing download failed and the OSM residential "
+                    f"building fallback also failed. Overture: {overture_error}; "
+                    f"OSM fallback: {osm_error}"
+                ) from osm_error
 
     def _clear_web_data(self) -> None:
         """Remove prior web downloads without touching other data artifacts."""
@@ -2038,6 +2110,8 @@ class DatasetDownloader:
     @staticmethod
     def _print_progress(label: str, current: int, total: int | None) -> None:
         """Emit a dependency-free progress bar suitable for the batch runner."""
+        if report_progress(label, current, total):
+            return
         if total and total > 0:
             fraction = min(current / total, 1.0)
             width = 24

@@ -11,11 +11,11 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from vaxim.abm.vaccination import VaccinationOutlet, load_vaccination_behavior, simulate_vaccination_uptake, train_vaccination_behavior
+from vaxim.abm.vaccination import VaccinationOutlet, load_vaccination_behavior, train_vaccination_behavior
 from vaxim.abm.integrated_vaccination import run_integrated_uptake
 from vaxim.deployment.dual_optimizer import optimize_split_fleet_triangle
 from vaxim.deployment.demand_estimation import label_frontier_sites_with_nearest_pois
-from vaxim.deployment.visualizations import generate_abm_uptake_map, generate_epsilon_triangle_map, generate_straight_line_mobility_webgl_map, generate_vaccination_route_map
+from vaxim.deployment.visualizations import generate_epsilon_triangle_map, generate_vaccination_route_map
 from vaxim.mobility.weekly_trip_assignment import assign_weekly_trip_chains
 from vaxim.mobility import resolve_cbsa
 from vaxim.preprocessing.data_downloader import DatasetDownloader
@@ -82,14 +82,19 @@ class UptakeRequest(BaseModel):
     outlets: list[dict]
     output_dir: str
     days: int | None = Field(default=None, ge=1)
-    seeds: list[int] = Field(default_factory=lambda: [0])
+    seeds: list[int] = Field(default_factory=lambda: list(range(10)))
 
 
 class MasterOperations:
     """Queue only explicitly requested work; these methods never choose policy."""
 
-    def __init__(self, jobs: ManagedJobRunner) -> None:
+    def __init__(self, jobs: ManagedJobRunner, *, open_visualizations: bool = True) -> None:
         self.jobs = jobs
+        self.open_visualizations = open_visualizations
+
+    def _open_visualization(self, path: Path) -> None:
+        if self.open_visualizations:
+            webbrowser.open(path.resolve().as_uri())
 
     def queue_data_preparation(self, scenario: Scenario, *, county: str, state: str, data_dir: str = "data"):
         """Build a requested synthetic population from downloader to map."""
@@ -113,7 +118,7 @@ class MasterOperations:
             progress("Rendering the interactive population map")
             population_map = render_population_map(population)
             progress("Opening the interactive population map")
-            webbrowser.open(population_map.resolve().as_uri())
+            self._open_visualization(population_map)
             artifact = scenario.add_artifact(Artifact(
                 kind="synthetic_population", producer="DataAgent",
                 paths={"data_web": str((root / "web").resolve()), "csv": str(population.resolve()), "map": str(population_map.resolve())},
@@ -128,14 +133,23 @@ class MasterOperations:
         if not city or not state:
             raise ValueError("Population generation requires city and state in the request or active scenario")
 
-        def work() -> tuple[list[str], str]:
+        def work(progress) -> tuple[list[str], str]:
             root = Path(request.data_dir)
+            if not self.open_visualizations:
+                progress("Downloading population data")
             DatasetDownloader(data_dir=root).download_all(
                 county=city, state=state, include_osm=False,
                 include_osm_activity=False, include_overture=True,
             )
+            if not self.open_visualizations:
+                progress("Generating synthetic population")
             population = SyntheticPopulationGenerator(data_dir=root).generate(city, state, population=request.population_size)
-            artifact = scenario.add_artifact(Artifact(kind="synthetic_population", producer="DataAgent", paths={"csv": str(population.resolve())}, summary={"city": city, "state": state, "population_size": request.population_size or "default"}))
+            artifact_paths = {"csv": str(population.resolve())}
+            if not self.open_visualizations:
+                progress("Rendering population map")
+                population_map = render_population_map(population)
+                artifact_paths["map"] = str(population_map.resolve())
+            artifact = scenario.add_artifact(Artifact(kind="synthetic_population", producer="DataAgent", paths=artifact_paths, summary={"city": city, "state": state, "population_size": request.population_size or "default"}))
             return [artifact.id], f"Generated synthetic population for {city}, {state}."
 
         return self.jobs.submit(scenario, "generate_population", work)
@@ -181,7 +195,7 @@ class MasterOperations:
                 # The triangle is the optimizer's decision surface. Open it
                 # when the run finishes instead of returning to a text-only
                 # candidate-selection loop.
-                webbrowser.open(map_path.resolve().as_uri())
+                self._open_visualization(map_path)
             candidates = import_frontier_csv(scenario, frontier, source="triangle", map_path=map_path if map_path.is_file() else None)
             for candidate in candidates:
                 demand = output_dir / candidate.id / "site_demand_estimates.csv"
@@ -230,7 +244,7 @@ class MasterOperations:
                 generate_epsilon_triangle_map(frontier, healthcare, mua_geojson=mua if mua.is_file() else None,
                                              county_boundary_json=boundary if boundary.is_file() else None, output_path=map_path)
             if map_path.is_file():
-                webbrowser.open(map_path.resolve().as_uri())
+                self._open_visualization(map_path)
             candidates = import_frontier_csv(scenario, frontier, source="triangle", map_path=map_path if map_path.is_file() else None)
             for candidate in candidates:
                 demand = Path(request.output_dir) / candidate.id / "site_demand_estimates.csv"
@@ -296,9 +310,12 @@ class MasterOperations:
             mua = root / "web" / "hrsa" / f"{key}_mua.geojson"
             boundary = root / "web" / "osm" / f"{key}_boundary.json"
             map_path = demand_csv.parent / "vaccination_route_map.html"
-            generate_vaccination_route_map(output, roads, healthcare, mua_geojson=mua if mua.is_file() else None,
-                                           county_boundary_json=boundary if boundary.is_file() else None, output_path=map_path)
-            webbrowser.open(map_path.resolve().as_uri())
+            generate_vaccination_route_map(
+                output, roads, healthcare, mua_geojson=mua if mua.is_file() else None,
+                county_boundary_json=boundary if boundary.is_file() else None, output_path=map_path,
+                location_ids={site_id: index for index, site_id in enumerate(sorted(selected.site_ids), start=1)},
+            )
+            self._open_visualization(map_path)
             feasibility = "feasible" if plan.solver_status == "COMPLETE" else "partial"
             artifact = scenario.add_artifact(Artifact(kind="route_plan", producer="RoutingAgent", paths={"json": str(output.resolve()), "map": str(map_path.resolve())}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"solver_status": plan.solver_status, "scheduled_stops": len(plan.scheduled_stop_ids), "fleet": fleet, "depot_policy": "default healthcare depots"}))
             route = RouteArtifact(candidate_id=selected.id, artifact_id=artifact.id, feasibility=feasibility)
@@ -383,6 +400,7 @@ class MasterOperations:
                 }
         if not sites:
             raise ValueError(f"No coordinate-bearing sites were found in {demand_path}")
+        location_ids = {site_id: index for index, site_id in enumerate(sorted(sites), start=1)}
         county, state = scenario.request.city, scenario.request.state
         parking_names: dict[str, str] = {}
         if county and state:
@@ -395,8 +413,9 @@ class MasterOperations:
                         for row in csv.DictReader(handle) if (row.get("source_id") or "").strip()
                     }
         for site_id in sites:
-            label = parking_names.get(site_id) or "Unnamed MUA parking site"
-            sites[site_id]["label"] = label
+            # Raw OSM keys remain internal; every map and result uses this
+            # stable, compact ID for the selected candidate.
+            sites[site_id]["label"] = f"Location {location_ids[site_id]}"
         existing = next((artifact for artifact in scenario.artifacts.values()
                          if artifact.kind == "vaccination_behavior_model" and artifact.paths.get("model") == str(model_path)), None)
         if existing is None:
@@ -411,7 +430,7 @@ class MasterOperations:
             "population_csv": str(Path(population).resolve()), "behavior_model_path": str(model_path),
             "outlets": list(sites.values()), "output_dir": str((demand_path.parent / "abm_uptake").resolve()),
             "days": 30, "seeds": list(range(10)),
-            "notes": "Review each outlet's daily_capacity and open_days before simulation. Defaults are 1,000 doses/day and every day.",
+            "notes": "Review each outlet's daily_capacity and open_days before simulation. The ABM runs nine uptake-only seeds plus one integrated visualization seed; defaults are 1,000 doses/day and every day.",
         }, indent=2), encoding="utf-8")
         scenario.add_artifact(Artifact(kind="abm_uptake_request", producer="ABMAgent", paths={"json": str(request_path.resolve())}, input_artifact_ids=[existing.id, selected.artifact_id] if selected.artifact_id else [existing.id], summary={"candidate_id": selected.id, "site_count": len(sites), "default_daily_capacity": 1000, "seeds": 10}))
         scenario.touch()
@@ -431,20 +450,28 @@ class MasterOperations:
             # The simulator owns one in-place progress bar.  Do not mirror each
             # tick into the managed-job message or the terminal monitor prints
             # a new line beside that bar.
-            mixed = len(request.seeds) == 10
-            if mixed:
-                county_key = DatasetDownloader._safe_name(f"{scenario.request.city}_{scenario.request.state}") if scenario.request.city and scenario.request.state else ""
-                road_candidates = list((Path("data") / "web" / "osm").glob(f"{county_key}*road_edges.csv")) if county_key else []
-                if not road_candidates:
-                    road_candidates = list((Path("data") / "web" / "osm").glob("*road_edges.csv"))
-                if not road_candidates:
-                    raise FileNotFoundError("The integrated uptake animation requires a county road-edges CSV in data/web/osm")
-                mobility_artifact = next((artifact for artifact in reversed(list(scenario.artifacts.values())) if artifact.kind == "weekly_mobility"), None)
-                if mobility_artifact is None:
-                    raise ValueError("The integrated uptake animation requires the prepared weekly mobility artifact")
-                paths = run_integrated_uptake(request.population_csv, request.behavior_model_path, outlets, request.output_dir, mobility_artifact.paths["poi_csv"], road_candidates[0], days=request.days or 30, seeds=request.seeds)
-            else:
-                paths = simulate_vaccination_uptake(request.population_csv, request.behavior_model_path, outlets, request.output_dir, days=request.days, seeds=request.seeds)
+            if len(request.seeds) != 10:
+                raise ValueError("The ABM run requires exactly 10 seeds: nine uptake-only seeds and one integrated visualization seed.")
+            if not scenario.request.city or not scenario.request.state:
+                raise ValueError("The integrated uptake visualization requires an active county and state.")
+            county_key = DatasetDownloader._safe_name(f"{scenario.request.city}_{scenario.request.state}")
+            road_candidates = list((Path("data") / "web" / "osm").glob(f"{county_key}*road_edges.csv"))
+            if not road_candidates:
+                progress("Downloading the county road graph for the integrated visualization")
+                road_candidates = [DatasetDownloader("data").download_osm_road_edges(
+                    county=scenario.request.city, state=scenario.request.state,
+                )]
+            mobility_artifact = next((artifact for artifact in reversed(list(scenario.artifacts.values())) if artifact.kind == "weekly_mobility"), None)
+            if mobility_artifact is None:
+                raise ValueError("The ABM run requires the prepared weekly mobility artifact")
+            poi_csv = Path(mobility_artifact.paths["poi_csv"])
+            if not poi_csv.is_file():
+                progress("Restoring the county mobility POI catalog for the ABM")
+                poi_csv = DatasetDownloader("data").download_mobility_poi_catalog(
+                    county=scenario.request.city, state=scenario.request.state,
+                )
+                mobility_artifact.paths["poi_csv"] = str(poi_csv.resolve())
+            paths = run_integrated_uptake(request.population_csv, request.behavior_model_path, outlets, request.output_dir, poi_csv, road_candidates[0], days=request.days or 30, seeds=request.seeds)
             boundary: Path | None = None
             if scenario.request.city and scenario.request.state:
                 county_key = DatasetDownloader._safe_name(f"{scenario.request.city}_{scenario.request.state}")
@@ -452,44 +479,15 @@ class MasterOperations:
                 if candidate_boundary.is_file():
                     boundary = candidate_boundary
             progress("Rendering the uptake flow map")
-            map_path = paths["uptake_map"] if mixed else generate_abm_uptake_map(paths["events"], paths["summary"], county_boundary_json=boundary, output_path=Path(request.output_dir) / "vaccination_uptake_map.html")
-            if mixed:
-                mobility_map_path = paths["animation"]
-                progress("Opening the uptake and integrated SEIRD maps")
-                webbrowser.open(map_path.resolve().as_uri())
-                webbrowser.open(mobility_map_path.resolve().as_uri())
-                artifact = scenario.add_artifact(Artifact(kind="uptake_simulation", producer="ABMAgent", paths={**{name: str(path.resolve()) for name, path in paths.items()}, "map": str(map_path.resolve()), "mobility_map": str(mobility_map_path.resolve())}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"candidate_id": selected.id, "label": "synthetic behavioral scenario", "integrated_seed": request.seeds[-1], "uptake_only_seeds": request.seeds[:-1]}))
-                behavior_id = next((key for key, value in scenario.behavior_models.items() if scenario.artifacts[value.artifact_id].paths.get("model") == str(Path(request.behavior_model_path).resolve())), "external")
-                simulation = SimulationArtifact(artifact_id=artifact.id, candidate_id=selected.id, behavior_model_id=behavior_id)
-                scenario.simulations[simulation.id] = simulation
-                scenario.touch()
-                return [artifact.id], "Completed nine uptake-only seeds and one integrated SEIRD animation seed; opened the OD uptake and interactive animation maps."
-            mobility_artifact = next((artifact for artifact in reversed(list(scenario.artifacts.values())) if artifact.kind == "weekly_mobility"), None)
-            if mobility_artifact is None:
-                raise ValueError("The straight-line mobility map requires the prepared weekly mobility artifact")
-            progress("Rendering the 1,000-agent straight-line mobility map")
-            mobility_map_path = Path(request.output_dir) / "weekly_mobility_webgl.html"
-            try:
-                mobility_map_path = generate_straight_line_mobility_webgl_map(
-                    mobility_artifact.paths["legs"], mobility_artifact.paths["sample"], mobility_artifact.paths["poi_csv"],
-                    county_boundary_json=boundary, output_path=mobility_map_path, sample_size=1_000,
-                )
-            except FileNotFoundError:
-                # Older scenarios can retain a path to an expired POI catalog.
-                # Their already-generated mobility map remains a valid view of
-                # the same prepared 10,000-agent schedule, so do not discard a
-                # completed uptake run merely because that cache was cleaned.
-                if not mobility_map_path.is_file():
-                    raise
-                print("Prepared POI catalog is unavailable; reusing the existing straight-line mobility map.", flush=True)
-            progress("Opening the uptake and mobility maps")
-            webbrowser.open(map_path.resolve().as_uri())
-            webbrowser.open(mobility_map_path.resolve().as_uri())
-            artifact = scenario.add_artifact(Artifact(kind="uptake_simulation", producer="ABMAgent", paths={**{name: str(path.resolve()) for name, path in paths.items()}, "map": str(map_path.resolve()), "mobility_map": str(mobility_map_path.resolve())}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"candidate_id": selected.id, "label": "synthetic behavioral scenario"}))
+            map_path, mobility_map_path = paths["uptake_map"], paths["animation"]
+            progress("Opening the uptake and integrated SEIRD maps")
+            self._open_visualization(map_path)
+            self._open_visualization(mobility_map_path)
+            artifact = scenario.add_artifact(Artifact(kind="uptake_simulation", producer="ABMAgent", paths={**{name: str(path.resolve()) for name, path in paths.items()}, "map": str(map_path.resolve()), "mobility_map": str(mobility_map_path.resolve())}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"candidate_id": selected.id, "label": "synthetic behavioral scenario", "integrated_seed": request.seeds[-1], "uptake_only_seeds": request.seeds[:-1]}))
             behavior_id = next((key for key, value in scenario.behavior_models.items() if scenario.artifacts[value.artifact_id].paths.get("model") == str(Path(request.behavior_model_path).resolve())), "external")
             simulation = SimulationArtifact(artifact_id=artifact.id, candidate_id=selected.id, behavior_model_id=behavior_id)
             scenario.simulations[simulation.id] = simulation
             scenario.touch()
-            return [artifact.id], f"Completed synthetic uptake simulation for selected candidate {selected.id} and opened the uptake map plus the 1,000-agent straight-line mobility map."
+            return [artifact.id], "Completed nine uptake-only seeds and one integrated SEIRD animation seed; opened the OD uptake and interactive animation maps."
 
         return self.jobs.submit(scenario, "simulate_uptake", work)

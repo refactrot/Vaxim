@@ -7,6 +7,7 @@ import inspect
 from threading import Lock
 from typing import Callable
 
+from vaxim.progress import reporting_to
 from .scenario import JobRecord, Scenario, ScenarioStore
 
 
@@ -22,17 +23,38 @@ class ManagedJobRunner:
     marks it interrupted so the user has to resubmit it.
     """
 
-    def __init__(self, store: ScenarioStore, *, max_workers: int = 2) -> None:
+    def __init__(
+        self,
+        store: ScenarioStore,
+        *,
+        max_workers: int = 2,
+        event_sink: Callable[[str, int | None, int | None], None] | None = None,
+    ) -> None:
         self.store = store
         self.executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="vaxim-job")
         self._lock = Lock()
         self._futures: dict[str, Future[object]] = {}
+        self.event_sink = event_sink
 
     def submit(self, scenario: Scenario, kind: str, work: Callable[..., tuple[list[str], str]]) -> JobRecord:
         job = scenario.add_job(JobRecord(kind=kind))
         self.store.save(scenario)
 
         def run() -> object:
+            def ensure_not_cancelled() -> None:
+                """Stop cooperative work before it publishes another stage."""
+                with self._lock:
+                    if job.status == "cancelled":
+                        raise JobCancelled()
+
+            def report(label: str, current: int | None, total: int | None) -> None:
+                # ``report_progress`` is used inside download and generation
+                # loops, bypassing the coarse ``progress`` callback below.
+                # It is therefore also the frequent cancellation checkpoint.
+                ensure_not_cancelled()
+                if self.event_sink is not None:
+                    self.event_sink(label, current, total)
+
             with self._lock:
                 if job.status == "cancelled":
                     self.store.save(scenario)
@@ -41,20 +63,27 @@ class ManagedJobRunner:
                 self.store.save(scenario)
 
             def progress(message: str) -> None:
+                ensure_not_cancelled()
                 with self._lock:
-                    if job.status != "cancelled":
-                        job.set_status("running", message=message)
-                        self.store.save(scenario)
-                    else:
-                        raise JobCancelled()
+                    job.set_status("running", message=message)
+                    self.store.save(scenario)
+                report(message, None, None)
             try:
-                artifact_ids, message = work(progress) if inspect.signature(work).parameters else work()
+                with reporting_to(report):
+                    ensure_not_cancelled()
+                    artifact_ids, message = work(progress) if inspect.signature(work).parameters else work()
             except JobCancelled:
                 with self._lock:
                     self.store.save(scenario)
                 return None
             except Exception as exc:
                 with self._lock:
+                    if job.status == "cancelled":
+                        # A request that was already in flight may fail while
+                        # cancellation is propagating.  Preserve the user's
+                        # cancellation rather than overwriting it as a failure.
+                        self.store.save(scenario)
+                        return None
                     job.set_status("failed", message="Failed", error=f"{type(exc).__name__}: {exc}")
                     self.store.save(scenario)
                 return None

@@ -13,9 +13,9 @@ import difflib
 import io
 import re
 from pathlib import Path
-from typing import Iterable, Protocol
+from typing import Callable, Iterable, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from .candidates import candidate_table, import_frontier_csv
 from .scenario import Artifact, Scenario
@@ -42,6 +42,20 @@ class IntakeFacts(BaseModel):
     city: str | None = None
     state: str | None = None
     outbreak: str | None = None
+
+
+class TurnIntent(IntakeFacts):
+    """Strict, user-authored operational intent for one conversational turn."""
+
+    routing_requested: bool = False
+    route_candidate_id: str | None = None
+    route_van_count: int | None = Field(default=None, ge=1, le=99)
+    agents: list[str] = Field(default_factory=list)
+    _model_parsed: bool = PrivateAttr(default=False)
+
+    @property
+    def model_parsed(self) -> bool:
+        return self._model_parsed
 
 
 class SpecialistAgent(Protocol):
@@ -206,58 +220,87 @@ class ContextAgent:
 class MasterAgent:
     """The only user-facing agent; dispatches, but does not decide policy."""
 
-    def __init__(self, specialists: Iterable[SpecialistAgent] | None = None, *, llm: object | None = None) -> None:
+    def __init__(
+        self,
+        specialists: Iterable[SpecialistAgent] | None = None,
+        *,
+        llm: object | None = None,
+        status_callback: Callable[[str], None] | None = None,
+    ) -> None:
         self.specialists = list(specialists or (ValidationAgent(), ResearchAgent(), DataAgent(), OptimizationAgent(), RoutingAgent(), ABMAgent(), ResultsAgent(), ContextAgent()))
         self.llm = llm
+        self.status_callback = status_callback
 
-    def _selected_specialists(self, message: str, scenario: Scenario) -> list[SpecialistAgent]:
+    def _status(self, text: str) -> None:
+        if self.status_callback is not None:
+            self.status_callback(text)
+
+    def _selected_specialists(self, message: str, scenario: Scenario, intent: TurnIntent | None = None) -> list[SpecialistAgent]:
         """Dispatch locally after structured intake extraction.
 
-        The keyword guards are the permission boundary around every specialist.
-        They make dispatch fast and ensure a broad model interpretation cannot
-        launch an unrelated ABM or routing workflow.
+        The model's schema-listed agents supplement keyword matching for
+        conversational phrasing. Specialist dispatch itself cannot launch a
+        job; terminal actions retain their explicit intent checks.
         """
 
-        return [agent for agent in self.specialists if agent.matches(message, scenario)]
+        model_agents = set(intent.agents) if intent is not None and intent.model_parsed else set()
+        return [agent for agent in self.specialists if agent.matches(message, scenario) or agent.name in model_agents]
 
-    def record_user_facts(self, message: str, scenario: Scenario) -> None:
-        """Record user-stated facts, using model extraction with an offline fallback."""
+    def extract_turn_intent(self, message: str, scenario: Scenario) -> TurnIntent:
+        """Use the model as the primary, schema-validated turn parser."""
 
         fallback = _fallback_intake(message)
-        facts = fallback
+        intent = TurnIntent(**fallback.model_dump())
         if self.llm is not None and hasattr(self.llm, "structured"):
             try:
+                self._status("Calling AI model")
                 extracted = self.llm.structured(
-                    "Extract scenario intake facts from the user's message. "
-                    "Return null for every fact that the user did not explicitly state. "
+                    "Extract the user's Vaxim intent into the supplied JSON schema. "
+                    "Return null/false/[] for every fact or action the user did not explicitly state. "
                     "Do not infer a state from a county name, an outbreak from a vaccination request, "
-                    "or a location from prior conversation. Preserve county names as the city field; "
-                    "normalize a stated U.S. state name or postal abbreviation when clear.\n\n"
+                    "or a candidate from prior conversation. Preserve county names as the city field; "
+                    "normalize a stated U.S. state name or postal abbreviation when clear. Set routing_requested "
+                    "only when the user asks to route/schedule vans. Set route_candidate_id only to a candidate "
+                    "explicitly named by the user. Extract a plainly stated fleet size regardless of wording, "
+                    "including possessives such as 'my two vans'. Agents may contain only: research, data, optimize, "
+                    "route, abm, results.\n\n"
+                    f"Available candidates: {', '.join(scenario.candidates) or 'none'}; "
+                    f"currently selected candidate: {scenario.selected_candidate_id or 'none'}\n"
                     f"User message: {message}",
-                    IntakeFacts,
+                    TurnIntent,
                 )
-                # The model is the primary extractor.  The deterministic
-                # parser fills only omitted fields so a provider outage or an
-                # empty structured response cannot lose an otherwise clear
-                # user-provided county/state pair.
-                facts = IntakeFacts(
+                # The deterministic parser fills only omitted intake fields;
+                # routing decisions remain model-owned when extraction works.
+                intent = TurnIntent(
                     city=_normalize_city(extracted.city) or fallback.city,
                     state=_normalize_state(extracted.state) or fallback.state,
                     outbreak=(extracted.outbreak or fallback.outbreak),
+                    routing_requested=extracted.routing_requested,
+                    route_candidate_id=extracted.route_candidate_id,
+                    route_van_count=extracted.route_van_count,
+                    agents=[agent for agent in extracted.agents if agent in {"research", "data", "optimize", "route", "abm", "results"}],
                 )
+                intent._model_parsed = True
             except Exception:
-                # Intake remains available without a configured provider.
+                # Deterministic extraction is an offline fallback only.
                 pass
+        return intent
+
+    def record_user_facts(self, message: str, scenario: Scenario, *, intent: TurnIntent | None = None) -> TurnIntent:
+        """Persist the intake portion of a previously extracted turn intent."""
+
+        intent = intent or self.extract_turn_intent(message, scenario)
         # A newly stated outbreak is an explicit scope change, so replace the
         # old disease while retaining a previously validated place unless the
         # user starts a fresh scenario.
         update = {
-            key: value for key, value in facts.model_dump().items()
+            key: value for key, value in intent.model_dump(include={"city", "state", "outbreak"}).items()
             if value and (getattr(scenario.request, key) is None or key == "outbreak")
         }
         if update:
             scenario.request = scenario.request.model_validate({**scenario.request.model_dump(), **update})
             scenario.touch()
+        return intent
 
     @staticmethod
     def record_mobile_van_count(message: str, scenario: Scenario) -> int | None:
@@ -297,6 +340,7 @@ class MasterAgent:
                 f"Van count: {van_count}; county: {scenario.request.city!r}; state: {scenario.request.state!r}."
             )
             try:
+                self._status("Calling AI model")
                 with redirect_stderr(io.StringIO()):
                     response = self.llm.text(prompt).strip()
                 if response and "candidate" not in response.casefold():
@@ -307,13 +351,14 @@ class MasterAgent:
         scenario.append_history("master", fallback)
         return fallback
 
-    def dispatch(self, message: str, scenario: Scenario) -> list[AgentResult]:
+    def dispatch(self, message: str, scenario: Scenario, *, intent: TurnIntent | None = None) -> list[AgentResult]:
         """Select specialists relevant to one user-authored message only."""
 
+        self._status("Selecting agent")
         is_first_user_message = not any(item.get("role") == "user" for item in scenario.history)
-        self.record_user_facts(message, scenario)
+        self.record_user_facts(message, scenario, intent=intent)
         scenario.append_history("user", message)
-        results = [agent.handle(message, scenario) for agent in self._selected_specialists(message, scenario)]
+        results = [agent.handle(message, scenario) for agent in self._selected_specialists(message, scenario, intent)]
         if not results:
             results = [AgentResult(summary="No specialist was dispatched. Ask about research, data, candidates, routing, ABM uptake, or results; use /help for terminal controls.")]
         if is_first_user_message and scenario.request.city and scenario.request.state and scenario.request.outbreak:
@@ -352,6 +397,7 @@ class MasterAgent:
                 f"Internal specialist notes:\n{context}"
             )
             try:
+                self._status("Calling AI model")
                 with redirect_stderr(io.StringIO()):
                     response = self.llm.text(prompt).strip()
                 if response:
@@ -398,6 +444,7 @@ class MasterAgent:
                 f"Completed outputs: {outputs}"
             )
             try:
+                self._status("Calling AI model")
                 with redirect_stderr(io.StringIO()):
                     response = self.llm.text(prompt).strip()
                 # Keep the public contract deterministic if a provider ignores
@@ -419,6 +466,9 @@ class MasterAgent:
             if "plan triangle map" in summary.casefold():
                 return summary + " Use the map to explore the coverage, MUA/P-access, and resource trade-offs."
             return summary + " Next, inspect the population map and ask for mobility preparation or optimization when you are ready."
+        route_started = next((result for result in results if result.summary.startswith("Selected ") and "started its routing plan" in result.summary), None)
+        if route_started:
+            return route_started.summary
         validation = next((result for result in results if result.artifact_ids and any(
             scenario.artifacts.get(artifact_id) and scenario.artifacts[artifact_id].kind == "study_validation"
             for artifact_id in result.artifact_ids

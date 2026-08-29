@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .cbsa import NATIONAL_NHTS_CBSA
+from vaxim.progress import report_progress
 
 
 PURPOSE_TO_CATEGORY = {
@@ -365,6 +366,8 @@ def stratified_population_sample(path: str | Path, sample_size: int | None, *, s
 
 
 def _print_assignment_progress(current: int, total: int) -> None:
+    if report_progress("Assigning weekly trip chains", current, total):
+        return
     width = 30
     fraction = current / total if total else 1.0
     filled = round(width * fraction)

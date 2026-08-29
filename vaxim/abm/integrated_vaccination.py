@@ -6,8 +6,6 @@ import csv
 import json
 from pathlib import Path
 
-from vaxim.deployment.visualizations import generate_abm_uptake_map
-
 from .runner import run_simulation
 from .sampling import representative_agent_ids
 from .vaccination import VaccinationOutlet, simulate_vaccination_uptake
@@ -39,11 +37,24 @@ def _derive_poi_catalog(ticks_path: Path, destination: Path) -> Path:
     return destination
 
 
+def _prepared_trace_for_missing_catalog(candidate: Path) -> Path | None:
+    """Find the prior ABM trace for the county named by a missing POI file."""
+    suffix = "_pois.csv"
+    if not candidate.name.endswith(suffix):
+        return None
+    county_key = candidate.name.removesuffix(suffix)
+    trace = Path("output") / f"{county_key}_need_abm" / "need_agent_ticks.csv"
+    return trace if trace.is_file() else None
+
+
 def _resolve_poi_catalog(poi_csv: str | Path | None, output_dir: Path) -> Path:
     if poi_csv:
         candidate = Path(poi_csv)
         if candidate.is_file():
             return candidate
+        trace = _prepared_trace_for_missing_catalog(candidate)
+        if trace:
+            return _derive_poi_catalog(trace, output_dir / "derived_mobility_pois.csv")
         raise FileNotFoundError(f"Matching mobility POI catalog was not found: {candidate}")
     traces = list(Path("output").glob("*_need_abm/need_agent_ticks.csv"))
     if len(traces) == 1:
@@ -53,6 +64,10 @@ def _resolve_poi_catalog(poi_csv: str | Path | None, output_dir: Path) -> Path:
 
 def run_integrated_uptake(population_csv: str | Path, behavior_model_path: str | Path, outlets: list[VaccinationOutlet], output_dir: str | Path, poi_csv: str | Path | None, road_edges_csv: str | Path, *, days: int = 30, seeds: list[int], integrated_days: int = 7, integrated_agents: int = 1_000) -> dict[str, Path]:
     """Run all but the last seed as uptake-only and reserve the last for SEIRD."""
+    # Kept local so importing this module from deployment operations does not
+    # re-enter the deployment package before its operations module is loaded.
+    from vaxim.deployment.visualizations import generate_abm_uptake_map
+
     if len(seeds) < 2:
         raise ValueError("Integrated uptake requires at least two seeds")
     root = Path(output_dir); root.mkdir(parents=True, exist_ok=True)

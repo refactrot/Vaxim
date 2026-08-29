@@ -1,5 +1,28 @@
 # Vaxim
 
+## Unified map and chat interface
+
+Vaxim's local browser interface keeps the generated maps and the master-agent
+conversation in one workspace. Install the requirements, then launch it from
+the repository root:
+
+```console
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe run_vaxim_ui.py
+```
+
+The launcher binds only to `127.0.0.1:8765` and opens the default browser. The
+right-hand chat accepts the same natural-language requests and slash commands
+as the master terminal. It is collapsed on launch; generated Population,
+Candidates, Routes, Animation, Uptake, and integrated ABM views appear in the
+main workspace as they become available.
+
+Browser messages, concise process summaries, and visualization availability
+are saved with the active scenario under `.vaxim/scenarios`. Refreshing or
+restarting restores the most recently active scenario. This is a local tool:
+it has no hosted deployment, user accounts, or network authentication, so do
+not expose its port beyond the local machine.
+
 ## Master-agent terminal
 
 `vaxim.deployment` provides a user-directed, checkpointed terminal. The

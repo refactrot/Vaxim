@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Mapping
 
+from vaxim.progress import report_progress
+
 
 EARTH_RADIUS_KM = 6371.0088
 _COORDINATE_FIELDS = ("longitude", "latitude")
@@ -292,6 +294,8 @@ def load_mua_resident_homes(population_csv: str | Path, mua_geojson: str | Path,
 def _print_progress(label: str, current: int, total: int, *, last: int = -1) -> int:
     """Render a compact progress bar and return the displayed percentage."""
     percent = int(100 * current / total) if total else 100
+    if report_progress(label, current, total):
+        return percent
     if percent == last and current != total:
         return last
     width = 28
@@ -933,6 +937,8 @@ class MobileVaccinationOptimizer:
     def _print_budget_progress(self, budget: int, current: int, total: int, detail: str, *, complete: bool = False) -> None:
         """Render one in-place search bar for a single fleet budget."""
 
+        if report_progress(f"Optimizing for k = {budget}", min(current, total), total):
+            return
         if not self.verbose:
             return
         current = min(current, total)

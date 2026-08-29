@@ -8,7 +8,7 @@ import math
 import re
 import shutil
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Mapping
 
 import matplotlib
 from PIL import Image, ImageOps
@@ -17,6 +17,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from vaxim.mobility.weekly_validation import validate_weekly_assignment
+from vaxim.progress import report_progress
 from vaxim.routing import NoPathError, load_road_graph
 from vaxim.deployment.mua_optimizer import _load_mua_geometries
 from vaxim.deployment.optimizer import Location, _point_in_geojson, geodesic_distance_km, load_client_activity_locations, load_poi_locations
@@ -555,8 +556,16 @@ def _write_epsilon_triangle_map_html(output: Path, payload: str, center: tuple[f
         "const svg=document.getElementById('triangle'),pointLayer=document.getElementById('plan-points'),selector=document.getElementById('selector'),detailBox=document.getElementById('detail');let selected=null;",
         "const svg=document.getElementById('triangle'),colorCanvas=document.getElementById('triangle-colors'),pointLayer=document.getElementById('plan-points'),selector=document.getElementById('selector'),detailBox=document.getElementById('detail');function drawTriangleColors(){const context=colorCanvas.getContext('2d'),image=context.createImageData(300,270),red=[241,46,34],green=[79,190,65],blue=[41,49,217];for(let y=25;y<=225;y++){const coverage=(225-y)/200,left=150-120*(1-coverage),right=150+120*(1-coverage);for(let x=Math.ceil(left);x<=Math.floor(right);x++){const resources=(x-left)/(right-left)*(1-coverage),desert=1-coverage-resources,index=(y*300+x)*4;[0,1,2].forEach(channel=>image.data[index+channel]=Math.round(red[channel]*coverage+green[channel]*resources+blue[channel]*desert));image.data[index+3]=255}}context.putImageData(image,0,0)}drawTriangleColors();let selected=null;",
     )
+    document = document.replace(
+        "{icon:pinIcon()}).addTo(vans).bindPopup('Mobile vaccination van: '+site.id)",
+        "{icon:pinIcon(site.location_id)}).addTo(vans).bindPopup('Location '+site.location_id)",
+    ).replace(
+        "function pinIcon(){const icon='<svg width=\"30\" height=\"42\" viewBox=\"0 0 24 34\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z\" fill=\"#a855f7\" stroke=\"#fff\" stroke-width=\"1.4\"/><circle cx=\"12\" cy=\"12\" r=\"4.2\" fill=\"#fff\"/></svg>';",
+        "function pinIcon(number){const icon='<svg width=\"30\" height=\"42\" viewBox=\"0 0 24 34\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z\" fill=\"#a855f7\" stroke=\"#fff\" stroke-width=\"1.4\"/><circle cx=\"12\" cy=\"12\" r=\"6\" fill=\"#fff\"/><text x=\"12\" y=\"15\" text-anchor=\"middle\" font-family=\"system-ui\" font-size=\"7\" font-weight=\"700\" fill=\"#111\">'+number+'</text></svg>';",
+    )
     output.write_text(document.replace("__PAYLOAD__", payload).replace("__LAT__", f"{center[0]:.6f}").replace("__LON__", f"{center[1]:.6f}"), encoding="utf-8")
     themed_document = r'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ABM uptake flows</title><link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"><style>:root{color-scheme:dark;font:14px/1.35 system-ui,sans-serif;background:#07111d;color:#e9f2ff}*{box-sizing:border-box}body{margin:0}#map{height:100vh}.van-pin{background:transparent;border:0}#uptake-controls{position:fixed;z-index:1000;left:16px;top:16px;width:340px;padding:12px;border:1px solid #ffffff20;border-radius:10px;background:#0a1725e8;box-shadow:0 8px 30px #0008;backdrop-filter:blur(8px)}.panel-title{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;font-weight:650}.seed-row{display:flex;align-items:center;gap:6px;margin-top:10px;color:#cbd9e7;font-size:12px;font-weight:600}.seed-row select{border:1px solid #ffffff20;border-radius:6px;background:#a855f7;color:#e9f2ff;padding:6px 9px;font:inherit;cursor:pointer}.legend-row{margin-top:10px;padding-top:8px;border-top:1px solid #ffffff20;color:#cbd9e7;font-size:12px;line-height:1.5}.legend-line{display:inline-block;width:17px;border-top:3px solid #175cd3;vertical-align:middle;margin-right:6px}.legend-pin{display:inline-block;width:12px;height:16px;vertical-align:middle;margin-right:6px}</style></head><body><div id="map" aria-label="Synthetic ABM home-to-site uptake flows"></div><section id="uptake-controls" aria-label="ABM uptake flow controls"><div class="panel-title"><span>Simulated uptake flows</span><strong id="flow-count"></strong></div><div class="seed-row"><label for="seed">Simulation run</label><select id="seed"><option value="all">All runs</option></select></div><div class="legend-row"><span class="legend-line"></span>Straight-line home-to-site trips<br><span class="legend-pin"><svg viewBox="0 0 24 34" aria-hidden="true"><path d="M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z" fill="#175cd3" stroke="#fff" stroke-width="1.4"/><circle cx="12" cy="12" r="4.2" fill="#fff"/></svg></span>Mobile vaccination sites</div></section><script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script>const data=__PAYLOAD__,map=L.map('map').setView([__LAT__,__LON__],10);L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}).addTo(map);const select=document.getElementById('seed'),count=document.getElementById('flow-count'),seeds=[...new Set(data.flows.map(flow=>flow[4]))].sort((a,b)=>a-b);seeds.forEach(seed=>{const option=document.createElement('option');option.value=seed;option.textContent='Run '+seed;select.appendChild(option)});const FlowLayer=L.Layer.extend({onAdd(map){this.map=map;this.canvas=L.DomUtil.create('canvas','leaflet-zoom-animated');map.getPanes().overlayPane.appendChild(this.canvas);map.on('moveend zoomend resize',this.redraw,this);this.redraw()},onRemove(map){map.getPanes().overlayPane.removeChild(this.canvas);map.off('moveend zoomend resize',this.redraw,this)},redraw(){const size=this.map.getSize(),top=this.map.containerPointToLayerPoint([0,0]);this.canvas.width=size.x;this.canvas.height=size.y;L.DomUtil.setPosition(this.canvas,top);const ctx=this.canvas.getContext('2d'),wanted=select.value;ctx.clearRect(0,0,size.x,size.y);ctx.strokeStyle='rgba(23,92,211,.045)';ctx.lineWidth=1;ctx.beginPath();let visible=0;for(const flow of data.flows){if(wanted!=='all'&&String(flow[4])!==wanted)continue;const home=this.map.latLngToContainerPoint([flow[0],flow[1]]),site=this.map.latLngToContainerPoint([flow[2],flow[3]]);ctx.moveTo(home.x,home.y);ctx.lineTo(site.x,site.y);visible++}ctx.stroke();count.textContent=wanted==='all'?'All runs':'Run '+wanted}});const layer=new FlowLayer().addTo(map);select.onchange=()=>layer.redraw();function pinIcon(){const svg='<svg width="30" height="42" viewBox="0 0 24 34" xmlns="http://www.w3.org/2000/svg"><path d="M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z" fill="#175cd3" stroke="#fff" stroke-width="1.4"/><circle cx="12" cy="12" r="4.2" fill="#fff"/></svg>';return L.divIcon({className:'van-pin',html:svg,iconSize:[30,42],iconAnchor:[15,42],popupAnchor:[0,-38]})}data.outlets.forEach(site=>L.marker([site.lat,site.lon],{icon:pinIcon()}).addTo(map).bindPopup('Mobile vaccination site: '+site.label));</script></body></html>'''
+    return output
     # This legacy template is retained here temporarily for source-history
     # compatibility; the epsilon map continues with its own document below.
 
@@ -595,10 +604,13 @@ def generate_epsilon_triangle_map(
         except (KeyError, TypeError, ValueError):
             continue
         sites = [
-            {"lat": float(row["latitude"]), "lon": float(row["longitude"]), "id": row.get("site_name") or row.get("site_id") or "Parking location"}
+            {"lat": float(row["latitude"]), "lon": float(row["longitude"]), "source_id": row.get("site_id") or ""}
             for row in profile_rows
             if row.get("row_type") in {"mobile_van", "routine_van", "mua_van"} and row.get("latitude") and row.get("longitude")
         ]
+        sites.sort(key=lambda site: str(site["source_id"]))
+        for location_id, site in enumerate(sites, start=1):
+            site["location_id"] = location_id
         try:
             radius_m = float(common.get("radius_km") or 0) * 1000
         except ValueError:
@@ -712,7 +724,9 @@ def generate_abm_uptake_map(
         str(item.get("outlet_id")): (float(item["latitude"]), float(item["longitude"]), str(item.get("label") or "Unnamed MUA parking site"))
         for item in summary.get("outlets", []) if item.get("outlet_id") and item.get("latitude") is not None and item.get("longitude") is not None
     }
-    outlet_items = list(outlets.items())
+    # Match the selected-candidate convention: location IDs are one-based and
+    # ordered by the stable internal site key.  The raw key stays out of the UI.
+    outlet_items = sorted(outlets.items())
     outlet_index = {outlet_id: index for index, (outlet_id, _) in enumerate(outlet_items)}
     flows: list[list[float | int]] = []
     with events_path.open(newline="", encoding="utf-8-sig") as handle:
@@ -729,7 +743,7 @@ def generate_abm_uptake_map(
         raise ValueError("ABM events contain no mappable home-to-site uptake trips; rerun the ABM with home coordinates.")
     points = [(flow[0], flow[1]) for flow in flows] + [(item[0], item[1]) for item in outlets.values()]
     center = (sum(point[0] for point in points) / len(points), sum(point[1] for point in points) / len(points))
-    payload = json.dumps({"flows": flows, "outlets": [{"lat": value[0], "lon": value[1], "label": value[2], "index": index} for index, (_, value) in enumerate(outlet_items)], "boundary": boundary}, separators=(",", ":")).replace("</", "<\\/")
+    payload = json.dumps({"flows": flows, "outlets": [{"lat": value[0], "lon": value[1], "label": f"Location {index + 1}", "location_id": index + 1, "index": index} for index, (_, value) in enumerate(outlet_items)], "boundary": boundary}, separators=(",", ":")).replace("</", "<\\/")
     output = Path(output_path) if output_path else events_path.with_name("vaccination_uptake_map.html")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ABM uptake flows</title><link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"><style>body{{margin:0;font-family:system-ui}}#controls{{padding:8px 16px;background:#fff;position:relative;z-index:2}}#map{{height:calc(100vh - 58px);min-height:480px}}.site{{background:transparent;border:0}}</style></head><body><div id="controls"><strong>Simulated home-to-site uptake flows</strong> <label>Seed <select id="seed"><option value="all">All runs</option></select></label></div><div id="map"></div><script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script>const data={payload},map=L.map('map').setView([{center[0]:.6f},{center[1]:.6f}],10);L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',{{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}}).addTo(map);const select=document.getElementById('seed'),seeds=[...new Set(data.flows.map(f=>f[4]))].sort((a,b)=>a-b);seeds.forEach(seed=>{{const o=document.createElement('option');o.value=seed;o.textContent='Run '+seed;select.appendChild(o)}});const FlowLayer=L.Layer.extend({{onAdd(map){{this.map=map;this.canvas=L.DomUtil.create('canvas','leaflet-zoom-animated');map.getPanes().overlayPane.appendChild(this.canvas);map.on('moveend zoomend resize',this.redraw,this);this.redraw()}},onRemove(map){{map.getPanes().overlayPane.removeChild(this.canvas);map.off('moveend zoomend resize',this.redraw,this)}},redraw(){{const size=this.map.getSize(),top=this.map.containerPointToLayerPoint([0,0]);this.canvas.width=size.x;this.canvas.height=size.y;L.DomUtil.setPosition(this.canvas,top);const ctx=this.canvas.getContext('2d'),wanted=select.value;ctx.clearRect(0,0,size.x,size.y);ctx.strokeStyle='rgba(23,92,211,.035)';ctx.lineWidth=1;ctx.beginPath();for(const f of data.flows){{if(wanted!=='all'&&String(f[4])!==wanted)continue;const a=this.map.latLngToContainerPoint([f[0],f[1]]),b=this.map.latLngToContainerPoint([f[2],f[3]]);ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y)}}ctx.stroke()}}}});const layer=new FlowLayer().addTo(map);select.onchange=()=>layer.redraw();data.outlets.forEach(site=>{{const icon=L.divIcon({{className:'site',html:'<svg width="24" height="34" viewBox="0 0 24 34" xmlns="http://www.w3.org/2000/svg"><path d="M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z" fill="#b42318" stroke="#fff" stroke-width="1.4"/></svg>',iconSize:[24,34],iconAnchor:[12,34]}});L.marker([site.lat,site.lon],{{icon}}).addTo(map).bindPopup(site.label)}});const legend=L.control({{position:'bottomleft'}});legend.onAdd=()=>{{const box=L.DomUtil.create('div');box.style.cssText='background:#fff;padding:8px';box.textContent='Blue lines: simulated home-to-site trips · Red pins: selected sites';return box}};legend.addTo(map);</script></body></html>''', encoding="utf-8")
@@ -752,7 +766,7 @@ if(data.boundary)L.geoJSON(data.boundary,{style:{color:'#000',weight:3,fillOpaci
 const select=document.querySelector('#seed'),flowCount=document.querySelector('#flow-count'),seeds=[...new Set(data.flows.map(flow=>flow[4]))].sort((a,b)=>a-b);seeds.forEach(seed=>{const option=document.createElement('option');option.value=seed;option.textContent='Run '+seed;select.appendChild(option)});
 const FlowLayer=L.Layer.extend({onAdd(map){this.map=map;this.canvas=L.DomUtil.create('canvas','leaflet-zoom-animated');map.getPanes().overlayPane.appendChild(this.canvas);map.on('moveend zoomend resize',this.redraw,this);this.redraw()},onRemove(map){map.getPanes().overlayPane.removeChild(this.canvas);map.off('moveend zoomend resize',this.redraw,this)},redraw(){const size=this.map.getSize(),top=this.map.containerPointToLayerPoint([0,0]),wanted=select.value,visible=data.flows.filter(flow=>wanted==='all'||String(flow[4])===wanted);this.canvas.width=size.x;this.canvas.height=size.y;L.DomUtil.setPosition(this.canvas,top);const ctx=this.canvas.getContext('2d');ctx.clearRect(0,0,size.x,size.y);colors.forEach((color,index)=>{ctx.strokeStyle=color;ctx.globalAlpha=.035;ctx.lineWidth=1;ctx.beginPath();visible.forEach(flow=>{if(flow[5]%colors.length!==index) return;const home=this.map.latLngToContainerPoint([flow[0],flow[1]]),site=this.map.latLngToContainerPoint([flow[2],flow[3]]);ctx.moveTo(home.x,home.y);ctx.lineTo(site.x,site.y)});ctx.stroke()});ctx.globalAlpha=1;flowCount.textContent=wanted==='all'?'All runs':'Run '+wanted}});const layer=new FlowLayer().addTo(map);select.onchange=()=>layer.redraw();
 function numberedPin(number,color){return L.divIcon({className:'stop-marker',iconSize:[30,42],iconAnchor:[15,42],html:`<svg width="30" height="42" viewBox="0 0 24 34" xmlns="http://www.w3.org/2000/svg"><path d="M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z" fill="${color}" stroke="#fff" stroke-width="1.4"/><circle cx="12" cy="12" r="6" fill="#fff"/><text x="12" y="15" text-anchor="middle" font-family="system-ui" font-size="7" font-weight="700">${number}</text></svg>`})}
-data.outlets.forEach(site=>L.marker([site.lat,site.lon],{icon:numberedPin(site.index+1,colors[site.index%colors.length])}).addTo(map).bindPopup('Mobile vaccination site: '+site.label));
+data.outlets.forEach(site=>L.marker([site.lat,site.lon],{icon:numberedPin(site.location_id,colors[site.index%colors.length])}).addTo(map).bindPopup('Mobile vaccination site: '+site.label));
 const legend=L.control({position:'bottomleft'});legend.onAdd=()=>{const box=L.DomUtil.create('div','legend');box.innerHTML='Straight-line simulated home-to-site trips<br>Markers use the route-map site palette<br>Black: county boundary';L.DomEvent.disableClickPropagation(box);L.DomEvent.disableScrollPropagation(box);return box};legend.addTo(map);
 </script></body></html>'''
     output.write_text(document.replace("__PAYLOAD__", payload).replace("__LAT__", f"{center[0]:.6f}").replace("__LON__", f"{center[1]:.6f}"), encoding="utf-8")
@@ -858,6 +872,7 @@ def generate_vaccination_route_map(
     mua_geojson: str | Path | None = None,
     county_boundary_json: str | Path | None = None,
     output_path: str | Path | None = None,
+    location_ids: Mapping[str, int] | None = None,
 ) -> Path:
     """Write a static Leaflet map of scheduled vans over A*-derived road paths.
 
@@ -877,6 +892,13 @@ def generate_vaccination_route_map(
     trips = schedule.get("trips") if isinstance(schedule, dict) else None
     if not isinstance(trips, list) or not trips:
         raise ValueError("schedule JSON contains no trips")
+    if location_ids is None:
+        raw_site_ids = {
+            str(stop.get("stop_id", "")).removeprefix("stop:").split("#", 1)[0]
+            for trip in trips if isinstance(trip, dict)
+            for stop in (trip.get("stops") or []) if isinstance(stop, dict)
+        }
+        location_ids = {site_id: index for index, site_id in enumerate(sorted(raw_site_ids), start=1)}
     with healthcare_path.open(newline="", encoding="utf-8-sig") as handle:
         healthcare = [row for row in csv.DictReader(handle) if row.get("latitude") and row.get("longitude")]
     depots: dict[str, tuple[float, float]] = {}
@@ -892,7 +914,20 @@ def generate_vaccination_route_map(
             int(item.get("trip_number", 0)),
         ),
     )
-    print(f"Routes: [{'-' * 24}] 0/{len(ordered_trips)}", end="\r", flush=True)
+    def show_route_progress(completed: int) -> None:
+        """Report to the workspace UI, or retain the CLI's in-place bar."""
+
+        total = len(ordered_trips)
+        if report_progress("Routes", completed, total):
+            return
+        filled = round(24 * completed / total) if total else 24
+        print(
+            f"    Routes: [{'#' * filled}{'-' * (24 - filled)}] {completed}/{total}",
+            end="\r",
+            flush=True,
+        )
+
+    show_route_progress(0)
     graph = load_road_graph(edge_path)
     routes: dict[str, dict[str, object]] = {}
     day_dates = sorted({str(trip.get("date", "")) for trip in trips if isinstance(trip, dict)})
@@ -908,13 +943,7 @@ def generate_vaccination_route_map(
         date = str(raw_trip.get("date", ""))
         stops = raw_trip.get("stops")
         if not isinstance(stops, list) or not stops:
-            filled = round(24 * trip_index / len(ordered_trips))
-            print(
-                f"    Routes: [{'#' * filled}{'-' * (24 - filled)}] "
-                f"{trip_index}/{len(ordered_trips)}",
-                end="\r",
-                flush=True,
-            )
+            show_route_progress(trip_index)
             continue
         route = routes.setdefault(
             van_id,
@@ -925,8 +954,13 @@ def generate_vaccination_route_map(
             if not isinstance(stop, dict):
                 raise ValueError(f"Trip for {van_id} contains an invalid stop")
             try:
+                source_id = str(stop["stop_id"]).removeprefix("stop:").split("#", 1)[0]
+                location_id = location_ids.get(source_id)
+                if location_id is None:
+                    raise ValueError(f"Stop {source_id!r} has no selected-candidate location ID")
                 visit_stops.append({
-                    "id": str(stop.get("display_name") or stop["stop_id"]), "lat": float(stop["latitude"]), "lon": float(stop["longitude"]),
+                    "id": f"Location {location_id}", "location_id": location_id,
+                    "lat": float(stop["latitude"]), "lon": float(stop["longitude"]),
                     "doses": int(stop.get("doses_delivered", 0)), "service_minutes": int(stop.get("service_minutes", 0)),
                 })
             except (KeyError, TypeError, ValueError) as exc:
@@ -960,11 +994,10 @@ def generate_vaccination_route_map(
             trip_paths.append((path, meters))
         route["stops"].append({
             "id": depot_id, "lat": depots[depot_id][0], "lon": depots[depot_id][1],
-            "number": len(route["stops"]) + 1, "kind": "depot_start", "day": day_indices[date],
+            "number": 0, "kind": "depot_start", "day": day_indices[date],
         })
-        stop_offset = len(route["stops"])
-        for number, stop in enumerate(visit_stops, stop_offset + 1):
-            route["stops"].append({**stop, "number": number, "day": day_indices[date]})
+        for stop in visit_stops:
+            route["stops"].append({**stop, "number": stop["location_id"], "day": day_indices[date]})
             all_points.append({"lat": stop["lat"], "lon": stop["lon"]})
 
         clock_key = (van_id, date)
@@ -1007,7 +1040,7 @@ def generate_vaccination_route_map(
                 route["animation"].append({
                     "day": day_indices[date], "start": clock, "end": clock + dwell,
                     "kind": "dwell", "lat": stop["lat"], "lon": stop["lon"],
-                    "number": stop_offset + leg_index + 1, "stop_id": stop["id"],
+                    "number": stop["location_id"], "stop_id": stop["id"],
                 })
                 clock += dwell
         day_clocks[clock_key] = clock
@@ -1019,17 +1052,11 @@ def generate_vaccination_route_map(
         })
         route["stops"].append({
             "id": depot_id, "lat": depots[depot_id][0], "lon": depots[depot_id][1],
-            "number": len(route["stops"]) + 1, "kind": "depot_return", "day": day_indices[date],
+            "number": 0, "kind": "depot_return", "day": day_indices[date],
         })
         route["last_depot_id"] = depot_id
         all_points.append({"lat": depots[depot_id][0], "lon": depots[depot_id][1]})
-        filled = round(24 * trip_index / len(ordered_trips))
-        print(
-            f"    Routes: [{'#' * filled}{'-' * (24 - filled)}] "
-            f"{trip_index}/{len(ordered_trips)}",
-            end="\r",
-            flush=True,
-        )
+        show_route_progress(trip_index)
     if not routes:
         raise ValueError("schedule JSON has no trips with stops")
     # Fill each midnight-to-midnight day so every van remains visible and
@@ -1129,7 +1156,7 @@ def generate_vaccination_route_map(
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
 :root{color-scheme:dark;font:14px/1.35 system-ui,sans-serif;background:#07111d;color:#e9f2ff}*{box-sizing:border-box}body{margin:0}#map{height:100vh}.leaflet-popup-content button{margin-top:8px}
-.mode-toggle{position:fixed;z-index:1000;top:16px;left:50%;transform:translateX(-50%);display:flex;width:250px;padding:6px;border:1px solid #ffffff20;border-radius:999px;background:#0a1725e8;box-shadow:0 8px 30px #0008;backdrop-filter:blur(8px)}.mode-toggle::before{content:"";position:absolute;z-index:0;top:6px;bottom:6px;left:6px;width:calc(50% - 6px);border-radius:999px;background:#a855f7;box-shadow:0 1px 5px #0002;transition:transform .24s ease}.mode-toggle.animation::before{transform:translateX(100%)}.mode-toggle button{position:relative;z-index:1;flex:1;border:0;border-radius:999px;padding:10px 15px;background:transparent;color:#e9f2ff;font:600 15px system-ui;cursor:pointer}.mode-toggle button.active{background:transparent;color:#e9f2ff}.legend-row{display:flex;align-items:center;gap:6px;line-height:20px;font-size:12px;color:#cbd9e7}.legend-icon{display:inline-flex;width:18px;height:18px;align-items:center;justify-content:center;flex:0 0 18px}.legend-dot{width:9px;height:9px;border-radius:50%;background:#18794e}.legend-square{width:12px;height:12px;background:rgba(182,95,207,.16);border:1px solid rgb(122,62,157)}.legend-pin{width:14px;height:16px}.legend-line{width:17px;border-top:3px solid #000}
+.mode-toggle{display:none!important}.mode-toggle::before{content:"";position:absolute;z-index:0;top:6px;bottom:6px;left:6px;width:calc(50% - 6px);border-radius:999px;background:#a855f7;box-shadow:0 1px 5px #0002;transition:transform .24s ease}.mode-toggle.animation::before{transform:translateX(100%)}.mode-toggle button{position:relative;z-index:1;flex:1;border:0;border-radius:999px;padding:10px 15px;background:transparent;color:#e9f2ff;font:600 15px system-ui;cursor:pointer}.mode-toggle button.active{background:transparent;color:#e9f2ff}.legend-row{display:flex;align-items:center;gap:6px;line-height:20px;font-size:12px;color:#cbd9e7}.legend-icon{display:inline-flex;width:18px;height:18px;align-items:center;justify-content:center;flex:0 0 18px}.legend-dot{width:9px;height:9px;border-radius:50%;background:#18794e}.legend-square{width:12px;height:12px;background:rgba(182,95,207,.16);border:1px solid rgb(122,62,157)}.legend-pin{width:14px;height:16px}.legend-line{width:17px;border-top:3px solid #000}
 #animation-controls{position:fixed;z-index:1000;left:16px;top:16px;width:340px;padding:12px;border:1px solid #ffffff20;border-radius:10px;background:#0a1725e8;box-shadow:0 8px 30px #0008;backdrop-filter:blur(8px);display:none}.timeline-top{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;font-weight:650}.timeline-buttons{display:flex;align-items:center;gap:5px;margin-top:9px}.timeline-buttons button,.timeline-buttons select,#clear-isolation{border:1px solid #ffffff20;border-radius:6px;background:#a855f7;color:#e9f2ff;padding:6px 9px;font:inherit;cursor:pointer}.timeline-buttons button{font-size:16px;line-height:1}#timeline{width:100%;accent-color:#a855f7;margin:10px 0 3px}.time-row{display:flex;justify-content:space-between;color:#a9bed2;font-size:12px}.skip-night{display:block;margin-top:9px;color:#cbd9e7;font-size:12px;font-weight:600}.skip-night input{accent-color:#a855f7}.van-marker{background:transparent;border:0}.depot-badge{position:absolute;left:50%;top:29px;transform:translateX(-50%);white-space:nowrap;border-radius:999px;background:#18334b;color:#e9f2ff;padding:2px 5px;font:600 9px system-ui;box-shadow:0 1px 3px #0005}.stop-marker{background:transparent;border:0}.isolation{margin-top:8px;font-size:12px;color:#cbd9e7}.legend{background:#0a1725e8;color:#e9f2ff;padding:8px;border:1px solid #ffffff20;border-radius:10px;box-shadow:0 8px 30px #0008;backdrop-filter:blur(8px);line-height:1.35}
 </style></head><body>
 <div id="map" aria-label="Vaccination van routes map"></div>
@@ -1142,7 +1169,7 @@ const esc=value=>String(value).replace(/[&<>"']/g,character=>({'&':'&amp;','<':'
 const muaLayer=L.geoJSON(null,{style:{color:'#7a3e9d',weight:2,fillColor:'#b65fcf',fillOpacity:.16}}).addTo(map);if(data.boundary){const county={type:'Feature',properties:{},geometry:data.boundary};data.mua.features.forEach(feature=>{try{const clipped=turf.intersect(feature,county);if(clipped)muaLayer.addData(clipped)}catch(error){console.warn('Unable to clip MUA feature',error)}});L.geoJSON(data.boundary,{style:{color:'#000',weight:3,fillOpacity:0}}).addTo(map)}else muaLayer.addData(data.mua);data.health.forEach(location=>L.circleMarker([+location.latitude,+location.longitude],{radius:3,color:'#18794e',fillOpacity:.75}).addTo(map).bindPopup('Healthcare/depot: '+esc(location.name||location.source_id)));
 const staticRoutes=L.layerGroup().addTo(map),animationVans=L.layerGroup(),animationStops=L.layerGroup();
 const routeById=new Map(data.routes.map((route,index)=>[route.van_id,{route,color:colors[index%colors.length]}]));let animationMode=false,playing=false,campaignMinute=480,isolateId=null,lastFrame=null;
-const modeToggle=document.querySelector('.mode-toggle'),modeMap=document.querySelector('#map-mode'),modeAnimation=document.querySelector('#animation-mode'),controls=document.querySelector('#animation-controls'),slider=document.querySelector('#timeline'),dateLabel=document.querySelector('#date-label'),clockLabel=document.querySelector('#clock-label'),isolation=document.querySelector('#isolation'),timelineStart=document.querySelector('#timeline-start'),timelineEnd=document.querySelector('#timeline-end'),skipNight=document.querySelector('#skip-night');timelineStart.textContent=data.dates[0]||'Start';timelineEnd.textContent=data.dates.at(-1)||'End';
+const modeToggle=document.querySelector('.mode-toggle'),modeMap=document.querySelector('#map-mode'),modeAnimation=document.querySelector('#animation-mode'),controls=document.querySelector('#animation-controls'),slider=document.querySelector('#timeline'),dateLabel=document.querySelector('#date-label'),clockLabel=document.querySelector('#clock-label'),isolation=document.querySelector('#isolation'),timelineStart=document.querySelector('#timeline-start'),timelineEnd=document.querySelector('#timeline-end'),skipNight=document.querySelector('#skip-night');if(new URLSearchParams(location.search).get('embed')==='workspace')modeToggle.hidden=true;timelineStart.textContent=data.dates[0]||'Start';timelineEnd.textContent=data.dates.at(-1)||'End';
 function numberedPin(number,color){return L.divIcon({className:'stop-marker',iconSize:[30,42],iconAnchor:[15,42],html:`<svg width="30" height="42" viewBox="0 0 24 34" xmlns="http://www.w3.org/2000/svg"><path d="M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z" fill="${color}" stroke="#fff" stroke-width="1.4"/><circle cx="12" cy="12" r="6" fill="#fff"/><text x="12" y="15" text-anchor="middle" font-family="system-ui" font-size="7" font-weight="700">${number}</text></svg>`})}
 function vanIcon(color,atDepot=false){return L.divIcon({className:'van-marker',iconSize:[34,30],iconAnchor:[17,15],popupAnchor:[0,-13],html:`${atDepot?'<span class="depot-badge">At depot</span>':''}<svg width="34" height="30" viewBox="0 0 34 30" xmlns="http://www.w3.org/2000/svg"><rect x="3" y="7" width="23" height="14" rx="3" fill="${color}" stroke="#fff" stroke-width="2"/><path d="M26 11h4l3 4v6h-7z" fill="${color}" stroke="#fff" stroke-width="2"/><circle cx="10" cy="23" r="3" fill="#172b4d"/><circle cx="27" cy="23" r="3" fill="#172b4d"/></svg>`})}
 function mapsUrl(trip){const depot=`${trip.depot_lat},${trip.depot_lon}`,waypoints=trip.stops.map(stop=>`${stop.lat},${stop.lon}`).join('|'),params=new URLSearchParams({api:'1',origin:depot,destination:depot,travelmode:'driving'});if(waypoints)params.set('waypoints',waypoints);return `https://www.google.com/maps/dir/?${params}`}
@@ -1165,10 +1192,12 @@ function moveDay(delta){campaignMinute=Math.max(0,Math.min(data.dates.length*144
 modeMap.onclick=()=>setMode(false);modeAnimation.onclick=()=>setMode(true);slider.oninput=()=>{campaignMinute=campaignTime(Number(slider.value));renderAnimation()};skipNight.onchange=renderAnimation;document.querySelector('#previous-day').onclick=()=>moveDay(-1);document.querySelector('#next-day').onclick=()=>moveDay(1);document.querySelector('#clear-isolation').onclick=()=>isolateVan(null);
 document.querySelector('#play').onclick=()=>{playing=!playing;document.querySelector('#play').textContent=playing?'❚❚':'▶';lastFrame=null;if(playing)requestAnimationFrame(tick)};
 function tick(timestamp){if(!playing)return;if(lastFrame!==null){const speed=Number(document.querySelector('#speed').value),elapsed=(timestamp-lastFrame)/1000;campaignMinute+=elapsed*60*speed*playbackMultiplier();if(campaignMinute>data.dates.length*1440-1){campaignMinute=data.dates.length*1440-1;playing=false;document.querySelector('#play').textContent='▶'}renderAnimation()}lastFrame=timestamp;if(playing)requestAnimationFrame(tick)}
+setMode(new URLSearchParams(location.search).get('mode')==='animation');
 const legend=L.control({position:'bottomleft'});legend.onAdd=()=>{const box=L.DomUtil.create('div','legend');box.innerHTML='<b>Vaccination routes</b><div class="legend-row"><span class="legend-icon"><span class="legend-dot"></span></span>Existing healthcare/depot</div><div class="legend-row"><span class="legend-icon"><svg class="legend-pin" viewBox="0 0 24 34" aria-hidden="true"><path d="M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z" fill="#175cd3" stroke="#fff" stroke-width="1.4"/><circle cx="12" cy="12" r="4.2" fill="#fff"/></svg></span>Mobile van</div><div class="legend-row"><span class="legend-icon"><span class="legend-square"></span></span>HRSA MUA/P</div><div class="legend-row"><span class="legend-icon"><span class="legend-line"></span></span>County boundary</div><small>Map: routes and stops<br>Animation: vans follow paths</small>';return box};legend.addTo(map);
 </script></body></html>'''
     output.write_text(document.replace("__PAYLOAD__", payload).replace("__LAT__", f"{center[0]:.6f}").replace("__LON__", f"{center[1]:.6f}"), encoding="utf-8")
-    print(f"    Routes: [{'#' * 24}] {len(ordered_trips)}/{len(ordered_trips)}", flush=True)
+    if not report_progress("Routes", len(ordered_trips), len(ordered_trips)):
+        print(f"    Routes: [{'#' * 24}] {len(ordered_trips)}/{len(ordered_trips)}", flush=True)
     return output
 
 

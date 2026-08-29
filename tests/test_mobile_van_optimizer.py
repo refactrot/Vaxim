@@ -23,6 +23,8 @@ from vaxim.deployment.optimizer import (
 )
 from vaxim.deployment.mua_optimizer import MuaPlacementInfeasibility, _distance, _homes_outside_healthcare_service, _select_and_snap_mua_clusters
 from vaxim.deployment.dual_optimizer import split_fleet_budget, triangle_mua_fraction
+from vaxim.deployment.terminal import MasterTerminal
+from vaxim.deployment.scenario import Artifact, PlacementCandidate, Scenario
 from vaxim.deployment.visualizations import (
     generate_all_optimizer_maps,
     generate_epsilon_triangle_map,
@@ -316,6 +318,8 @@ class MobileVanOptimizerTests(unittest.TestCase):
             self.assertIn("turf.intersect(feature,county)", content)
             self.assertIn('class="legend-line"', content)
             self.assertIn("County boundary", content)
+            self.assertIn('"location_id":1', content)
+            self.assertIn("pinIcon(site.location_id)", content)
 
     def test_split_triangle_uses_service_edge_for_routine_mua_ratio(self) -> None:
         self.assertEqual(split_fleet_budget(6, 0), (6, 0))
@@ -339,6 +343,51 @@ class MobileVanOptimizerTests(unittest.TestCase):
             plots = generate_split_triangle_tradeoff_plots(source)
             self.assertEqual(len(plots), 3)
             self.assertTrue(all(path.is_file() for path in plots.values()))
+
+    def test_common_uptake_phrasings_start_the_single_abm_workflow(self) -> None:
+        for message in (
+            "run the simulation",
+            "run the ABM",
+            "simulate uptake",
+            "rank the popularity of each site",
+        ):
+            self.assertTrue(MasterTerminal._natural_abm_setup_requested(message))
+
+    def test_completed_integrated_uptake_answers_popularity_ranking(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            summary = Path(temporary) / "vaccination_uptake_summary.json"
+            summary.write_text(json.dumps({
+                "metrics": {
+                    "vaccinated": {"mean": 9},
+                    "unmet_capacity": {"mean": 0},
+                    "no_visit": {"mean": 4},
+                },
+                "outlets": [
+                    {"outlet_id": "site_b", "label": "Beta Pharmacy"},
+                    {"outlet_id": "site_a", "label": "Alpha Library"},
+                ],
+                "site_arrivals": {
+                    "site_a": {"vaccinated": 6},
+                    "site_b": {"vaccinated": 3},
+                },
+            }), encoding="utf-8")
+            scenario = Scenario(selected_candidate_id="triangle_01")
+            scenario.add_candidate(PlacementCandidate(
+                id="triangle_01", source="triangle", title="triangle_01",
+                site_ids=["site_a", "site_b"],
+            ))
+            scenario.add_artifact(Artifact(
+                kind="uptake_simulation", producer="test",
+                paths={"uptake_summary": str(summary)},
+            ))
+
+            answer = MasterTerminal._abm_site_answer(
+                "how does vaccine uptake look, then rank the popularity of each site?", scenario,
+            )
+
+            self.assertIsNotNone(answer)
+            self.assertIn("1. Location 1; 2. Location 2", answer)
+            self.assertIn("relative simulated pattern", answer)
 
 
 if __name__ == "__main__":

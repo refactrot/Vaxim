@@ -20,6 +20,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from vaxim.routing import NoPathError, load_road_graph
+from vaxim.progress import report_progress, report_status
 
 from .sampling import representative_agent_ids
 
@@ -33,6 +34,8 @@ STATE_INDEX = {"Susceptible": 0, "Exposed": 1, "Infected": 2, "Infectious": 2, "
 
 def _progress(label: str, current: int, total: int) -> None:
     total = max(1, total)
+    if report_progress(label, current, total):
+        return
     if current != total and current % max(1, total // 100) != 0:
         return
     width, fraction = 28, min(1.0, current / total)
@@ -199,7 +202,7 @@ button:hover{background:#a855f7!important;filter:brightness(1.12)}button:disable
 select{background:#18334b!important;color:#e9f2ff!important;border:1px solid #ffffff20!important;border-radius:6px!important}
 input[type=range]{accent-color:#a855f7}#progress{color:#a9bed2!important}.legend-title{color:#e9f2ff}.legend-item{color:#cbd9e7}.legend-swatch{border-color:#ffffff55!important}
 #agent-card .close{color:#e9f2ff!important}#agent-card dt,#agent-card .muted{color:#a9bed2!important}#agent-card dd{color:#e9f2ff!important}
-#color-mode-widget{position:fixed;z-index:10;left:50%;bottom:24px;display:flex;align-items:center;width:260px;padding:5px;background:#101827!important;border:1px solid #a855f7!important;border-radius:999px!important;box-shadow:0 8px 30px #0008!important;transform:translateX(-50%)}#color-mode-widget::before{content:'';position:absolute;inset:5px auto 5px 5px;width:calc(50% - 5px);border-radius:999px;background:#a855f7;box-shadow:0 3px 10px #a855f766;transform:translateX(0);transition:transform .28s cubic-bezier(.2,.8,.2,1),background .2s ease}#color-mode-widget.vaccination-mode::before{transform:translateX(100%)}#color-mode-widget button{position:relative;z-index:1;width:50%!important;margin:0!important;padding:10px 8px!important;border:0!important;border-radius:999px!important;background:transparent!important;color:#cbd5e1!important;font-size:14px;font-weight:650;transition:color .22s ease,transform .22s ease}#color-mode-widget button:hover{filter:none!important;transform:translateY(-1px)}#color-mode-widget button.active{background:transparent!important;color:#fff!important}@media(max-width:900px){#color-mode-widget{bottom:94px;width:250px}}
+#color-mode-widget{position:fixed;z-index:10001;isolation:isolate;left:50%;bottom:24px;display:flex;align-items:center;width:260px;padding:5px;background:#101827!important;border:1px solid #a855f7!important;border-radius:999px!important;box-shadow:0 8px 30px #0008!important;transform:translateX(-50%)}#color-mode-widget::before{content:'';position:absolute;z-index:-1;pointer-events:none;inset:5px auto 5px 5px;width:calc(50% - 5px);border-radius:999px;background:#a855f7;box-shadow:0 3px 10px #a855f766;transform:translateX(0);transition:transform .28s cubic-bezier(.2,.8,.2,1),background .2s ease}#color-mode-widget.vaccination-mode::before{transform:translateX(100%)}#color-mode-widget button{position:relative;z-index:1;pointer-events:auto;width:50%!important;margin:0!important;padding:10px 8px!important;border:0!important;border-radius:999px!important;background:transparent!important;color:#cbd5e1!important;font-size:14px;font-weight:650;transition:color .22s ease,transform .22s ease}#color-mode-widget button:hover{filter:none!important;transform:translateY(-1px)}#color-mode-widget button.active{background:transparent!important;color:#fff!important}@media(max-width:900px){#color-mode-widget{bottom:94px;width:250px}}
 </style>"""
     if 'id="vaxim-widget-theme"' in document:
         start = document.index('<style id="vaxim-widget-theme">')
@@ -482,10 +485,6 @@ def _add_vaccination_color_mode(output: Path, population_path: Path | None = Non
     controls_anchor = '    <label>Dot size <input id="dot-size" type="range" min="1" max="24" step="1" value="4"><output id="dot-size-value">4</output></label>'
     if controls_anchor not in document:
         raise RuntimeError("Could not locate the ASSIP viewer controls for the color-mode toggle")
-    widget_anchor = '  </div>\n  <div id="legend">'
-    if widget_anchor not in document:
-        raise RuntimeError("Could not locate the ASSIP viewer controls for the separate color-mode widget")
-    document = document.replace(widget_anchor, '  </div>\n' + toggle + '  <div id="legend">', 1)
     legend_anchor = '<div id="legend"><div class="legend-title">Disease state</div></div>'
     if legend_anchor not in document:
         raise RuntimeError("Could not locate the ASSIP viewer legend for the color-mode toggle")
@@ -579,20 +578,25 @@ def generate_webgl_visualization(ticks_path: str | Path, road_edges_path: str | 
     """Use ASSIP-26's unmodified path router and WebGL renderer."""
     output = Path(output_html); output.parent.mkdir(parents=True, exist_ok=True)
     path_builder, renderer = _assip_script_modules()
-    print("Normalizing Vaxim road edges for the ASSIP router...", flush=True)
+    if not report_status("Normalizing road edges"):
+        print("Normalizing Vaxim road edges for the ASSIP router...", flush=True)
     nodes_path, edges_path = _assip_network_files(Path(road_edges_path), output.parent)
     trace_path = Path(ticks_path)
     if population_path is not None and max_agents is not None:
-        print(f"Selecting {max_agents:,} representative agents for the animation...", flush=True)
+        if not report_status("Selecting representative agents"):
+            print(f"Selecting {max_agents:,} representative agents for the animation...", flush=True)
         trace_path = _representative_tick_trace(trace_path, Path(population_path), output.parent, max_agents, seed)
-    print("Loading temporal ABM ticks and full SEIRD series...", flush=True)
+    if not report_status("Loading temporal ABM ticks"):
+        print("Loading temporal ABM ticks and full SEIRD series...", flush=True)
     ticks, nodes, series = path_builder.load_temporal_inputs(trace_path, nodes_path, max_agents=None if trace_path != Path(ticks_path) else max_agents, tick_minutes=tick_minutes)
     if seird_path is not None:
         series = load_seird_counts(seird_path)
     paths_path = output.with_name("need_agent_paths_temporal.csv")
-    print("Routing observed mobility changes on the road network...", flush=True)
+    if not report_status("Running batched Dijkstra"):
+        print("Routing observed mobility changes on the road network...", flush=True)
     path_builder.generate_temporal_paths(ticks, nodes, edges_path, paths_path, 8, max_agents, 16)
-    print("Rendering the original ASSIP-26 WebGL viewer...", flush=True)
+    if not report_status("Writing temporal paths"):
+        print("Rendering the original ASSIP-26 WebGL viewer...", flush=True)
     renderer.make_html(paths_path, output, "agent_id", "path", "disease_states", 45.0, max_agents, 30.0, 1, 200, series, None)
     _apply_vaxim_widget_theme(output)
     _add_vaccination_markers(output, vaccination_outlets or ())
