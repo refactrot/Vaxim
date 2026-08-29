@@ -124,6 +124,42 @@ def test_scenario_switch_preserves_event_cursor_and_does_not_leak_message(tmp_pa
     assert all(message.text != "/new" for message in original.ui.messages)
 
 
+def test_saved_scenarios_are_listed_and_can_be_selected_from_the_ui_api(tmp_path: Path) -> None:
+    scenarios = tmp_path / "scenarios"
+    controller = UIController(scenarios, use_llm=False)
+    first_id = controller.scenario.scenario_id
+    controller.scenario.request.city = "Hinds County"
+    controller.scenario.request.state = "MS"
+    controller._persist()
+
+    with TestClient(create_app(controller=controller)) as client:
+        created = client.post("/api/scenarios")
+        assert created.status_code == 201
+        state = created.json()
+        assert state["scenarios"][0]["label"] == "New scenario"
+        assert any(item["label"] == "Hinds County, MS Vaccination Plan" for item in state["scenarios"])
+
+        selected = client.post("/api/scenarios/select", json={"scenario_id": first_id})
+
+    assert selected.status_code == 200
+    assert selected.json()["scenario_id"] == first_id
+
+
+def test_active_scenario_can_be_deleted_and_replaced_with_a_blank_one(tmp_path: Path) -> None:
+    scenarios = tmp_path / "scenarios"
+    controller = UIController(scenarios, use_llm=False)
+    deleted_id = controller.scenario.scenario_id
+
+    with TestClient(create_app(controller=controller)) as client:
+        response = client.post("/api/scenarios/delete", json={"scenario_id": deleted_id})
+
+    assert response.status_code == 200
+    state = response.json()
+    assert state["scenario_id"] != deleted_id
+    assert not (scenarios / f"{deleted_id}.json").exists()
+    assert len(state["scenarios"]) == 1
+
+
 def test_cancel_endpoint_cancels_active_managed_job(tmp_path: Path) -> None:
     controller = UIController(tmp_path / "scenarios", use_llm=False)
     job = controller.scenario.add_job(JobRecord(kind="generate_population"))
@@ -150,6 +186,30 @@ def test_progress_events_reset_by_label_and_metadata_is_suppressed(tmp_path: Pat
         ("Running batched Dijkstra", 50),
         ("Writing temporal paths", 25),
     ]
+
+
+def test_state_rehydrates_the_latest_live_stage_after_an_event_reconnect(tmp_path: Path) -> None:
+    controller = UIController(tmp_path / "scenarios", use_llm=False)
+    assert controller.turn_lock.acquire(blocking=False)
+    try:
+        controller.active_turn_id = "turn"
+        controller._status("Selecting agent")
+        controller._job_event("Downloading Overture building inventory", None, None)
+        payload = controller.state_payload()
+    finally:
+        controller.turn_lock.release()
+
+    assert payload["busy"] is True
+    assert payload["live_event"] == {
+        "id": 2,
+        "turn_id": "turn",
+        "kind": "status",
+        "label": "Downloading Overture building inventory",
+        "text": "",
+        "percent": None,
+        "visualization": None,
+        "created_at": payload["live_event"]["created_at"],
+    }
 
 
 def test_registered_visualizations_are_served_but_traversal_is_blocked(tmp_path: Path) -> None:
@@ -219,3 +279,10 @@ def test_frontend_contains_requested_interaction_and_visual_contracts() -> None:
     assert "Worked for" in script
     assert "new URLSearchParams({embed: 'workspace'})" in script
     assert "parameters.set('mode', visualization.mode)" in script
+    assert "scenario-menu-button" in page
+    assert "scenario-menu" in styles
+    assert "/api/scenarios/select" in script
+    assert "/api/scenarios/delete" in script
+    assert "scenario-delete" in styles
+    assert "indeterminate-progress" in styles
+    assert "next.live_event" in script

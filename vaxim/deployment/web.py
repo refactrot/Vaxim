@@ -67,6 +67,10 @@ class MessageRequest(BaseModel):
     message: str = Field(min_length=1, max_length=20_000)
 
 
+class ScenarioSelectionRequest(BaseModel):
+    scenario_id: str = Field(min_length=1, max_length=128)
+
+
 class EventBroker:
     """Condition-backed event notification usable from worker threads."""
 
@@ -205,8 +209,18 @@ class UIController:
 
     def state_payload(self) -> dict:
         with self.state_lock:
+            busy = self.turn_lock.locked()
+            live_event = next(
+                (
+                    event
+                    for event in reversed(self.scenario.ui.events)
+                    if event.kind in {"status", "progress"}
+                ),
+                None,
+            ) if busy else None
             return {
                 "scenario_id": self.scenario.scenario_id,
+                "scenarios": self.scenario_choices(),
                 "messages": [item.model_dump(mode="json") for item in self.scenario.ui.messages],
                 "events": [item.model_dump(mode="json") for item in self.scenario.ui.events],
                 "visualizations": [
@@ -215,9 +229,65 @@ class UIController:
                     if key in self.scenario.ui.visualizations
                 ],
                 "active_visualization": self.scenario.ui.active_visualization,
-                "busy": self.turn_lock.locked(),
+                "busy": busy,
                 "cancellable": self.terminal._active_job(self.scenario) is not None,
+                # A reconnect can miss server-sent events that were emitted
+                # before the browser subscribed.  Keep the current live stage
+                # in the state response so the UI can rebuild its panel.
+                "live_event": live_event.model_dump(mode="json") if live_event else None,
             }
+
+    def scenario_choices(self) -> list[dict[str, str]]:
+        """Return the saved scenarios in menu order without exposing their files."""
+
+        choices: list[dict[str, str]] = []
+        for path in sorted(self.store.directory.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True):
+            try:
+                saved = self.store.load(path.stem)
+            except (OSError, ValueError):
+                continue
+            location = ", ".join(part for part in (saved.request.city, saved.request.state) if part)
+            choices.append({
+                "scenario_id": saved.scenario_id,
+                "label": f"{location} Vaccination Plan" if location else "New scenario",
+                "updated_at": saved.updated_at.isoformat(),
+            })
+        return choices
+
+    def select_scenario(self, scenario_id: str) -> None:
+        if self.turn_lock.locked():
+            raise RuntimeError("Vaxim is working on a request")
+        with self.state_lock:
+            self.terminal.scenario = self.store.load(scenario_id)
+            self._write_pointer(scenario_id)
+            self._sync_visualizations(publish=False)
+        self.broker.notify()
+
+    def create_scenario(self) -> None:
+        if self.turn_lock.locked():
+            raise RuntimeError("Vaxim is working on a request")
+        with self.state_lock:
+            self.terminal.scenario = Scenario()
+            self._persist()
+        self.broker.notify()
+
+    def delete_scenario(self, scenario_id: str) -> None:
+        """Remove one saved scenario, always leaving the browser with an active one."""
+
+        if self.turn_lock.locked():
+            raise RuntimeError("Vaxim is working on a request")
+        path = self.store.directory / f"{scenario_id}.json"
+        if path.parent.resolve() != self.store.directory.resolve() or not path.is_file():
+            raise FileNotFoundError(scenario_id)
+        with self.state_lock:
+            was_active = scenario_id == self.scenario.scenario_id
+            path.unlink()
+            if was_active:
+                remaining = sorted(self.store.directory.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True)
+                self.terminal.scenario = self.store.load(remaining[0].stem) if remaining else Scenario()
+                self._persist()
+            self._sync_visualizations(publish=False)
+        self.broker.notify()
 
     def events_after(self, event_id: int, timeout: float = 15.0) -> list[UIEvent]:
         with self.state_lock:
@@ -464,6 +534,34 @@ def create_app(
         if not controller.cancel_active():
             raise HTTPException(409, "No active job")
         return {"cancelled": True}
+
+    @app.post("/api/scenarios", status_code=201)
+    def new_scenario():
+        try:
+            controller.create_scenario()
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
+        return controller.state_payload()
+
+    @app.post("/api/scenarios/select")
+    def select_scenario(request: ScenarioSelectionRequest):
+        try:
+            controller.select_scenario(request.scenario_id)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except (FileNotFoundError, ValueError):
+            raise HTTPException(404, "Saved scenario not found") from None
+        return controller.state_payload()
+
+    @app.post("/api/scenarios/delete")
+    def delete_scenario(request: ScenarioSelectionRequest):
+        try:
+            controller.delete_scenario(request.scenario_id)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except FileNotFoundError:
+            raise HTTPException(404, "Saved scenario not found") from None
+        return controller.state_payload()
 
     @app.get("/api/events")
     async def events(after: int = Query(default=0, ge=0)):

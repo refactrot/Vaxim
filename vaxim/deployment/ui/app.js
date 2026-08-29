@@ -2,6 +2,8 @@ const workspace = document.querySelector('.workspace');
 const sidebar = document.querySelector('#sidebar');
 const sidebarOpen = document.querySelector('#sidebar-open');
 const sidebarClose = document.querySelector('#sidebar-close');
+const scenarioMenuButton = document.querySelector('#scenario-menu-button');
+const scenarioMenu = document.querySelector('#scenario-menu');
 const welcomeOpen = document.querySelector('#welcome-open');
 const conversation = document.querySelector('#conversation');
 const composer = document.querySelector('#composer');
@@ -35,6 +37,18 @@ function setSidebar(open) {
 
 sidebarOpen.addEventListener('click', () => setSidebar(true));
 sidebarClose.addEventListener('click', () => setSidebar(false));
+scenarioMenuButton.addEventListener('click', event => {
+  event.stopPropagation();
+  const open = scenarioMenu.hidden;
+  scenarioMenu.hidden = !open;
+  scenarioMenuButton.setAttribute('aria-expanded', String(open));
+});
+document.addEventListener('click', event => {
+  if (!scenarioMenu.hidden && !scenarioMenu.contains(event.target)) {
+    scenarioMenu.hidden = true;
+    scenarioMenuButton.setAttribute('aria-expanded', 'false');
+  }
+});
 welcomeOpen.addEventListener('click', () => setSidebar(true));
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && workspace.classList.contains('sidebar-visible')) setSidebar(false);
@@ -148,6 +162,11 @@ function showStatus(label) {
   waitingCursor.hidden = false;
   activeStatus.textContent = label;
   activeStatus.hidden = false;
+  progressCard.hidden = false;
+  progressLabel.textContent = label;
+  progressPercent.textContent = 'In progress';
+  progressFill.classList.add('indeterminate');
+  progressFill.style.width = '38%';
   scrollConversationToLatest();
 }
 
@@ -158,6 +177,7 @@ function showProgress(label, percent) {
   progressCard.hidden = false;
   progressLabel.textContent = label;
   progressPercent.textContent = `${percent}%`;
+  progressFill.classList.remove('indeterminate');
   progressFill.style.width = `${percent}%`;
   scrollConversationToLatest();
 }
@@ -206,6 +226,93 @@ function renderVisualizations(visualizations, activeKey, animateNew = false) {
   else { frame.hidden = true; welcome.hidden = false; }
 }
 
+function scenarioTimestamp(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '' : new Intl.DateTimeFormat(undefined, {
+    month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+  }).format(date);
+}
+
+function renderScenarioMenu(scenarios) {
+  scenarioMenu.replaceChildren(...scenarios.map(scenario => {
+    const item = document.createElement('div');
+    item.className = 'scenario-menu-item';
+    item.classList.toggle('active', scenario.scenario_id === state?.scenario_id);
+    const select = document.createElement('button');
+    select.type = 'button';
+    select.role = 'menuitem';
+    select.className = 'scenario-select';
+    select.setAttribute('aria-label', `Open ${scenario.label}`);
+    const label = document.createElement('span');
+    label.className = 'scenario-menu-label';
+    label.textContent = scenario.label;
+    const timestamp = document.createElement('time');
+    timestamp.className = 'scenario-menu-time';
+    timestamp.dateTime = scenario.updated_at;
+    timestamp.textContent = scenarioTimestamp(scenario.updated_at);
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'scenario-delete';
+    remove.setAttribute('aria-label', `Delete ${scenario.label}`);
+    remove.textContent = '🗑';
+    remove.addEventListener('click', event => {
+      event.stopPropagation();
+      deleteScenario(scenario.scenario_id, scenario.label);
+    });
+    select.append(label, timestamp);
+    select.addEventListener('click', () => activateScenario(scenario.scenario_id));
+    item.append(select, remove);
+    return item;
+  }));
+  const newItem = document.createElement('button');
+  newItem.type = 'button';
+  newItem.role = 'menuitem';
+  newItem.className = 'scenario-menu-new';
+  newItem.textContent = '+ New scenario';
+  newItem.addEventListener('click', createScenario);
+  scenarioMenu.append(newItem);
+}
+
+async function activateScenario(scenarioId) {
+  if (busy || scenarioId === state?.scenario_id) return;
+  try {
+    const response = await fetch('/api/scenarios/select', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({scenario_id: scenarioId}),
+    });
+    if (!response.ok) throw new Error(await response.text());
+    scenarioMenu.hidden = true;
+    scenarioMenuButton.setAttribute('aria-expanded', 'false');
+    await refreshState();
+  } catch (error) { showNotice('fallback', 'Vaxim could not open that saved scenario'); }
+}
+
+async function createScenario() {
+  if (busy) return;
+  try {
+    const response = await fetch('/api/scenarios', {method: 'POST'});
+    if (!response.ok) throw new Error(await response.text());
+    scenarioMenu.hidden = true;
+    scenarioMenuButton.setAttribute('aria-expanded', 'false');
+    await refreshState();
+  } catch (error) { showNotice('fallback', 'Vaxim could not start a new scenario'); }
+}
+
+async function deleteScenario(scenarioId, label) {
+  if (busy) return;
+  if (!window.confirm(`Delete ${label}? This cannot be undone.`)) return;
+  try {
+    const response = await fetch('/api/scenarios/delete', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({scenario_id: scenarioId}),
+    });
+    if (response.status === 404) {
+      showNotice('fallback', 'Restart Vaxim once to enable scenario deletion');
+      return;
+    }
+    if (!response.ok) throw new Error(await response.text());
+    await refreshState();
+  } catch (error) { showNotice('fallback', 'Vaxim could not delete that saved scenario'); }
+}
+
 async function refreshState({animateLast = false, animateTabs = false} = {}) {
   const response = await fetch('/api/state', {cache: 'no-store'});
   if (!response.ok) throw new Error('Unable to load Vaxim state');
@@ -215,7 +322,12 @@ async function refreshState({animateLast = false, animateTabs = false} = {}) {
   const newest = animateLast ? [...next.messages].reverse().find(item => item.role === 'assistant' && !previousAssistantIds.has(item.id)) : null;
   renderMessages(next.messages, newest?.id || null);
   renderVisualizations(next.visualizations, next.active_visualization, animateTabs);
+  renderScenarioMenu(next.scenarios || []);
   setBusy(next.busy);
+  if (next.busy && next.live_event) {
+    if (next.live_event.kind === 'progress') showProgress(next.live_event.label, next.live_event.percent);
+    else if (next.live_event.kind === 'status') showStatus(next.live_event.label);
+  }
   cancelButton.hidden = !next.cancellable;
   lastEventId = Math.max(lastEventId, ...next.events.map(item => item.id), 0);
 }

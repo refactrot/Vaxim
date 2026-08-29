@@ -706,6 +706,7 @@ def generate_abm_uptake_map(
     events_csv: str | Path,
     summary_json: str | Path,
     *,
+    mua_geojson: str | Path | None = None,
     county_boundary_json: str | Path | None = None,
     output_path: str | Path | None = None,
 ) -> Path:
@@ -720,6 +721,9 @@ def generate_abm_uptake_map(
         records = json.loads(Path(county_boundary_json).read_text(encoding="utf-8"))
         if isinstance(records, list) and records:
             boundary = records[0].get("geojson")
+    mua_data: object = {"type": "FeatureCollection", "features": []}
+    if mua_geojson and Path(mua_geojson).is_file():
+        mua_data = json.loads(Path(mua_geojson).read_text(encoding="utf-8"))
     outlets = {
         str(item.get("outlet_id")): (float(item["latitude"]), float(item["longitude"]), str(item.get("label") or "Unnamed MUA parking site"))
         for item in summary.get("outlets", []) if item.get("outlet_id") and item.get("latitude") is not None and item.get("longitude") is not None
@@ -743,7 +747,7 @@ def generate_abm_uptake_map(
         raise ValueError("ABM events contain no mappable home-to-site uptake trips; rerun the ABM with home coordinates.")
     points = [(flow[0], flow[1]) for flow in flows] + [(item[0], item[1]) for item in outlets.values()]
     center = (sum(point[0] for point in points) / len(points), sum(point[1] for point in points) / len(points))
-    payload = json.dumps({"flows": flows, "outlets": [{"lat": value[0], "lon": value[1], "label": f"Location {index + 1}", "location_id": index + 1, "index": index} for index, (_, value) in enumerate(outlet_items)], "boundary": boundary}, separators=(",", ":")).replace("</", "<\\/")
+    payload = json.dumps({"flows": flows, "outlets": [{"lat": value[0], "lon": value[1], "label": f"Location {index + 1}", "location_id": index + 1, "index": index} for index, (_, value) in enumerate(outlet_items)], "mua": mua_data, "boundary": boundary}, separators=(",", ":")).replace("</", "<\\/")
     output = Path(output_path) if output_path else events_path.with_name("vaccination_uptake_map.html")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ABM uptake flows</title><link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"><style>body{{margin:0;font-family:system-ui}}#controls{{padding:8px 16px;background:#fff;position:relative;z-index:2}}#map{{height:calc(100vh - 58px);min-height:480px}}.site{{background:transparent;border:0}}</style></head><body><div id="controls"><strong>Simulated home-to-site uptake flows</strong> <label>Seed <select id="seed"><option value="all">All runs</option></select></label></div><div id="map"></div><script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script>const data={payload},map=L.map('map').setView([{center[0]:.6f},{center[1]:.6f}],10);L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',{{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}}).addTo(map);const select=document.getElementById('seed'),seeds=[...new Set(data.flows.map(f=>f[4]))].sort((a,b)=>a-b);seeds.forEach(seed=>{{const o=document.createElement('option');o.value=seed;o.textContent='Run '+seed;select.appendChild(o)}});const FlowLayer=L.Layer.extend({{onAdd(map){{this.map=map;this.canvas=L.DomUtil.create('canvas','leaflet-zoom-animated');map.getPanes().overlayPane.appendChild(this.canvas);map.on('moveend zoomend resize',this.redraw,this);this.redraw()}},onRemove(map){{map.getPanes().overlayPane.removeChild(this.canvas);map.off('moveend zoomend resize',this.redraw,this)}},redraw(){{const size=this.map.getSize(),top=this.map.containerPointToLayerPoint([0,0]);this.canvas.width=size.x;this.canvas.height=size.y;L.DomUtil.setPosition(this.canvas,top);const ctx=this.canvas.getContext('2d'),wanted=select.value;ctx.clearRect(0,0,size.x,size.y);ctx.strokeStyle='rgba(23,92,211,.035)';ctx.lineWidth=1;ctx.beginPath();for(const f of data.flows){{if(wanted!=='all'&&String(f[4])!==wanted)continue;const a=this.map.latLngToContainerPoint([f[0],f[1]]),b=this.map.latLngToContainerPoint([f[2],f[3]]);ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y)}}ctx.stroke()}}}});const layer=new FlowLayer().addTo(map);select.onchange=()=>layer.redraw();data.outlets.forEach(site=>{{const icon=L.divIcon({{className:'site',html:'<svg width="24" height="34" viewBox="0 0 24 34" xmlns="http://www.w3.org/2000/svg"><path d="M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z" fill="#b42318" stroke="#fff" stroke-width="1.4"/></svg>',iconSize:[24,34],iconAnchor:[12,34]}});L.marker([site.lat,site.lon],{{icon}}).addTo(map).bindPopup(site.label)}});const legend=L.control({{position:'bottomleft'}});legend.onAdd=()=>{{const box=L.DomUtil.create('div');box.style.cssText='background:#fff;padding:8px';box.textContent='Blue lines: simulated home-to-site trips · Red pins: selected sites';return box}};legend.addTo(map);</script></body></html>''', encoding="utf-8")
@@ -759,15 +763,15 @@ def generate_abm_uptake_map(
 </style></head><body>
 <div id="map" aria-label="Synthetic ABM home-to-site uptake flows"></div>
 <section id="animation-controls" aria-label="Uptake controls"><div class="timeline-top"><span>Simulated home-to-site uptake</span><strong id="flow-count">All runs</strong></div><div class="timeline-buttons"><select id="seed" aria-label="Simulation seed"><option value="all">All runs</option></select></div></section>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script src="https://unpkg.com/@turf/turf@6.5.0/turf.min.js"></script><script>
 const data=__PAYLOAD__,map=L.map('map').setView([__LAT__,__LON__],10),colors=['#175cd3','#c4320a','#7a3e9d','#087443','#b42318','#026aa2'];
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
-if(data.boundary)L.geoJSON(data.boundary,{style:{color:'#000',weight:3,fillOpacity:0}}).addTo(map);
+const muaLayer=L.geoJSON(null,{style:{color:'#7a3e9d',weight:2,fillColor:'#b65fcf',fillOpacity:.16}}).addTo(map);if(data.boundary){const county={type:'Feature',properties:{},geometry:data.boundary};data.mua.features.forEach(feature=>{try{const clipped=turf.intersect(feature,county);if(clipped)muaLayer.addData(clipped)}catch(error){console.warn('Unable to clip MUA feature',error)}});L.geoJSON(data.boundary,{style:{color:'#000',weight:3,fillOpacity:0}}).addTo(map)}else muaLayer.addData(data.mua);
 const select=document.querySelector('#seed'),flowCount=document.querySelector('#flow-count'),seeds=[...new Set(data.flows.map(flow=>flow[4]))].sort((a,b)=>a-b);seeds.forEach(seed=>{const option=document.createElement('option');option.value=seed;option.textContent='Run '+seed;select.appendChild(option)});
 const FlowLayer=L.Layer.extend({onAdd(map){this.map=map;this.canvas=L.DomUtil.create('canvas','leaflet-zoom-animated');map.getPanes().overlayPane.appendChild(this.canvas);map.on('moveend zoomend resize',this.redraw,this);this.redraw()},onRemove(map){map.getPanes().overlayPane.removeChild(this.canvas);map.off('moveend zoomend resize',this.redraw,this)},redraw(){const size=this.map.getSize(),top=this.map.containerPointToLayerPoint([0,0]),wanted=select.value,visible=data.flows.filter(flow=>wanted==='all'||String(flow[4])===wanted);this.canvas.width=size.x;this.canvas.height=size.y;L.DomUtil.setPosition(this.canvas,top);const ctx=this.canvas.getContext('2d');ctx.clearRect(0,0,size.x,size.y);colors.forEach((color,index)=>{ctx.strokeStyle=color;ctx.globalAlpha=.035;ctx.lineWidth=1;ctx.beginPath();visible.forEach(flow=>{if(flow[5]%colors.length!==index) return;const home=this.map.latLngToContainerPoint([flow[0],flow[1]]),site=this.map.latLngToContainerPoint([flow[2],flow[3]]);ctx.moveTo(home.x,home.y);ctx.lineTo(site.x,site.y)});ctx.stroke()});ctx.globalAlpha=1;flowCount.textContent=wanted==='all'?'All runs':'Run '+wanted}});const layer=new FlowLayer().addTo(map);select.onchange=()=>layer.redraw();
 function numberedPin(number,color){return L.divIcon({className:'stop-marker',iconSize:[30,42],iconAnchor:[15,42],html:`<svg width="30" height="42" viewBox="0 0 24 34" xmlns="http://www.w3.org/2000/svg"><path d="M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z" fill="${color}" stroke="#fff" stroke-width="1.4"/><circle cx="12" cy="12" r="6" fill="#fff"/><text x="12" y="15" text-anchor="middle" font-family="system-ui" font-size="7" font-weight="700">${number}</text></svg>`})}
 data.outlets.forEach(site=>L.marker([site.lat,site.lon],{icon:numberedPin(site.location_id,colors[site.index%colors.length])}).addTo(map).bindPopup('Mobile vaccination site: '+site.label));
-const legend=L.control({position:'bottomleft'});legend.onAdd=()=>{const box=L.DomUtil.create('div','legend');box.innerHTML='Straight-line simulated home-to-site trips<br>Markers use the route-map site palette<br>Black: county boundary';L.DomEvent.disableClickPropagation(box);L.DomEvent.disableScrollPropagation(box);return box};legend.addTo(map);
+const legend=L.control({position:'bottomleft'});legend.onAdd=()=>{const box=L.DomUtil.create('div','legend');box.innerHTML='Straight-line simulated home-to-site trips<br>Markers use the route-map site palette<br>Purple: MUA/P within county<br>Black: county boundary';L.DomEvent.disableClickPropagation(box);L.DomEvent.disableScrollPropagation(box);return box};legend.addTo(map);
 </script></body></html>'''
     output.write_text(document.replace("__PAYLOAD__", payload).replace("__LAT__", f"{center[0]:.6f}").replace("__LON__", f"{center[1]:.6f}"), encoding="utf-8")
     return output
@@ -1199,6 +1203,71 @@ const legend=L.control({position:'bottomleft'});legend.onAdd=()=>{const box=L.Do
     if not report_progress("Routes", len(ordered_trips), len(ordered_trips)):
         print(f"    Routes: [{'#' * 24}] {len(ordered_trips)}/{len(ordered_trips)}", flush=True)
     return output
+
+
+def relabel_existing_route_map(
+    route_map_html: str | Path,
+    schedule_json: str | Path,
+    *,
+    location_ids: Mapping[str, int],
+) -> Path:
+    """Update a previously rendered route map to use stable location IDs.
+
+    Older maps already contain the solver's road geometry.  Reusing that
+    payload avoids rerunning routing merely to replace sequential pin labels.
+    """
+    map_path, schedule_path = Path(route_map_html), Path(schedule_json)
+    page = map_path.read_text(encoding="utf-8")
+    schedule = json.loads(schedule_path.read_text(encoding="utf-8"))
+    resolved_ids = dict(location_ids)
+    scheduled_sources = {
+        str(stop.get("stop_id", "")).removeprefix("stop:").split("#", 1)[0]
+        for trip in schedule.get("trips", []) if isinstance(trip, dict)
+        for stop in trip.get("stops", []) if isinstance(stop, dict)
+    }
+    # Historical schedules may include a stop that is absent from the current
+    # candidate CSV.  Give it a compact ID too; never retain its old visit
+    # sequence number as though that were a place identity.
+    next_id = max(resolved_ids.values(), default=0) + 1
+    for source_id in sorted(scheduled_sources - set(resolved_ids)):
+        resolved_ids[source_id] = next_id
+        next_id += 1
+    source_by_coordinate: dict[tuple[float, float], int] = {}
+    for trip in schedule.get("trips", []):
+        if not isinstance(trip, dict):
+            continue
+        for stop in trip.get("stops", []):
+            if not isinstance(stop, dict):
+                continue
+            source_id = str(stop.get("stop_id", "")).removeprefix("stop:").split("#", 1)[0]
+            location_id = resolved_ids.get(source_id)
+            if location_id is not None:
+                source_by_coordinate[(round(float(stop["latitude"]), 7), round(float(stop["longitude"]), 7))] = location_id
+    match = re.search(r"const data=(\{.*\}),map=L\.map", page, flags=re.DOTALL)
+    if match is None:
+        raise ValueError(f"Route map does not contain an embedded route payload: {map_path}")
+    data = json.loads(match.group(1))
+    for route in data.get("routes", []):
+        for stop in route.get("stops", []):
+            if stop.get("kind") in {"depot_start", "depot_return"}:
+                stop["number"] = 0
+                continue
+            key = (round(float(stop["lat"]), 7), round(float(stop["lon"]), 7))
+            if (location_id := source_by_coordinate.get(key)) is not None:
+                stop["number"] = location_id
+                stop["id"] = f"Location {location_id}"
+        for event in route.get("animation", []):
+            if event.get("at_depot"):
+                event["number"] = 0
+                continue
+            if event.get("kind") == "dwell":
+                key = (round(float(event["lat"]), 7), round(float(event["lon"]), 7))
+                if (location_id := source_by_coordinate.get(key)) is not None:
+                    event["number"] = location_id
+                    event["stop_id"] = f"Location {location_id}"
+    replacement = "const data=" + json.dumps(data, separators=(",", ":")).replace("</", "<\\/") + ",map=L.map"
+    map_path.write_text(page[:match.start()] + replacement + page[match.end():], encoding="utf-8")
+    return map_path
 
 
 def generate_nhts_mobility_validation(

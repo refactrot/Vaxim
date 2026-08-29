@@ -62,7 +62,7 @@ def _resolve_poi_catalog(poi_csv: str | Path | None, output_dir: Path) -> Path:
     raise FileNotFoundError("No mobility POI catalog was supplied and no unique prepared output/*_need_abm/need_agent_ticks.csv trace was found")
 
 
-def run_integrated_uptake(population_csv: str | Path, behavior_model_path: str | Path, outlets: list[VaccinationOutlet], output_dir: str | Path, poi_csv: str | Path | None, road_edges_csv: str | Path, *, days: int = 30, seeds: list[int], integrated_days: int = 7, integrated_agents: int = 1_000) -> dict[str, Path]:
+def run_integrated_uptake(population_csv: str | Path, behavior_model_path: str | Path, outlets: list[VaccinationOutlet], output_dir: str | Path, poi_csv: str | Path | None, road_edges_csv: str | Path, *, mua_geojson: str | Path | None = None, county_boundary_json: str | Path | None = None, days: int = 30, seeds: list[int], integrated_days: int = 7, integrated_agents: int = 1_000) -> dict[str, Path]:
     """Run all but the last seed as uptake-only and reserve the last for SEIRD."""
     # Kept local so importing this module from deployment operations does not
     # re-enter the deployment package before its operations module is loaded.
@@ -76,12 +76,14 @@ def run_integrated_uptake(population_csv: str | Path, behavior_model_path: str |
     uptake_map = generate_abm_uptake_map(
         uptake["events"],
         uptake["summary"],
+        mua_geojson=mua_geojson,
+        county_boundary_json=county_boundary_json,
         output_path=root / "vaccination_uptake_map.html",
     )
     poi_path = _resolve_poi_catalog(poi_csv, root)
     selected_ids = representative_agent_ids(population_csv, integrated_agents, integrated_seed)
     integrated = run_simulation(population_csv, poi_path, root / "integrated_seed", days=integrated_days, agent_ids=selected_ids, trace_agent_count=integrated_agents, seed=integrated_seed, vaccination_model_path=behavior_model_path, vaccination_outlets=outlets)
-    viewer = generate_webgl_visualization(integrated["ticks"], road_edges_csv, root / "integrated_animation.html", population_path=population_csv, seird_path=integrated["seird"], tick_minutes=60, max_agents=integrated_agents, seed=integrated_seed, vaccination_outlets=outlets)
+    viewer = generate_webgl_visualization(integrated["ticks"], road_edges_csv, root / "integrated_animation.html", population_path=population_csv, seird_path=integrated["seird"], tick_minutes=60, max_agents=integrated_agents, seed=integrated_seed, vaccination_outlets=outlets, mua_geojson=mua_geojson, county_boundary_json=county_boundary_json)
     data_js = viewer["data"].with_name("integrated_animation_data.js")
     data_js.write_text("window.__needWebglData=" + viewer["data"].read_text(encoding="utf-8").replace("</", "<\\/") + ";", encoding="utf-8")
     html = viewer["html"].read_text(encoding="utf-8")

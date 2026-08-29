@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vaxim.preprocessing.data_downloader import DatasetDownloader, DownloadError
+from vaxim.progress import reporting_to
 
 
 class RoadEdgeDownloadTests(unittest.TestCase):
@@ -57,6 +58,27 @@ class RoadEdgeDownloadTests(unittest.TestCase):
                 ),
                 paths,
             )
+
+    def test_overture_housing_reports_each_indeterminate_export_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            downloader = DatasetDownloader(temporary)
+            downloader._query_nominatim = lambda *_args, **_kwargs: [  # type: ignore[method-assign]
+                {"boundingbox": ["32.2", "32.6", "-90.5", "-90.1"]}
+            ]
+
+            def download(*, destination: Path, **_kwargs) -> None:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+
+            downloader._download_overture_type = download  # type: ignore[method-assign]
+            events = []
+            with reporting_to(lambda label, current, total: events.append((label, current, total))):
+                downloader.download_overture_housing_locations(county="Hinds County", state="MS")
+
+        self.assertEqual(events, [
+            ("Downloading Overture building inventory", None, None),
+            ("Downloading Overture address inventory", None, None),
+        ])
 
     def test_residential_inventory_requests_all_buildings_and_versions_cache(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

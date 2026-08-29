@@ -471,13 +471,14 @@ class MasterOperations:
                     county=scenario.request.city, state=scenario.request.state,
                 )
                 mobility_artifact.paths["poi_csv"] = str(poi_csv.resolve())
-            paths = run_integrated_uptake(request.population_csv, request.behavior_model_path, outlets, request.output_dir, poi_csv, road_candidates[0], days=request.days or 30, seeds=request.seeds)
-            boundary: Path | None = None
-            if scenario.request.city and scenario.request.state:
-                county_key = DatasetDownloader._safe_name(f"{scenario.request.city}_{scenario.request.state}")
-                candidate_boundary = Path("data") / "web" / "osm" / f"{county_key}_boundary.json"
-                if candidate_boundary.is_file():
-                    boundary = candidate_boundary
+            boundary = Path("data") / "web" / "osm" / f"{county_key}_boundary.json"
+            mua = Path("data") / "web" / "hrsa" / f"{county_key}_mua.geojson"
+            paths = run_integrated_uptake(
+                request.population_csv, request.behavior_model_path, outlets, request.output_dir, poi_csv, road_candidates[0],
+                mua_geojson=mua if mua.is_file() else None,
+                county_boundary_json=boundary if boundary.is_file() else None,
+                days=request.days or 30, seeds=request.seeds,
+            )
             progress("Rendering the uptake flow map")
             map_path, mobility_map_path = paths["uptake_map"], paths["animation"]
             progress("Opening the uptake and integrated SEIRD maps")

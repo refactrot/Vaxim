@@ -20,7 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from dotenv import load_dotenv
-from vaxim.progress import report_progress
+from vaxim.progress import report_progress, report_status
 
 load_dotenv()
 
@@ -678,6 +678,10 @@ class DatasetDownloader:
             ("building", paths["buildings"]),
             ("address", paths["addresses"]),
         ):
+            # The Overture CLI writes a single large GeoJSON export without a
+            # byte total.  Publish an explicit indeterminate stage instead of
+            # leaving the preceding coarse download percentage on screen.
+            report_status(f"Downloading Overture {feature_type} inventory")
             self._download_overture_type(
                 feature_type=feature_type,
                 bbox=bbox,

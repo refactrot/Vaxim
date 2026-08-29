@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0d141f">
   <title>Vaxim · Mobile vaccination planning</title>
   <link rel="icon" type="image/png" href="/assets/favicon.png?v=20260828">
-  <link rel="stylesheet" href="/assets/styles.css?v=20260828-sidebar-tab-rectangle">
+  <link rel="stylesheet" href="/assets/styles.css?v=20260829-scenario-menu">
 </head>
 <body>
   <main class="workspace" aria-label="Vaxim planning workspace">
@@ -29,7 +29,13 @@
     <aside id="sidebar" class="sidebar" aria-label="Vaxim chat" aria-hidden="true">
       <header class="sidebar-header">
         <img class="brand" src="/assets/vaxim_logo.png" alt="Vaxim">
-        <button id="sidebar-close" class="icon-button" type="button" aria-label="Close Vaxim chat">×</button>
+        <div class="sidebar-header-actions">
+          <div class="scenario-menu-wrap">
+            <button id="scenario-menu-button" class="icon-button scenario-menu-button" type="button" aria-label="Choose saved scenario" aria-expanded="false" aria-haspopup="menu"><span aria-hidden="true">☰</span></button>
+            <div id="scenario-menu" class="scenario-menu" role="menu" hidden></div>
+          </div>
+          <button id="sidebar-close" class="icon-button" type="button" aria-label="Close Vaxim chat">×</button>
+        </div>
       </header>
 
       <div id="notices" class="notices" aria-live="polite"></div>
@@ -58,6 +64,6 @@
       </form>
     </aside>
   </main>
-  <script src="/assets/app.js?v=20260828-workspace-embed" defer></script>
+  <script src="/assets/app.js?v=20260829-scenario-menu" defer></script>
 </body>
 </html>

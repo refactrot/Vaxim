@@ -195,14 +195,16 @@ def _apply_vaxim_widget_theme(output: Path) -> None:
     theme = """<style id=\"vaxim-widget-theme\">
 :root{color-scheme:dark;font:14px/1.35 system-ui,sans-serif;background:#07111d;color:#e9f2ff}
 body{font-family:system-ui,sans-serif!important;color:#e9f2ff}
-#status,#controls,#legend,#dashboard,#agent-card{background:#0a1725e8!important;color:#e9f2ff!important;border:1px solid #ffffff20!important;border-radius:10px!important;box-shadow:0 8px 30px #0008!important;backdrop-filter:blur(8px)}
+#status,#controls,#legend,#dashboard,#agent-card{position:absolute!important;z-index:10002!important;background:#0a1725e8!important;color:#e9f2ff!important;border:1px solid #ffffff20!important;border-radius:10px!important;box-shadow:0 8px 30px #0008!important;backdrop-filter:blur(8px)}
 #status,#controls,#legend,#dashboard,#agent-card,button,input,select{font-family:system-ui,sans-serif!important}
 button{background:#a855f7!important;color:#e9f2ff!important;border:1px solid #ffffff20!important;border-radius:6px!important}
 button:hover{background:#a855f7!important;filter:brightness(1.12)}button:disabled{opacity:.5;cursor:not-allowed}
 select{background:#18334b!important;color:#e9f2ff!important;border:1px solid #ffffff20!important;border-radius:6px!important}
 input[type=range]{accent-color:#a855f7}#progress{color:#a9bed2!important}.legend-title{color:#e9f2ff}.legend-item{color:#cbd9e7}.legend-swatch{border-color:#ffffff55!important}
 #agent-card .close{color:#e9f2ff!important}#agent-card dt,#agent-card .muted{color:#a9bed2!important}#agent-card dd{color:#e9f2ff!important}
-#color-mode-widget{position:fixed;z-index:10001;isolation:isolate;left:50%;bottom:24px;display:flex;align-items:center;width:260px;padding:5px;background:#101827!important;border:1px solid #a855f7!important;border-radius:999px!important;box-shadow:0 8px 30px #0008!important;transform:translateX(-50%)}#color-mode-widget::before{content:'';position:absolute;z-index:-1;pointer-events:none;inset:5px auto 5px 5px;width:calc(50% - 5px);border-radius:999px;background:#a855f7;box-shadow:0 3px 10px #a855f766;transform:translateX(0);transition:transform .28s cubic-bezier(.2,.8,.2,1),background .2s ease}#color-mode-widget.vaccination-mode::before{transform:translateX(100%)}#color-mode-widget button{position:relative;z-index:1;pointer-events:auto;width:50%!important;margin:0!important;padding:10px 8px!important;border:0!important;border-radius:999px!important;background:transparent!important;color:#cbd5e1!important;font-size:14px;font-weight:650;transition:color .22s ease,transform .22s ease}#color-mode-widget button:hover{filter:none!important;transform:translateY(-1px)}#color-mode-widget button.active{background:transparent!important;color:#fff!important}@media(max-width:900px){#color-mode-widget{bottom:94px;width:250px}}
+/* Site pins use z-index:10000. Keep all controls on top, with click popups just below them. */
+.maplibregl-popup{z-index:10001!important}.maplibregl-popup-content{background:#101827!important;color:#e9f2ff!important;border:1px solid #ffffff20!important;border-radius:10px!important;box-shadow:0 8px 30px #000!important}.maplibregl-popup-tip{border-top-color:#101827!important;border-bottom-color:#101827!important}
+#color-mode-widget{position:fixed;z-index:10002!important;isolation:isolate;left:50%;bottom:24px;display:flex;align-items:center;width:260px;padding:6px;background:#8b3df0!important;border:0!important;border-radius:999px!important;box-shadow:0 8px 30px #0008!important;transform:translateX(-50%)}#color-mode-widget::before{content:'';position:absolute;z-index:-1;pointer-events:none;inset:6px auto 6px 6px;width:calc(50% - 6px);border-radius:999px;background:#fff;box-shadow:0 3px 10px #0002;transform:translateX(0);transition:transform .28s cubic-bezier(.2,.8,.2,1)}#color-mode-widget.vaccination-mode::before{transform:translateX(100%)}#color-mode-widget button{position:relative;z-index:1;pointer-events:auto;width:50%!important;margin:0!important;padding:10px 8px!important;border:0!important;border-radius:999px!important;background:transparent!important;color:#fff!important;font-size:14px;font-weight:650;transition:color .22s ease,transform .22s ease}#color-mode-widget button:hover{filter:none!important;transform:translateY(-1px)}#color-mode-widget button.active{background:transparent!important;color:#8b3df0!important}@media(max-width:900px){#color-mode-widget{bottom:94px;width:250px}}
 </style>"""
     if 'id="vaxim-widget-theme"' in document:
         start = document.index('<style id="vaxim-widget-theme">')
@@ -333,6 +335,31 @@ def _add_vaccination_markers(output: Path, outlets) -> None:
     if anchor not in document:
         raise ValueError(f"ASSIP viewer map anchor was not found: {output}")
     output.write_text(document.replace(anchor, marker_script + "\n" + anchor, 1), encoding="utf-8")
+
+
+def _add_mua_and_county_boundary(output: Path, mua_geojson: str | Path | None, county_boundary_json: str | Path | None) -> None:
+    """Draw county-clipped MUA/P polygons and the county outline in the ABM viewer."""
+
+    if not mua_geojson and not county_boundary_json:
+        return
+    mua: object = {"type": "FeatureCollection", "features": []}
+    if mua_geojson and Path(mua_geojson).is_file():
+        mua = json.loads(Path(mua_geojson).read_text(encoding="utf-8"))
+    boundary: object | None = None
+    if county_boundary_json and Path(county_boundary_json).is_file():
+        records = json.loads(Path(county_boundary_json).read_text(encoding="utf-8"))
+        if isinstance(records, list) and records and isinstance(records[0], dict):
+            boundary = records[0].get("geojson")
+    if not mua and not boundary:
+        return
+    document = output.read_text(encoding="utf-8")
+    if "@turf/turf" not in document:
+        document = document.replace("</head>", '<script src="https://unpkg.com/@turf/turf@6.5.0/turf.min.js"></script></head>', 1)
+    overlay_script = f"""const vaximMua={json.dumps(mua, separators=(',', ':'))},vaximCounty={json.dumps(boundary, separators=(',', ':'))};map.on('load',()=>{{const features=vaximCounty?vaximMua.features.flatMap(feature=>{{try{{const clipped=turf.intersect(feature,{{type:'Feature',properties:{{}},geometry:vaximCounty}});return clipped?[clipped]:[]}}catch(error){{console.warn('Unable to clip MUA feature',error);return[]}}}}):vaximMua.features;map.addSource('vaxim-mua',{{type:'geojson',data:{{type:'FeatureCollection',features}}}});map.addLayer({{id:'vaxim-mua-fill',type:'fill',source:'vaxim-mua',paint:{{'fill-color':'#b65fcf','fill-opacity':.16}}}});map.addLayer({{id:'vaxim-mua-line',type:'line',source:'vaxim-mua',paint:{{'line-color':'#7a3e9d','line-width':2}}}});if(vaximCounty){{map.addSource('vaxim-county',{{type:'geojson',data:{{type:'Feature',properties:{{}},geometry:vaximCounty}}}});map.addLayer({{id:'vaxim-county-line',type:'line',source:'vaxim-county',paint:{{'line-color':'#000','line-width':3}}}})}}}});"""
+    anchor = "    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');"
+    if anchor not in document:
+        raise ValueError(f"ASSIP viewer map anchor was not found: {output}")
+    output.write_text(document.replace(anchor, overlay_script + "\n" + anchor, 1), encoding="utf-8")
 
 
 def _add_vaccination_chart(document: str) -> str:
@@ -574,7 +601,7 @@ def _add_vaccination_color_mode(output: Path, population_path: Path | None = Non
     output.write_text(_add_vaccination_chart(document), encoding="utf-8")
 
 
-def generate_webgl_visualization(ticks_path: str | Path, road_edges_path: str | Path, output_html: str | Path, *, population_path: str | Path | None = None, seird_path: str | Path | None = None, tick_minutes: int = 5, max_agents: int | None = 1_000, seed: int = 42, vaccination_outlets=None) -> dict[str, Path]:
+def generate_webgl_visualization(ticks_path: str | Path, road_edges_path: str | Path, output_html: str | Path, *, population_path: str | Path | None = None, seird_path: str | Path | None = None, tick_minutes: int = 5, max_agents: int | None = 1_000, seed: int = 42, vaccination_outlets=None, mua_geojson: str | Path | None = None, county_boundary_json: str | Path | None = None) -> dict[str, Path]:
     """Use ASSIP-26's unmodified path router and WebGL renderer."""
     output = Path(output_html); output.parent.mkdir(parents=True, exist_ok=True)
     path_builder, renderer = _assip_script_modules()
@@ -600,6 +627,7 @@ def generate_webgl_visualization(ticks_path: str | Path, road_edges_path: str | 
     renderer.make_html(paths_path, output, "agent_id", "path", "disease_states", 45.0, max_agents, 30.0, 1, 200, series, None)
     _apply_vaxim_widget_theme(output)
     _add_vaccination_markers(output, vaccination_outlets or ())
+    _add_mua_and_county_boundary(output, mua_geojson, county_boundary_json)
     if population_path is not None:
         _apply_vaxim_card_demographics(output, Path(population_path))
     _add_vaccination_color_mode(output, Path(population_path) if population_path is not None else None)
