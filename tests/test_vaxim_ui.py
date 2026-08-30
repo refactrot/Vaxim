@@ -284,7 +284,13 @@ def test_frontend_contains_requested_interaction_and_visual_contracts() -> None:
     assert "/api/scenarios/select" in script
     assert "/api/scenarios/delete" in script
     assert "scenario-delete" in styles
-    assert "indeterminate-progress" in styles
+    assert "status-line" in page
+    assert "status-shimmer" in styles
+    assert "statusLine.textContent = label;" in script
+    assert "progressCard.hidden = true;" in script
     assert "waiting-cursor" in page
     assert "waitingCursor.hidden = true" in script
     assert "next.live_event" in script
+    assert "stopEvents();" in script
+    assert "const scenarioChanged = next.scenario_id !== state?.scenario_id;" in script
+    assert "scenarioId !== state?.scenario_id" in script

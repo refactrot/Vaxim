@@ -103,15 +103,14 @@ button { -webkit-tap-highlight-color: transparent; }
 .work-details li { margin: 4px 0; }
 
 .live-work { min-height: 58px; margin-top: -8px; padding-top: 8px; }
+.status-line { display: inline-block; margin: 0 0 10px; color: rgba(255,255,255,.88); font-size: 14px; background: linear-gradient(90deg, rgba(255,255,255,.28) 0%, rgba(255,255,255,.28) 35%, rgba(255,255,255,.98) 50%, rgba(255,255,255,.28) 65%, rgba(255,255,255,.28) 100%); background-size: 220% 100%; -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; animation: status-shimmer 1.7s ease-in-out infinite; }
 .progress-card { position: relative; margin-bottom: 10px; padding: 18px 20px 20px; border-radius: 25px; background: var(--background); }
 .progress-card::before { content: ""; position: absolute; inset: -1px; z-index: -1; border-radius: 26px; background: conic-gradient(from var(--progress-angle, 0deg), rgba(134,96,169,.08), #a579cc, rgba(134,96,169,.12), #6d4f89, rgba(134,96,169,.08)); animation: border-orbit 2.6s linear infinite; }
 .progress-card::after { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; box-shadow: 0 0 22px rgba(134,96,169,.13); }
 .progress-head { display: flex; align-items: center; justify-content: space-between; gap: 18px; color: rgba(255,255,255,.88); font-size: 14px; }
 .progress-head strong { color: var(--purple-bright); font-size: 13px; }
-.progress-card.in-progress .progress-head strong { color: rgba(255,255,255,.88); }
 .progress-track { height: 7px; margin-top: 15px; overflow: hidden; border-radius: 99px; background: rgba(255,255,255,.09); }
 .progress-fill { width: 0; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #73508f, #a47ac7); transition: width .32s ease; }
-.progress-fill.indeterminate { width: 38%; animation: indeterminate-progress 1.35s ease-in-out infinite; }
 .waiting-cursor { display: block; width: 13px; height: 13px; margin: 10px 0 0 7px; border-radius: 50%; background: var(--white); animation: cursor-blink 1.05s steps(1) infinite; }
 
 .composer { position: absolute; z-index: 3; right: 24px; bottom: 28px; left: 24px; min-height: 130px; padding: 17px 17px 12px 20px; border: 1px solid rgba(255,255,255,.035); border-radius: 27px; background: var(--field); box-shadow: 0 -15px 45px rgba(13,20,31,.58); }
@@ -130,9 +129,8 @@ button { -webkit-tap-highlight-color: transparent; }
 
 @property --progress-angle { syntax: "<angle>"; initial-value: 0deg; inherits: false; }
 @keyframes border-orbit { to { --progress-angle: 360deg; } }
-@keyframes text-shimmer { from { background-position: 110% 0; } to { background-position: -110% 0; } }
+@keyframes status-shimmer { from { background-position: -120% 0; } to { background-position: 120% 0; } }
 @keyframes cursor-blink { 0%, 48% { opacity: 1; } 49%, 100% { opacity: .08; } }
-@keyframes indeterminate-progress { 0% { transform: translateX(-120%); } 100% { transform: translateX(370%); } }
 @keyframes line-reveal { to { opacity: 1; clip-path: inset(0 0 0 0); } }
 @keyframes notice-in { from { opacity: 0; transform: translateY(-8px); } }
 @keyframes tab-arrive { from { opacity: 0; transform: scale(.82); } }

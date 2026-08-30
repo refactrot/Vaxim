@@ -1,0 +1,355 @@
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from vaxim.deployment.agents import MasterAgent, TurnIntent, _fallback_intake
+from vaxim.deployment.commands import CommandAdapter
+from vaxim.deployment.jobs import ManagedJobRunner
+from vaxim.deployment.models import EpidemiologyBrief
+from vaxim.deployment.operations import PopulationRequest, TriangleRequest, UptakeRequest
+from vaxim.deployment.runtime import AgentContext, ScenarioToolRegistry, SpecialistToolError
+from vaxim.deployment.scenario import Artifact, JobRecord, PlacementCandidate, Scenario, ScenarioStore
+
+
+class Checker:
+    def __init__(self, *, location: bool = True, has_vaccine: bool = True) -> None:
+        self.location = location
+        self.has_vaccine = has_vaccine
+
+    def validate_location(self, _city: str, _state: str) -> bool:
+        return self.location
+
+    def vaccine_fact(self, disease: str):
+        return {
+            "disease": disease.casefold(), "infectious": True,
+            "has_vaccine": self.has_vaccine, "source": "https://example.test/vaccine",
+        }
+
+
+class FakeOperations:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, object]] = []
+
+    @staticmethod
+    def _job(scenario: Scenario, kind: str) -> JobRecord:
+        return scenario.add_job(JobRecord(kind=kind))
+
+    def queue_data_preparation(self, scenario: Scenario, *, county: str, state: str, data_dir: str = "data"):
+        self.calls.append(("population", (county, state, data_dir)))
+        return self._job(scenario, "build_synthetic_population")
+
+    def queue_triangle(self, scenario: Scenario, request: TriangleRequest):
+        self.calls.append(("triangle", request))
+        return self._job(scenario, "triangle_frontier")
+
+    def queue_mobility_and_triangle(self, scenario: Scenario, request: TriangleRequest, *, population_limit: int):
+        self.calls.append(("mobility_triangle", (request, population_limit)))
+        return self._job(scenario, "mobility_and_triangle_frontier")
+
+    def queue_default_route(self, scenario: Scenario, *, van_count: int | None = None):
+        self.calls.append(("route", van_count))
+        return self._job(scenario, "route_selected_triangle")
+
+
+def context(tmp_path: Path, scenario: Scenario, operations: FakeOperations, registry: ScenarioToolRegistry) -> AgentContext:
+    store = ScenarioStore(tmp_path / "scenarios")
+    jobs = SimpleNamespace(cancel=lambda *_args: None)
+    return AgentContext(
+        scenario=scenario, store=store, operations=operations, jobs=jobs,
+        user_message="", registry=registry,
+    )
+
+
+def validated_scenario() -> Scenario:
+    scenario = Scenario()
+    scenario.update_request(city="Hinds County", state="MS", outbreak="measles")
+    scenario.add_artifact(Artifact(
+        kind="study_validation", producer="test",
+        summary={
+            "location": {"name": "Hinds County, MS", "valid": True},
+            "disease": {"disease": "measles", "recognized": True, "has_vaccine": True},
+        },
+    ))
+    return scenario
+
+
+def test_structured_dispatch_runs_only_explicit_specialist(tmp_path: Path) -> None:
+    class LLM:
+        def structured(self, _prompt: str, schema: type):
+            return schema(tasks=[
+                {"specialist": "optimize", "intent": "optimize this plan", "actions": ["optimize"]},
+                {"specialist": "abm", "intent": "invented", "actions": ["simulate_uptake"]},
+            ])
+
+    scenario = validated_scenario()
+    population, legs, pois = tmp_path / "population.csv", tmp_path / "legs.csv", tmp_path / "pois.csv"
+    for path in (population, legs, pois):
+        path.write_text("fixture", encoding="utf-8")
+    scenario.add_artifact(Artifact(kind="synthetic_population", producer="test", paths={"csv": str(population)}))
+    scenario.add_artifact(Artifact(kind="weekly_mobility", producer="test", paths={"legs": str(legs), "poi_csv": str(pois)}))
+    operations = FakeOperations()
+    registry = ScenarioToolRegistry(checker=Checker())
+    agent = MasterAgent(llm=LLM(), registry=registry)
+    ctx = context(tmp_path, scenario, operations, registry)
+
+    intent = agent.extract_turn_intent("please optimize this plan", scenario)
+    results = agent.dispatch("please optimize this plan", scenario, intent=intent, context=ctx)
+
+    assert [name for name, _ in operations.calls] == ["triangle"]
+    assert all("ABM" not in result.summary for result in results)
+    assert "simulate_uptake" not in ctx.authorizations
+
+
+def test_model_failure_uses_narrow_operational_fallback(tmp_path: Path) -> None:
+    class BrokenLLM:
+        def structured(self, _prompt: str, _schema: type):
+            raise RuntimeError("provider unavailable")
+
+    scenario = validated_scenario()
+    population = tmp_path / "population.csv"
+    population.write_text("fixture", encoding="utf-8")
+    scenario.add_artifact(Artifact(kind="synthetic_population", producer="test", paths={"csv": str(population)}))
+    operations = FakeOperations()
+    registry = ScenarioToolRegistry(checker=Checker())
+    agent = MasterAgent(llm=BrokenLLM(), registry=registry)
+    ctx = context(tmp_path, scenario, operations, registry)
+
+    intent = agent.extract_turn_intent("run the optimizer", scenario)
+    agent.dispatch("run the optimizer", scenario, intent=intent, context=ctx)
+
+    assert intent.model_parsed is False
+    assert operations.calls[0][0] == "mobility_triangle"
+
+
+def test_plain_vax_plan_for_new_county_queues_population_even_when_model_omits_data_task(tmp_path: Path) -> None:
+    """A location plus "vax plan" starts data preparation, not disease intake."""
+
+    class LLM:
+        def structured(self, _prompt: str, schema: type):
+            # Model parsing remains primary for Arizona, while deliberately
+            # omitting the data action that the deterministic authorization
+            # must preserve.
+            return schema(city="Apache County", state="Arizona", agents=["optimize"])
+
+    message = "Can you help me create a vax plan for apache county in arizona"
+    assert _fallback_intake(message).model_dump(include={"city", "state"}) == {
+        "city": "Apache County", "state": "AZ",
+    }
+
+    scenario = Scenario()
+    operations = FakeOperations()
+    registry = ScenarioToolRegistry(checker=Checker())
+    agent = MasterAgent(llm=LLM(), registry=registry)
+    # The validation specialist owns the checker used by the shared registry
+    # during terminal-style dispatch.
+    agent.specialists[0].checker = Checker()
+    ctx = context(tmp_path, scenario, operations, registry)
+
+    intent = agent.extract_turn_intent(message, scenario)
+    agent.dispatch(message, scenario, intent=intent, context=ctx)
+
+    assert scenario.request.city == "Apache County"
+    assert scenario.request.state == "AZ"
+    assert operations.calls == [("population", ("Apache County", "AZ", "data"))]
+    assert "prepare_population" in ctx.authorizations
+
+
+def test_structured_plan_intent_authorizes_population_without_population_words(tmp_path: Path) -> None:
+    class LLM:
+        def structured(self, _prompt: str, schema: type):
+            return schema(
+                city="Apache County",
+                state="Arizona",
+                tasks=[{"specialist": "data", "intent": "create a vaccination plan", "actions": ["prepare_population"]}],
+            )
+
+    # The misspelling is deliberately outside the deterministic vocabulary;
+    # the model's structured plan intent, not a population keyword, drives it.
+    message = "Can you help me create a vaccinatin plan for Apache County in Arizona?"
+    scenario = Scenario()
+    operations = FakeOperations()
+    registry = ScenarioToolRegistry(checker=Checker())
+    agent = MasterAgent(llm=LLM(), registry=registry)
+    agent.specialists[0].checker = Checker()
+    ctx = context(tmp_path, scenario, operations, registry)
+
+    intent = agent.extract_turn_intent(message, scenario)
+    agent.dispatch(message, scenario, intent=intent, context=ctx)
+
+    assert operations.calls == [("population", ("Apache County", "AZ", "data"))]
+
+
+def test_overeager_model_cannot_introduce_unstated_work(tmp_path: Path) -> None:
+    class OvereagerLLM:
+        def structured(self, _prompt: str, schema: type):
+            return schema(tasks=[{"specialist": "data", "intent": "hello", "actions": ["prepare_population"]}])
+
+    scenario = validated_scenario()
+    operations = FakeOperations()
+    registry = ScenarioToolRegistry(checker=Checker())
+    agent = MasterAgent(llm=OvereagerLLM(), registry=registry)
+    ctx = context(tmp_path, scenario, operations, registry)
+
+    intent = agent.extract_turn_intent("hello", scenario)
+    agent.dispatch("hello", scenario, intent=intent, context=ctx)
+
+    assert operations.calls == []
+    assert ctx.authorizations == set()
+
+
+def test_user_facing_llm_prompt_declines_unrelated_requests() -> None:
+    class LLM:
+        def __init__(self) -> None:
+            self.prompt = ""
+
+        def text(self, prompt: str) -> str:
+            self.prompt = prompt
+            return "I can help with Vaxim vaccination-planning work."
+
+    llm = LLM()
+    agent = MasterAgent(llm=llm)
+
+    response = agent.respond("Write me a poem", Scenario(), [])
+
+    assert response == "I can help with Vaxim vaccination-planning work."
+    assert "If the user's request is unrelated, politely decline it" in llm.prompt
+    assert "do not answer, perform, or pretend to perform the unrelated request" in llm.prompt
+
+
+@pytest.mark.parametrize(
+    ("checker", "expected"),
+    [(Checker(location=False), "could not validate"), (Checker(has_vaccine=False), "vaccine")],
+)
+def test_validation_stops_dependent_work(tmp_path: Path, checker: Checker, expected: str) -> None:
+    scenario = Scenario()
+    scenario.update_request(city="Hinds County", state="MS", outbreak="measles")
+    operations = FakeOperations()
+    registry = ScenarioToolRegistry(checker=checker)
+    ctx = context(tmp_path, scenario, operations, registry)
+    ctx.authorizations.add("prepare_population")
+
+    result = registry.validate(ctx)
+
+    assert result.blockers
+    assert expected in (result.summary + " " + " ".join(result.blockers)).casefold()
+    with pytest.raises(SpecialistToolError):
+        registry.prepare_population(ctx)
+    assert operations.calls == []
+
+
+def test_registry_enforces_population_candidate_and_active_job_prerequisites(tmp_path: Path) -> None:
+    scenario = validated_scenario()
+    operations = FakeOperations()
+    registry = ScenarioToolRegistry(checker=Checker())
+    ctx = context(tmp_path, scenario, operations, registry)
+    ctx.authorizations.update({"optimize", "route"})
+    request = TriangleRequest(
+        county="Hinds County", state="MS", trip_legs_csv="", poi_csv="",
+        population_csv=str(tmp_path / "missing.csv"), output_dir=str(tmp_path / "out"),
+    )
+    with pytest.raises(SpecialistToolError, match="population"):
+        registry.optimize(ctx, request)
+    with pytest.raises(SpecialistToolError, match="candidate"):
+        registry.route(ctx)
+
+    scenario.add_job(JobRecord(kind="existing"))
+    ctx.authorizations.add("prepare_population")
+    with pytest.raises(SpecialistToolError, match="already queued"):
+        registry.prepare_population(ctx)
+
+
+def test_uncited_research_and_absent_behavior_model_are_rejected(tmp_path: Path) -> None:
+    scenario = validated_scenario()
+    population = tmp_path / "population.csv"
+    population.write_text("fixture", encoding="utf-8")
+    scenario.add_artifact(Artifact(kind="synthetic_population", producer="test", paths={"csv": str(population)}))
+    scenario.add_candidate(PlacementCandidate(id="triangle_01", source="triangle", title="one"))
+    scenario.select_candidate("triangle_01")
+    operations = FakeOperations()
+    uncited = EpidemiologyBrief(
+        disease="measles", city="Hinds County", state="MS", prevalence_summary="unknown",
+        transmission_summary="unknown", epidemic_phase="unknown", sources=[],
+    )
+    registry = ScenarioToolRegistry(checker=Checker(), researcher=lambda _request: uncited)
+    ctx = context(tmp_path, scenario, operations, registry)
+    ctx.authorizations.update({"research", "simulate_uptake"})
+
+    with pytest.raises(SpecialistToolError, match="citations"):
+        registry.research(ctx)
+    request = UptakeRequest(
+        population_csv=str(population), behavior_model_path=str(tmp_path / "missing-model.json"),
+        outlets=[], output_dir=str(tmp_path / "uptake"),
+    )
+    with pytest.raises(SpecialistToolError, match="behavior model"):
+        registry.simulate_uptake(ctx, request)
+
+
+def test_failed_managed_job_retains_diagnostic_and_does_not_lock_retry(tmp_path: Path) -> None:
+    scenario = validated_scenario()
+    store = ScenarioStore(tmp_path / "scenarios")
+    runner = ManagedJobRunner(store, max_workers=1)
+
+    def fail():
+        raise RuntimeError("fixture failure detail")
+
+    job = runner.submit(scenario, "fixture", fail)
+    runner._futures[job.id].result(timeout=5)
+
+    assert job.status == "failed"
+    assert job.error == "RuntimeError: fixture failure detail"
+    operations = FakeOperations()
+    registry = ScenarioToolRegistry(checker=Checker())
+    ctx = AgentContext(
+        scenario=scenario, store=store, operations=operations, jobs=runner,
+        user_message="retry population", registry=registry, authorizations={"prepare_population"},
+    )
+    result = registry.prepare_population(ctx)
+    assert result.job_ids
+
+
+def test_slash_and_natural_population_share_the_same_operation(tmp_path: Path) -> None:
+    natural, command = validated_scenario(), validated_scenario()
+    registry = ScenarioToolRegistry(checker=Checker())
+    natural_ops, command_ops = FakeOperations(), FakeOperations()
+
+    natural_context = context(tmp_path / "natural", natural, natural_ops, registry)
+    natural_agent = MasterAgent(registry=registry)
+    message = "generate a synthetic population"
+    intent = natural_agent.extract_turn_intent(message, natural)
+    natural_agent.dispatch(message, natural, intent=intent, context=natural_context)
+
+    request_path = tmp_path / "population.json"
+    request_path.write_text('{"city":"Hinds County","state":"MS"}', encoding="utf-8")
+    command_context = context(tmp_path / "command", command, command_ops, registry)
+    CommandAdapter(registry).execute("/population", str(request_path), command_context)
+
+    assert [call[0] for call in natural_ops.calls] == ["population"]
+    assert [call[0] for call in command_ops.calls] == ["population"]
+    assert next(iter(natural.jobs.values())).kind == next(iter(command.jobs.values())).kind == "build_synthetic_population"
+
+
+def test_request_refinement_preserves_geography_artifacts_until_affected() -> None:
+    scenario = validated_scenario()
+    population = scenario.add_artifact(Artifact(kind="synthetic_population", producer="test"))
+    mobility = scenario.add_artifact(Artifact(kind="weekly_mobility", producer="test"))
+    frontier = scenario.add_artifact(Artifact(kind="frontier_csv", producer="test"))
+    scenario.add_candidate(PlacementCandidate(id="triangle_01", source="triangle", title="one", artifact_id=frontier.id))
+
+    scenario.update_request(outbreak="mumps")
+
+    assert population.id in scenario.artifacts
+    assert mobility.id in scenario.artifacts
+    assert frontier.id not in scenario.artifacts
+    assert scenario.candidates == {}
+
+
+def test_retired_workflow_modules_are_not_importable() -> None:
+    for name in (
+        "vaxim.deployment.pipeline", "vaxim.deployment.workflow", "vaxim.deployment.tools",
+        "vaxim.deployment.workflow_models", "vaxim.deployment.checkpoints",
+    ):
+        assert importlib.util.find_spec(name) is None

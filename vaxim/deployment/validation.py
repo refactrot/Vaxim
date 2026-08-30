@@ -23,6 +23,8 @@ VACCINE_FACTS = {
     "hiv": {"infectious": True, "has_vaccine": False, "source": "https://www.cdc.gov/hiv/about/index.html"},
     "influenza": {"infectious": True, "has_vaccine": True, "source": "https://www.cdc.gov/flu/vaccines/index.html"},
     "flu": {"infectious": True, "has_vaccine": True, "source": "https://www.cdc.gov/flu/vaccines/index.html"},
+    "covid": {"infectious": True, "has_vaccine": True, "source": "https://www.cdc.gov/covid/vaccines/index.html"},
+    "covid-19": {"infectious": True, "has_vaccine": True, "source": "https://www.cdc.gov/covid/vaccines/index.html"},
     "mumps": {"infectious": True, "has_vaccine": True, "source": "https://www.cdc.gov/mumps/vaccines/index.html"},
     "pertussis": {"infectious": True, "has_vaccine": True, "source": "https://www.cdc.gov/pertussis/vaccines/index.html"},
 }

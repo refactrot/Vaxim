@@ -150,6 +150,61 @@ class Scenario(BaseModel):
     def touch(self) -> None:
         self.updated_at = _now()
 
+    def update_request(self, **updates: Any) -> set[str]:
+        """Apply stated request facts and invalidate only affected descendants.
+
+        Scenario JSON is the workflow checkpoint, so invalidation belongs here
+        rather than in prompts or terminal branches.  Geography changes make
+        every spatial artifact stale.  Disease changes retain expensive,
+        geography-only population/mobility artifacts but invalidate validation
+        and all vaccination-plan descendants.
+        """
+
+        payload = self.request.model_dump()
+        changed = {key for key, value in updates.items() if value is not None and payload.get(key) != value}
+        if not changed:
+            return set()
+        payload.update({key: value for key, value in updates.items() if value is not None})
+        self.request = self.request.model_validate(payload)
+
+        location_changed = bool(changed & {"city", "state"})
+        disease_changed = "outbreak" in changed
+        planning_changed = bool(changed & {
+            "mobile_units", "minimum_mobile_units", "site_flexibility", "planning_emphasis",
+            "coverage_target", "equity_weight", "resource_budget", "optimizer_data_path",
+            "depot_ids", "required_stop_ids", "optional_stop_ids",
+        })
+        if location_changed:
+            self.artifacts.clear()
+            self.candidates.clear()
+            self.selected_candidate_id = None
+            self.routes.clear()
+            self.behavior_models.clear()
+            self.simulations.clear()
+        elif disease_changed:
+            retained = {
+                key: artifact for key, artifact in self.artifacts.items()
+                if artifact.kind in {"synthetic_population", "weekly_mobility"}
+            }
+            self.artifacts = retained
+            self.candidates.clear()
+            self.selected_candidate_id = None
+            self.routes.clear()
+            self.behavior_models.clear()
+            self.simulations.clear()
+        elif planning_changed:
+            stale = {
+                key for key, artifact in self.artifacts.items()
+                if artifact.kind in {"frontier_csv", "candidate_map", "site_demand", "route_plan", "abm_uptake_request", "uptake_simulation"}
+            }
+            self.artifacts = {key: artifact for key, artifact in self.artifacts.items() if key not in stale}
+            self.candidates.clear()
+            self.selected_candidate_id = None
+            self.routes.clear()
+            self.simulations.clear()
+        self.touch()
+        return changed
+
     def add_artifact(self, artifact: Artifact) -> Artifact:
         self.artifacts[artifact.id] = artifact
         self.touch()

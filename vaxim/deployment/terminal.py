@@ -19,19 +19,23 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from vaxim.deployment.agents import AgentResult, MasterAgent
     from vaxim.deployment.candidates import candidate_table
+    from vaxim.deployment.commands import CommandAdapter
     from vaxim.deployment.gemini import GeminiLLM
     from vaxim.deployment.jobs import ManagedJobRunner
     from vaxim.deployment.operations import MasterOperations
     from vaxim.deployment.operations import MobilityRequest, PopulationRequest, RouteRequest, TriangleRequest, UptakeRequest
     from vaxim.deployment.scenario import Scenario, ScenarioStore
+    from vaxim.deployment.runtime import AgentContext, ScenarioToolRegistry
 else:
     from .agents import AgentResult, MasterAgent
     from .candidates import candidate_table
+    from .commands import CommandAdapter
     from .gemini import GeminiLLM
     from .jobs import ManagedJobRunner
     from .operations import MasterOperations
     from .operations import MobilityRequest, PopulationRequest, RouteRequest, TriangleRequest, UptakeRequest
     from .scenario import Scenario, ScenarioStore
+    from .runtime import AgentContext, ScenarioToolRegistry
 
 
 HELP = """Commands:
@@ -67,6 +71,8 @@ class MasterTerminal:
         self.store, self.master = store, master or MasterAgent(llm=llm)
         self.jobs = ManagedJobRunner(store, event_sink=job_event_sink)
         self.operations = MasterOperations(self.jobs, open_visualizations=open_visualizations)
+        self.registry = self.master.registry if hasattr(self.master, "registry") else ScenarioToolRegistry()
+        self.command_adapter = CommandAdapter(self.registry)
         self.scenario: Scenario | None = None
 
     def _require_scenario(self) -> Scenario:
@@ -89,41 +95,26 @@ class MasterTerminal:
         active = self._active_job(scenario)
         if active is not None:
             return self._job_update(active)
-        # One schema-constrained model call owns intent extraction.  The
-        # later master response is a separate natural-language model call.
+        # One schema-constrained model call selects specialists and extracts
+        # only user-authored intent. Specialists then use the shared guarded
+        # registry; the terminal remains transport and persistence glue.
         intent = self.master.extract_turn_intent(message, scenario)
-        results = self.master.dispatch(message, scenario, intent=intent)
-        # A completed ABM takes precedence over the shorthand "rank site
-        # popularity" request.  Before a run, that wording starts the ABM;
-        # afterwards it must answer from the saved artifact rather than queue
-        # an identical second run.
+        context = AgentContext(
+            scenario=scenario, store=self.store, operations=self.operations, jobs=self.jobs,
+            user_message=message, llm=self.master.llm, registry=self.registry,
+            status_callback=self.master.status_callback,
+            behavior_model_resolver=self._find_behavior_model,
+        )
+        results = self.master.dispatch(message, scenario, intent=intent, context=context)
+
+        # Completed ABM evidence and unsupported-result refusals are
+        # deterministic safety responses and take precedence over composition.
         site_answer = self._abm_site_answer(message, scenario)
         if site_answer is not None:
             scenario.append_history("master", site_answer)
             self.store.save(scenario)
             return site_answer
-        if self._natural_abm_setup_requested(message):
-            try:
-                model_path = self._find_behavior_model(scenario)
-                if model_path is None:
-                    raise FileNotFoundError(
-                        "No saved Bayesian proxy model was found. Train one first with the synthetic population."
-                    )
-                uptake_request = self.operations.link_abm(scenario, model_path)
-                payload = json.loads(Path(uptake_request).read_text(encoding="utf-8"))
-                job = self.operations.queue_uptake(scenario, UptakeRequest.model_validate(payload))
-            except Exception as exc:
-                results.append(AgentResult(summary="The ABM uptake simulation was not queued.", blockers=[str(exc)]))
-            else:
-                response = (
-                    f"Linked the saved Bayesian proxy to {scenario.selected_candidate_id} and started the site-level "
-                    f"uptake simulation ({job.id}). I’ll use its site arrivals, vaccinations, capacity shortfalls, "
-                    "travel distances, and demographic/tract results to answer your questions when it finishes."
-                )
-                scenario.append_history("master", response)
-                self.store.save(scenario)
-                return response
-        unavailable_abm_answer = self._abm_result_unavailable_answer(message, scenario)
+        unavailable_abm_answer = None if any(result.job_ids for result in results) else self._abm_result_unavailable_answer(message, scenario)
         if unavailable_abm_answer is not None:
             # Site-uptake questions must never fall through to the conversational
             # model without an ABM artifact.  A placement-profile identifier is
@@ -131,100 +122,7 @@ class MasterTerminal:
             scenario.append_history("master", unavailable_abm_answer)
             self.store.save(scenario)
             return unavailable_abm_answer
-        selected_triangle, requested_vans = self._resolved_routing_request(message, scenario, intent)
-        if selected_triangle is not None:
-            try:
-                scenario.select_candidate(selected_triangle)
-                if requested_vans is None:
-                    self.operations.queue_default_route(scenario)
-                else:
-                    self.operations.queue_default_route(scenario, van_count=requested_vans)
-            except Exception as exc:
-                results.append(AgentResult(summary="The routing plan was not queued.", blockers=[str(exc)]))
-            else:
-                results.append(AgentResult(summary=(
-                    f"Selected {selected_triangle} and started its routing plan with "
-                    f"{requested_vans if requested_vans is not None else 'the profile-default'} vans and the default healthcare depots. "
-                    "Vaxim will calculate road routes, create the schedule, and open the interactive route map when it finishes."
-                )))
-                response = self.master.respond(message, scenario, results)
-                self.store.save(scenario)
-                return response
-        van_count = self.master.record_mobile_van_count(message, scenario)
-        planning_request = self._planning_request_for(message, scenario)
-        if (
-            van_count is not None
-            and planning_request is None
-            and not scenario.candidates
-            and any(artifact.kind == "synthetic_population" for artifact in scenario.artifacts.values())
-        ):
-            response = self.master.plan_setup_followup(scenario, van_count)
-            self.store.save(scenario)
-            return response
-        triangle_request = planning_request or self._triangle_request_for(message, scenario)
-        if triangle_request is not None:
-            try:
-                has_mobility = any(
-                    artifact.kind == "weekly_mobility" and artifact.paths.get("legs") and artifact.paths.get("poi_csv")
-                    for artifact in scenario.artifacts.values()
-                )
-                if has_mobility:
-                    if not triangle_request.trip_legs_csv:
-                        mobility = next(
-                            artifact for artifact in scenario.artifacts.values()
-                            if artifact.kind == "weekly_mobility" and artifact.paths.get("legs") and artifact.paths.get("poi_csv")
-                        )
-                        triangle_request = triangle_request.model_copy(update={
-                            "trip_legs_csv": mobility.paths["legs"], "poi_csv": mobility.paths["poi_csv"],
-                        })
-                    self.operations.queue_triangle(scenario, triangle_request)
-                else:
-                    self.operations.queue_mobility_and_triangle(scenario, triangle_request, population_limit=10_000)
-            except Exception as exc:
-                results.append(AgentResult(summary="The optimizer was not queued.", blockers=[str(exc)]))
-            else:
-                response = "Running the placement optimizer now. "
-                if has_mobility:
-                    response += "It will evaluate the 10 Pareto triangle profiles and open the plan-triangle map when it finishes."
-                else:
-                    response += (
-                        "It will first generate seven-day trip chains for a representative 10,000-agent sample, "
-                        "then evaluate the 10 Pareto triangle profiles and open the plan-triangle map."
-                    )
-                scenario.append_history("master", response)
-                self.store.save(scenario)
-                return response
-        data_preparation_started = False
-        # A completed or failed population job is historical state, not a
-        # lock.  A new, explicit request from the user is a new run.  The
-        # active-job check above remains the concurrency guard.
-        if (
-            self._population_build_requested(message, scenario)
-            or (
-                self._has_new_valid_location(results, scenario)
-                and not self._has_usable_population(scenario)
-            )
-        ):
-            try:
-                job = self.operations.queue_data_preparation(
-                    scenario, county=scenario.request.city or "", state=scenario.request.state or ""
-                )
-                results.append(AgentResult(
-                    summary=f"Building the synthetic population for {scenario.request.city}, {scenario.request.state}: downloading inputs, generating agents, then opening the map.",
-                    job_ids=[job.id],
-                ))
-                data_preparation_started = True
-            except Exception as exc:
-                results.append(AgentResult(summary="The population job was not queued.", blockers=[str(exc)]))
-        if data_preparation_started:
-            response = (
-                f"Hang tight - I'm downloading the population-generation inputs for "
-                f"{scenario.request.city}, {scenario.request.state} into data/web, then generating the synthetic population and opening its map. "
-                "I'll return the prompt when the full process finishes; press Ctrl+C to cancel."
-            )
-            scenario.append_history("master", response)
-        else:
-            response = self.master.respond(message, scenario, results)
+        response = self.master.respond(message, scenario, results)
         self.store.save(scenario)
         return response
 
@@ -682,73 +580,12 @@ class MasterTerminal:
             self.scenario = self.store.load(remainder.strip('"'))
             return f"Resumed scenario: {self.scenario.scenario_id}"
         scenario = self._require_scenario()
-        if command == "/cancel":
-            if not remainder:
-                active = self._active_job(scenario)
-                if active is None:
-                    return "No active job to cancel."
-                remainder = active.id
-            try:
-                job = self.jobs.cancel(scenario, remainder)
-            except Exception as exc:
-                return f"Cannot cancel job: {exc}"
-            return f"Cancelled {job.kind} job {job.id}."
-        if command == "/status":
-            return f"Scenario: {scenario.scenario_id}\nSelected candidate: {scenario.selected_candidate_id or '(none)'}\nArtifacts: {len(scenario.artifacts)}\nCandidates: {len(scenario.candidates)}\nJobs: {len(scenario.jobs)}"
-        if command == "/artifacts":
-            return "\n".join(f"{item.id} | {item.kind} | {item.producer} | {item.paths}" for item in scenario.artifacts.values()) or "No artifacts."
-        if command == "/jobs":
-            return "\n".join(f"{job.id} | {job.kind} | {job.status} | {job.message}" for job in scenario.jobs.values()) or "No jobs."
-        if command == "/job":
-            if not remainder:
-                return "Usage: /job <id>"
-            job = scenario.jobs.get(remainder)
-            return job.model_dump_json(indent=2) if job else f"Unknown job {remainder!r}."
-        if command == "/show" and remainder.casefold() == "candidates":
-            return candidate_table(scenario)
-        if command == "/select":
-            if not remainder:
-                return "Usage: /select <candidate-id>"
-            candidate = scenario.select_candidate(remainder)
-            self.store.save(scenario)
-            return f"Selected candidate: {candidate.id}. No routing or simulation was started."
-        if command == "/link-abm":
-            if not remainder:
-                return "Usage: /link-abm <behavior-model.json>"
-            try:
-                request_path = self.operations.link_abm(scenario, remainder.strip('"'))
-            except Exception as exc:
-                return f"Cannot link ABM: {type(exc).__name__}: {exc}"
-            self.store.save(scenario)
-            return (
-                f"Linked the Bayesian proxy to {scenario.selected_candidate_id} and wrote {request_path}. "
-                "Review each outlet's daily_capacity/open_days, then run /simulate-uptake with that file."
-            )
-        if command in {"/population", "/mobility", "/triangle", "/route", "/train-behavior", "/simulate-uptake"}:
-            if not remainder:
-                return f"Usage: {command} <request.json>"
-            try:
-                payload = json.loads(Path(remainder.strip('"')).read_text(encoding="utf-8"))
-                if command == "/population":
-                    job = self.operations.queue_population(scenario, PopulationRequest.model_validate(payload))
-                elif command == "/mobility":
-                    job = self.operations.queue_mobility(scenario, MobilityRequest.model_validate(payload))
-                elif command == "/triangle":
-                    job = self.operations.queue_triangle(scenario, TriangleRequest.model_validate(payload))
-                elif command == "/route":
-                    job = self.operations.queue_route(scenario, RouteRequest.model_validate(payload))
-                elif command == "/train-behavior":
-                    job = self.operations.queue_behavior_training(
-                        scenario, population_csv=payload["population_csv"], output_dir=payload["output_dir"],
-                        campaign_horizon_days=int(payload.get("campaign_horizon_days", 30)), seed=int(payload.get("seed", 0)),
-                    )
-                else:
-                    job = self.operations.queue_uptake(scenario, UptakeRequest.model_validate(payload))
-            except Exception as exc:
-                return f"Cannot queue {command}: {type(exc).__name__}: {exc}"
-            self.store.save(scenario)
-            return f"Queued {job.kind}: {job.id}. Use /job {job.id} or /jobs to inspect it."
-        return "Unknown command. Use /help."
+        context = AgentContext(
+            scenario=scenario, store=self.store, operations=self.operations, jobs=self.jobs,
+            user_message=message, llm=self.master.llm, registry=self.registry,
+            status_callback=self.master.status_callback,
+        )
+        return self.command_adapter.execute(command, remainder, context)
 
 
 def main() -> None:

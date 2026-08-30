@@ -85,9 +85,14 @@ def _default_boundary(input_path: Path, city: str, state: str) -> Path | None:
         character if character.isalnum() or character in "-_" else "_"
         for character in f"{city}_{state}".strip()
     ).strip("_")
+    population_key = input_path.stem.removesuffix("_synthetic_population").removesuffix(
+        "_population"
+    )
     candidates = [
         input_path.parent / "web" / "osm" / f"{safe_name}_boundary.json",
         input_path.parent / "osm" / f"{safe_name}_boundary.json",
+        input_path.parent / "web" / "osm" / f"{population_key}_boundary.json",
+        input_path.parent / "osm" / f"{population_key}_boundary.json",
     ]
     return next((candidate for candidate in candidates if candidate.is_file()), None)
 

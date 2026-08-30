@@ -13,6 +13,7 @@ const composerState = document.querySelector('#composer-state');
 const cancelButton = document.querySelector('#cancel-button');
 const notices = document.querySelector('#notices');
 const liveWork = document.querySelector('#live-work');
+const statusLine = document.querySelector('#status-line');
 const progressCard = document.querySelector('#progress-card');
 const progressLabel = document.querySelector('#progress-label');
 const progressPercent = document.querySelector('#progress-percent');
@@ -25,7 +26,27 @@ const welcome = document.querySelector('#welcome');
 let state = null;
 let busy = false;
 let lastEventId = 0;
+let eventStream = null;
+let eventReconnectTimer = null;
 let renderedVisualizationKeys = new Set();
+let stateReconcileTimer = null;
+
+function reconcileActiveTurn() {
+  if (stateReconcileTimer !== null) return;
+  const reconcile = async () => {
+    stateReconcileTimer = null;
+    try {
+      // SSE is the fast path.  This bounded polling fallback repairs the UI
+      // when the first response arrives before its EventSource connection is
+      // ready or while it is reconnecting.
+      await refreshState({animateLast: true, animateTabs: true});
+    } catch (_) {
+      // Keep the live state visible and retry while the server reports work.
+    }
+    if (busy) stateReconcileTimer = setTimeout(reconcile, 750);
+  };
+  stateReconcileTimer = setTimeout(reconcile, 350);
+}
 
 function setSidebar(open) {
   workspace.classList.toggle('sidebar-visible', open);
@@ -150,6 +171,7 @@ function setBusy(value) {
   liveWork.hidden = !value;
   waitingCursor.hidden = !value;
   if (!value) {
+    statusLine.hidden = true;
     progressCard.hidden = true;
   }
 }
@@ -158,23 +180,19 @@ function showStatus(label) {
   if (!label) return;
   liveWork.hidden = false;
   waitingCursor.hidden = true;
-  progressCard.hidden = false;
-  progressCard.classList.add('in-progress');
-  progressLabel.textContent = label;
-  progressPercent.textContent = 'In progress';
-  progressFill.classList.add('indeterminate');
-  progressFill.style.width = '38%';
+  statusLine.hidden = false;
+  statusLine.textContent = label;
+  progressCard.hidden = true;
   scrollConversationToLatest();
 }
 
 function showProgress(label, percent) {
   liveWork.hidden = false;
   waitingCursor.hidden = true;
+  statusLine.hidden = true;
   progressCard.hidden = false;
-  progressCard.classList.remove('in-progress');
   progressLabel.textContent = label;
   progressPercent.textContent = `${percent}%`;
-  progressFill.classList.remove('indeterminate');
   progressFill.style.width = `${percent}%`;
   scrollConversationToLatest();
 }
@@ -272,6 +290,7 @@ function renderScenarioMenu(scenarios) {
 
 async function activateScenario(scenarioId) {
   if (busy || scenarioId === state?.scenario_id) return;
+  stopEvents();
   try {
     const response = await fetch('/api/scenarios/select', {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({scenario_id: scenarioId}),
@@ -281,10 +300,12 @@ async function activateScenario(scenarioId) {
     scenarioMenuButton.setAttribute('aria-expanded', 'false');
     await refreshState();
   } catch (error) { showNotice('fallback', 'Vaxim could not open that saved scenario'); }
+  finally { if (!eventStream) connectEvents(); }
 }
 
 async function createScenario() {
   if (busy) return;
+  stopEvents();
   try {
     const response = await fetch('/api/scenarios', {method: 'POST'});
     if (!response.ok) throw new Error(await response.text());
@@ -292,11 +313,13 @@ async function createScenario() {
     scenarioMenuButton.setAttribute('aria-expanded', 'false');
     await refreshState();
   } catch (error) { showNotice('fallback', 'Vaxim could not start a new scenario'); }
+  finally { if (!eventStream) connectEvents(); }
 }
 
 async function deleteScenario(scenarioId, label) {
   if (busy) return;
   if (!window.confirm(`Delete ${label}? This cannot be undone.`)) return;
+  stopEvents();
   try {
     const response = await fetch('/api/scenarios/delete', {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({scenario_id: scenarioId}),
@@ -308,12 +331,14 @@ async function deleteScenario(scenarioId, label) {
     if (!response.ok) throw new Error(await response.text());
     await refreshState();
   } catch (error) { showNotice('fallback', 'Vaxim could not delete that saved scenario'); }
+  finally { if (!eventStream) connectEvents(); }
 }
 
 async function refreshState({animateLast = false, animateTabs = false} = {}) {
   const response = await fetch('/api/state', {cache: 'no-store'});
   if (!response.ok) throw new Error('Unable to load Vaxim state');
   const next = await response.json();
+  const scenarioChanged = next.scenario_id !== state?.scenario_id;
   const previousAssistantIds = new Set((state?.messages || []).filter(item => item.role === 'assistant').map(item => item.id));
   state = next;
   const newest = animateLast ? [...next.messages].reverse().find(item => item.role === 'assistant' && !previousAssistantIds.has(item.id)) : null;
@@ -326,7 +351,12 @@ async function refreshState({animateLast = false, animateTabs = false} = {}) {
     else if (next.live_event.kind === 'status') showStatus(next.live_event.label);
   }
   cancelButton.hidden = !next.cancellable;
-  lastEventId = Math.max(lastEventId, ...next.events.map(item => item.id), 0);
+  // Event IDs belong to individual scenarios.  A scenario's existing events
+  // are history, so reset its cursor while retaining the current cursor when
+  // merely refreshing the same scenario.
+  lastEventId = scenarioChanged
+    ? Math.max(...next.events.map(item => item.id), 0)
+    : Math.max(lastEventId, ...next.events.map(item => item.id), 0);
 }
 
 function appendOptimisticUser(text) {
@@ -349,6 +379,7 @@ async function submitMessage() {
       body: JSON.stringify({message}),
     });
     if (!response.ok) throw new Error(await response.text());
+    reconcileActiveTurn();
   } catch (error) {
     showNotice('fallback', 'Vaxim could not start this request');
     setBusy(false);
@@ -377,9 +408,20 @@ input.addEventListener('keydown', event => {
   }
 });
 
+function stopEvents() {
+  if (eventReconnectTimer !== null) clearTimeout(eventReconnectTimer);
+  eventReconnectTimer = null;
+  if (eventStream) eventStream.close();
+  eventStream = null;
+}
+
 function connectEvents() {
+  if (eventStream) return;
   const stream = new EventSource(`/api/events?after=${lastEventId}`);
+  eventStream = stream;
+  const scenarioId = state?.scenario_id;
   stream.onmessage = async event => {
+    if (stream !== eventStream || scenarioId !== state?.scenario_id) return;
     const item = JSON.parse(event.data);
     lastEventId = Math.max(lastEventId, item.id);
     if (item.kind === 'status') showStatus(item.label);
@@ -391,7 +433,18 @@ function connectEvents() {
   };
   stream.onerror = () => {
     stream.close();
-    setTimeout(connectEvents, 1800);
+    if (stream !== eventStream) return;
+    eventStream = null;
+    // Reconcile saved state before reconnecting so a completed response is
+    // not left behind the client-only "Selecting agent" stage.
+    refreshState({animateLast: true, animateTabs: true})
+      .catch(() => {})
+      .finally(() => {
+        eventReconnectTimer = setTimeout(() => {
+          eventReconnectTimer = null;
+          connectEvents();
+        }, 1800);
+      });
   };
 }
 

@@ -13,27 +13,37 @@ import difflib
 import io
 import re
 from pathlib import Path
-from typing import Callable, Iterable, Protocol
+from typing import Callable, Iterable, Literal, Protocol
 
 from pydantic import BaseModel, Field, PrivateAttr
 
-from .candidates import candidate_table, import_frontier_csv
+from .candidates import candidate_table
+from .operations import TriangleRequest, UptakeRequest
+from .runtime import AgentContext, ScenarioToolRegistry, SpecialistResult, result_from_error
 from .scenario import Artifact, Scenario
 from .validation import VaccineEligibilityChecker
 
 
-class AgentResult(BaseModel):
-    summary: str
-    artifact_ids: list[str] = Field(default_factory=list)
-    job_ids: list[str] = Field(default_factory=list)
-    blockers: list[str] = Field(default_factory=list)
-    provenance: list[dict[str, str]] = Field(default_factory=list)
+AgentResult = SpecialistResult
+
+
+def _registry(context: AgentContext) -> ScenarioToolRegistry:
+    return context.registry if isinstance(context.registry, ScenarioToolRegistry) else ScenarioToolRegistry()
+
+
+class SpecialistTask(BaseModel):
+    """One schema-constrained, user-authored delegation from the master."""
+
+    specialist: Literal["research", "data", "optimize", "route", "abm", "results"]
+    intent: str = ""
+    actions: list[str] = Field(default_factory=list)
 
 
 class DispatchDecision(BaseModel):
-    """The master model may choose specialists, never policy or tool inputs."""
+    """Compatibility view of a schema-constrained specialist decision."""
 
     agents: list[str] = Field(default_factory=list)
+    tasks: list[SpecialistTask] = Field(default_factory=list)
 
 
 class IntakeFacts(BaseModel):
@@ -51,6 +61,7 @@ class TurnIntent(IntakeFacts):
     route_candidate_id: str | None = None
     route_van_count: int | None = Field(default=None, ge=1, le=99)
     agents: list[str] = Field(default_factory=list)
+    tasks: list[SpecialistTask] = Field(default_factory=list)
     _model_parsed: bool = PrivateAttr(default=False)
 
     @property
@@ -62,7 +73,8 @@ class SpecialistAgent(Protocol):
     name: str
 
     def matches(self, message: str, scenario: Scenario) -> bool: ...
-    def handle(self, message: str, scenario: Scenario) -> AgentResult: ...
+    def handle(self, message: str, scenario: Scenario, *, context: AgentContext | None = None,
+               task: SpecialistTask | None = None) -> AgentResult: ...
 
 
 class ResearchAgent:
@@ -71,7 +83,13 @@ class ResearchAgent:
     def matches(self, message: str, _scenario: Scenario) -> bool:
         return bool(re.search(r"\b(research|investigat\w*|evidence|outbreak|source|citation)\b", message, re.I))
 
-    def handle(self, _message: str, scenario: Scenario) -> AgentResult:
+    def handle(self, _message: str, scenario: Scenario, *, context: AgentContext | None = None,
+               task: SpecialistTask | None = None) -> AgentResult:
+        if context is not None and "research" in context.authorizations:
+            try:
+                return _registry(context).research(context)
+            except Exception as exc:
+                return result_from_error(exc, prefix="Research was not completed.")
         missing = scenario.request.missing_required_fields()
         if missing:
             return AgentResult(summary="Research was not started.", blockers=["Scenario is missing: " + ", ".join(missing), "Use /new with city, state, and outbreak, then ask a research question."])
@@ -98,7 +116,15 @@ class ValidationAgent:
             for artifact in scenario.artifacts.values()
         )
 
-    def handle(self, _message: str, scenario: Scenario) -> AgentResult:
+    def handle(self, _message: str, scenario: Scenario, *, context: AgentContext | None = None,
+               task: SpecialistTask | None = None) -> AgentResult:
+        if context is not None:
+            try:
+                registry = _registry(context)
+                registry.checker = self.checker
+                return registry.validate(context)
+            except Exception as exc:
+                return result_from_error(exc, prefix="Study validation was not completed.")
         city, state, disease = scenario.request.city, scenario.request.state, scenario.request.outbreak
         assert city and state
         location_valid = self.checker.validate_location(city, state)
@@ -143,7 +169,13 @@ class DataAgent:
     def matches(self, message: str, _scenario: Scenario) -> bool:
         return bool(re.search(r"\b(population|mobility|poi|download|data|county)\b", message, re.I))
 
-    def handle(self, _message: str, scenario: Scenario) -> AgentResult:
+    def handle(self, _message: str, scenario: Scenario, *, context: AgentContext | None = None,
+               task: SpecialistTask | None = None) -> AgentResult:
+        if context is not None and "prepare_population" in context.authorizations:
+            try:
+                return _registry(context).prepare_population(context)
+            except Exception as exc:
+                return result_from_error(exc, prefix="The population job was not queued.")
         return AgentResult(summary="Data preparation is the next dependency for a placement frontier. It has not started: population and mobility builds require an explicit managed-job request, preserving user control.", provenance=[{"scenario_id": scenario.scenario_id}])
 
 
@@ -153,15 +185,31 @@ class OptimizationAgent:
     def matches(self, message: str, _scenario: Scenario) -> bool:
         return bool(re.search(r"\b(optimi[sz]\w*|triangle|frontier|candidate|pareto|mua|vaccination plan|placement plan)\b", message, re.I))
 
-    def handle(self, message: str, scenario: Scenario) -> AgentResult:
+    def handle(self, message: str, scenario: Scenario, *, context: AgentContext | None = None,
+               task: SpecialistTask | None = None) -> AgentResult:
         # An imported frontier is a safe, explicit way to join existing module
         # output to the terminal without parsing arbitrary shell commands.
         match = re.search(r"(?:import\s+)?(?:frontier|triangle)\s+([^\s]+\.csv)", message, re.I)
         if match:
             path = Path(match.group(1).strip('"'))
             source = "triangle" if "triangle" in message.casefold() else "routine"
-            candidates = import_frontier_csv(scenario, path, source=source)
-            return AgentResult(summary=f"Imported {len(candidates)} selectable {source} candidates. Use /show candidates, then /select <candidate-id>.", artifact_ids=[candidates[0].artifact_id] if candidates else [])
+            if context is not None:
+                try:
+                    return _registry(context).import_frontier(context, path, source=source)
+                except Exception as exc:
+                    return result_from_error(exc, prefix="The frontier was not imported.")
+        if context is not None and "optimize" in context.authorizations:
+            request = _triangle_request_for(message, scenario) or _planning_request_for(message, scenario)
+            if request is None:
+                return AgentResult(
+                    summary="The optimizer was not queued.",
+                    blockers=["A usable synthetic-population artifact and explicit optimizer inputs are required."],
+                    requested_follow_up="Prepare the population, then provide the fleet range and plan emphasis or ask to run the default triangle.",
+                )
+            try:
+                return _registry(context).optimize(context, request)
+            except Exception as exc:
+                return result_from_error(exc, prefix="The optimizer was not queued.")
         if re.search(r"\b(best|recommend|choose|pick)\b", message, re.I):
             return AgentResult(summary="The optimizer will not choose a policy for you; it presents coverage, MUA/P-access, and resource trade-offs in the plan triangle map.")
         return AgentResult(summary="Candidate planning runs the optimizer when prepared population and weekly-mobility inputs are available. It produces the plan triangle map directly; no manual placement-candidate list is needed.")
@@ -173,7 +221,26 @@ class RoutingAgent:
     def matches(self, message: str, _scenario: Scenario) -> bool:
         return bool(re.search(r"\b(route|routing|schedule|van trip)\b", message, re.I))
 
-    def handle(self, _message: str, scenario: Scenario) -> AgentResult:
+    def handle(self, message: str, scenario: Scenario, *, context: AgentContext | None = None,
+               task: SpecialistTask | None = None) -> AgentResult:
+        if context is not None and "route" in context.authorizations:
+            candidate_id = _routing_candidate(message, scenario)
+            try:
+                if candidate_id is not None and candidate_id != scenario.selected_candidate_id:
+                    _registry(context).select_candidate(context, candidate_id, specialist="routing")
+                requested_vans = getattr(context.turn_intent, "route_van_count", None) or _route_van_count(message, task)
+                result = _registry(context).route(
+                    context,
+                    van_count=requested_vans,
+                )
+                result.summary = (
+                    f"Selected {scenario.selected_candidate_id} and started its routing plan"
+                    f"{f' with {requested_vans} vans' if requested_vans is not None else ''}. "
+                    "Vaxim will calculate road routes, create the schedule, and open the interactive route map."
+                )
+                return result
+            except Exception as exc:
+                return result_from_error(exc, prefix="The routing plan was not queued.")
         if scenario.selected_candidate_id is None:
             return AgentResult(summary="Routing was not started.", blockers=["No candidate is selected. Use /show candidates, then /select <candidate-id>."])
         return AgentResult(summary=f"Routing agent selected for {scenario.selected_candidate_id}. A routing job requires explicit depot, capacity, date, and horizon inputs; no sites were changed.")
@@ -185,7 +252,24 @@ class ABMAgent:
     def matches(self, message: str, _scenario: Scenario) -> bool:
         return bool(re.search(r"\b(abm|simulat\w*|uptake|capacity|queue|attendance|unmet demand)\b", message, re.I))
 
-    def handle(self, _message: str, scenario: Scenario) -> AgentResult:
+    def handle(self, message: str, scenario: Scenario, *, context: AgentContext | None = None,
+               task: SpecialistTask | None = None) -> AgentResult:
+        if context is not None and "simulate_uptake" in context.authorizations:
+            try:
+                model_path = (context.behavior_model_resolver(scenario) if context.behavior_model_resolver else _find_behavior_model(scenario))
+                if model_path is None:
+                    raise FileNotFoundError("No saved Bayesian proxy model was found. Train one first.")
+                linked = _registry(context).link_abm(context, model_path)
+                request_path = Path(linked.next_state["request_path"])
+                request = UptakeRequest.model_validate_json(request_path.read_text(encoding="utf-8"))
+                result = _registry(context).simulate_uptake(context, request)
+                result.summary = (
+                    f"Linked the saved Bayesian proxy to {scenario.selected_candidate_id} and started the site-level "
+                    "uptake simulation. Results will be labeled synthetic and relative."
+                )
+                return result
+            except Exception as exc:
+                return result_from_error(exc, prefix="The ABM uptake simulation was not queued.")
         if scenario.selected_candidate_id is None:
             return AgentResult(summary="ABM simulation was not started.", blockers=["Select a candidate before asking plan-specific uptake questions."])
         return AgentResult(summary=f"ABM agent selected for {scenario.selected_candidate_id}. It will evaluate only explicitly requested uptake/capacity scenarios and label results synthetic.")
@@ -197,7 +281,11 @@ class ResultsAgent:
     def matches(self, message: str, scenario: Scenario) -> bool:
         return bool(re.search(r"\b(show|status|artifact|result|compare|selected)\b", message, re.I)) or bool(scenario.candidates and not message.strip())
 
-    def handle(self, _message: str, scenario: Scenario) -> AgentResult:
+    def handle(self, message: str, scenario: Scenario, *, context: AgentContext | None = None,
+               task: SpecialistTask | None = None) -> AgentResult:
+        if context is not None:
+            view = "candidates" if re.search(r"\b(candidate|frontier|triangle)\b", message, re.I) else "status"
+            return _registry(context).inspect(context, view)
         return AgentResult(summary=candidate_table(scenario), artifact_ids=[item.artifact_id for item in scenario.candidates.values() if item.artifact_id])
 
 
@@ -209,7 +297,8 @@ class ContextAgent:
     def matches(self, _message: str, _scenario: Scenario) -> bool:
         return True
 
-    def handle(self, _message: str, scenario: Scenario) -> AgentResult:
+    def handle(self, _message: str, scenario: Scenario, *, context: AgentContext | None = None,
+               task: SpecialistTask | None = None) -> AgentResult:
         return AgentResult(summary=(
             f"Scenario context: outbreak={scenario.request.outbreak or 'unset'}, "
             f"location={scenario.request.city or 'unset'}, {scenario.request.state or 'unset'}, "
@@ -225,10 +314,12 @@ class MasterAgent:
         specialists: Iterable[SpecialistAgent] | None = None,
         *,
         llm: object | None = None,
+        registry: ScenarioToolRegistry | None = None,
         status_callback: Callable[[str], None] | None = None,
     ) -> None:
         self.specialists = list(specialists or (ValidationAgent(), ResearchAgent(), DataAgent(), OptimizationAgent(), RoutingAgent(), ABMAgent(), ResultsAgent(), ContextAgent()))
         self.llm = llm
+        self.registry = registry or ScenarioToolRegistry()
         self.status_callback = status_callback
 
     def _status(self, text: str) -> None:
@@ -243,27 +334,50 @@ class MasterAgent:
         job; terminal actions retain their explicit intent checks.
         """
 
-        model_agents = set(intent.agents) if intent is not None and intent.model_parsed else set()
-        return [agent for agent in self.specialists if agent.matches(message, scenario) or agent.name in model_agents]
+        if intent is not None and intent.model_parsed:
+            model_agents = {task.specialist for task in intent.tasks}
+            model_agents.update(intent.agents)
+            model_agents = {name for name in model_agents if _specialist_is_explicit(name, message)}
+            selected = [agent for agent in self.specialists if agent.name in model_agents]
+        else:
+            fallback_agents = {task.specialist for task in (intent.tasks if intent is not None else [])}
+            selected = [agent for agent in self.specialists if agent.matches(message, scenario) or agent.name in fallback_agents]
+        validation = next((agent for agent in self.specialists if agent.name == "validation" and agent.matches(message, scenario)), None)
+        if validation is not None and validation not in selected:
+            selected.insert(0, validation)
+        if not selected:
+            context_agent = next((agent for agent in self.specialists if agent.name == "context"), None)
+            if context_agent is not None:
+                selected.append(context_agent)
+        return selected
 
     def extract_turn_intent(self, message: str, scenario: Scenario) -> TurnIntent:
         """Use the model as the primary, schema-validated turn parser."""
 
         fallback = _fallback_intake(message)
-        intent = TurnIntent(**fallback.model_dump())
+        fallback_tasks = _fallback_tasks(message, scenario)
+        intent = TurnIntent(**fallback.model_dump(), tasks=fallback_tasks, agents=[task.specialist for task in fallback_tasks])
         if self.llm is not None and hasattr(self.llm, "structured"):
             try:
                 self._status("Calling AI model")
                 extracted = self.llm.structured(
                     "Extract the user's Vaxim intent into the supplied JSON schema. "
+                    "Vaxim only supports vaccination-deployment research, county data preparation, synthetic "
+                    "population and mobility work, placement optimization, van routing, ABM uptake simulation, "
+                    "and inspection of those results for a county in the United States of America."
+                    "For a request outside that scope, return no facts, no agents, "
+                    "and no tasks; do not reinterpret it as a Vaxim request. "
                     "Return null/false/[] for every fact or action the user did not explicitly state. "
                     "Do not infer a state from a county name, an outbreak from a vaccination request, "
                     "or a candidate from prior conversation. Preserve county names as the city field; "
                     "normalize a stated U.S. state name or postal abbreviation when clear. Set routing_requested "
                     "only when the user asks to route/schedule vans. Set route_candidate_id only to a candidate "
                     "explicitly named by the user. Extract a plainly stated fleet size regardless of wording, "
-                    "including possessives such as 'my two vans'. Agents may contain only: research, data, optimize, "
-                    "route, abm, results.\n\n"
+                    "including possessives such as 'my two vans'. Return one task per relevant specialist. Each task's "
+                    "intent must restate only the part of the user's message relevant to that specialist. Actions may "
+                    "contain only explicit user authorization from: research, prepare_population, prepare_mobility, "
+                    "optimize, import_frontier, select_candidate, route, train_behavior, link_abm, simulate_uptake, inspect. "
+                    "Agents may contain only: research, data, optimize, route, abm, results.\n\n"
                     f"Available candidates: {', '.join(scenario.candidates) or 'none'}; "
                     f"currently selected candidate: {scenario.selected_candidate_id or 'none'}\n"
                     f"User message: {message}",
@@ -279,7 +393,39 @@ class MasterAgent:
                     route_candidate_id=extracted.route_candidate_id,
                     route_van_count=extracted.route_van_count,
                     agents=[agent for agent in extracted.agents if agent in {"research", "data", "optimize", "route", "abm", "results"}],
+                    tasks=[
+                        task.model_copy(update={"actions": [action for action in task.actions if _model_action_is_allowed(task.specialist, action)]})
+                        for task in extracted.tasks
+                        if task.specialist in {"research", "data", "optimize", "route", "abm", "results"}
+                        and _specialist_is_explicit(task.specialist, message)
+                    ],
                 )
+                # The model is the primary intake parser.  Retain an explicit
+                # offline action only when the model omitted it altogether,
+                # such as during a provider partial response.  The fallback
+                # cannot invent work; it is still constrained by its narrow
+                # deterministic authorization check.
+                for fallback_task in fallback_tasks:
+                    explicit_actions = [
+                        action for action in fallback_task.actions
+                        if _action_is_explicit(action, message, scenario)
+                    ]
+                    if not explicit_actions:
+                        continue
+                    matching_task = next(
+                        (task for task in intent.tasks if task.specialist == fallback_task.specialist),
+                        None,
+                    )
+                    if matching_task is None:
+                        intent.tasks.append(SpecialistTask(
+                            specialist=fallback_task.specialist,
+                            intent=fallback_task.intent,
+                            actions=explicit_actions,
+                        ))
+                    else:
+                        matching_task.actions = list(dict.fromkeys(
+                            [*matching_task.actions, *explicit_actions]
+                        ))
                 intent._model_parsed = True
             except Exception:
                 # Deterministic extraction is an offline fallback only.
@@ -298,8 +444,7 @@ class MasterAgent:
             if value and (getattr(scenario.request, key) is None or key == "outbreak")
         }
         if update:
-            scenario.request = scenario.request.model_validate({**scenario.request.model_dump(), **update})
-            scenario.touch()
+            scenario.update_request(**update)
         return intent
 
     @staticmethod
@@ -312,12 +457,7 @@ class MasterAgent:
         count = int(match.group(1))
         if count < 1:
             return None
-        scenario.request = scenario.request.model_validate({
-            **scenario.request.model_dump(),
-            "mobile_units": count,
-            "minimum_mobile_units": count,
-        })
-        scenario.touch()
+        scenario.update_request(mobile_units=count, minimum_mobile_units=count)
         return count
 
     def plan_setup_followup(self, scenario: Scenario, van_count: int) -> str:
@@ -351,14 +491,50 @@ class MasterAgent:
         scenario.append_history("master", fallback)
         return fallback
 
-    def dispatch(self, message: str, scenario: Scenario, *, intent: TurnIntent | None = None) -> list[AgentResult]:
+    def dispatch(self, message: str, scenario: Scenario, *, intent: TurnIntent | None = None,
+                 context: AgentContext | None = None) -> list[AgentResult]:
         """Select specialists relevant to one user-authored message only."""
 
         self._status("Selecting agent")
         is_first_user_message = not any(item.get("role") == "user" for item in scenario.history)
-        self.record_user_facts(message, scenario, intent=intent)
+        intent = self.record_user_facts(message, scenario, intent=intent)
+        preliminary_actions = _authorized_actions(intent, message, scenario)
+        recorded_vans = None
+        if "route" not in preliminary_actions:
+            recorded_vans = self.record_mobile_van_count(message, scenario)
         scenario.append_history("user", message)
-        results = [agent.handle(message, scenario) for agent in self._selected_specialists(message, scenario, intent)]
+        if context is not None:
+            context.llm = self.llm
+            context.registry = self.registry
+            context.turn_intent = intent
+            context.authorizations.update(_authorized_actions(intent, message, scenario))
+        tasks = {task.specialist: task for task in intent.tasks}
+        results: list[AgentResult] = []
+        for agent in self._selected_specialists(message, scenario, intent):
+            result = agent.handle(message, scenario, context=context, task=tasks.get(agent.name))
+            diagnostic = next((item for item in result.provenance if item.get("error_code")), None)
+            if diagnostic is not None:
+                error_artifact = scenario.add_artifact(Artifact(
+                    kind="tool_error", producer=agent.name,
+                    summary={"error_code": diagnostic.get("error_code"), "diagnostic": diagnostic.get("diagnostic")},
+                ))
+                result.artifact_ids.append(error_artifact.id)
+            results.append(result)
+            if agent.name == "validation" and result.blockers:
+                # Failed executable validation is a hard dependency gate.
+                break
+        if (
+            recorded_vans is not None and "optimize" not in preliminary_actions and not scenario.candidates
+            and any(artifact.kind == "synthetic_population" for artifact in scenario.artifacts.values())
+        ):
+            results = [AgentResult(
+                summary=(
+                    f"Recorded {recorded_vans} mobile vans. Two setup details remain: whether to consider all eligible "
+                    "locations or keep named depots/sites fixed, and whether to emphasize broad coverage, "
+                    "underserved/MUA-P access, or fewer resources."
+                ),
+                requested_follow_up="Provide the site-flexibility choice and plan-triangle emphasis in one reply.",
+            )]
         if not results:
             results = [AgentResult(summary="No specialist was dispatched. Ask about research, data, candidates, routing, ABM uptake, or results; use /help for terminal controls.")]
         if is_first_user_message and scenario.request.city and scenario.request.state and scenario.request.outbreak:
@@ -388,7 +564,14 @@ class MasterAgent:
                 "context, not text to repeat verbatim. Be concise. State what was actually done, what has not been "
                 "started, and the next user-controlled action when relevant. Never select a placement candidate, change "
                 "priorities, invent inputs, claim research/jobs/simulations ran when they did not, or expose raw errors. "
+                "Vaxim's scope is vaccination-deployment research, county data preparation, synthetic population and "
+                "mobility generation, placement optimization, van routing, ABM uptake simulation, and results. If the "
+                "user's request is unrelated, politely decline it in one sentence, say that you can help with Vaxim's "
+                "supported work, and do not answer, perform, or pretend to perform the unrelated request. "
                 "A county and state are sufficient for Vaxim: never ask for a ZIP code or city when a county is supplied. "
+                "A disease is optional for population generation and placement-candidate planning: when it is absent, "
+                "ask only for the county and state, never for a disease. Check vaccine eligibility only after the user "
+                "has named a disease for disease-specific research or deployment analysis. "
                 "Treat validation notes as hard facts. If the disease has no preventive vaccine, clearly say that a vaccination "
                 "deployment plan cannot be created; do not suggest one.\n\n"
                 f"User message: {message}\n"
@@ -466,6 +649,38 @@ class MasterAgent:
             if "plan triangle map" in summary.casefold():
                 return summary + " Use the map to explore the coverage, MUA/P-access, and resource trade-offs."
             return summary + " Next, inspect the population map and ask for mobility preparation or optimization when you are ready."
+        queued = next((
+            result for result in results
+            if result.job_ids or (
+                re.search(r"\b(queued|started)\b", result.summary, re.I)
+                and not re.search(r"\bnot (?:queued|started)\b", result.summary, re.I)
+            )
+        ), None)
+        if queued:
+            if "population" in queued.summary.casefold():
+                return (
+                    f"Hang tight - I'm preparing the synthetic population for {scenario.request.city}, "
+                    f"{scenario.request.state}, then opening its map. I'll return the prompt when it finishes; "
+                    "press Ctrl+C to cancel."
+                )
+            if "routing" in queued.summary.casefold():
+                return queued.summary
+            if "uptake" in queued.summary.casefold() or "behavior" in queued.summary.casefold():
+                return queued.summary
+            if "triangle" in queued.summary.casefold() or "optimizer" in queued.summary.casefold():
+                kind = scenario.jobs[queued.job_ids[0]].kind if queued.job_ids and queued.job_ids[0] in scenario.jobs else ""
+                if not kind and not any(artifact.kind == "weekly_mobility" for artifact in scenario.artifacts.values()):
+                    kind = "mobility_and_triangle_frontier"
+                if kind == "mobility_and_triangle_frontier":
+                    return (
+                        "Running the placement optimizer now. It will first generate seven-day trip chains for a "
+                        "representative 10,000-agent sample, then evaluate the 10 Pareto triangle profiles and open "
+                        "the plan-triangle map."
+                    )
+                return "Running the placement optimizer now. It will evaluate the 10 Pareto triangle profiles and open the plan-triangle map when it finishes."
+        follow_up = next((result for result in results if result.requested_follow_up and not result.blockers), None)
+        if follow_up:
+            return follow_up.summary
         route_started = next((result for result in results if result.summary.startswith("Selected ") and "started its routing plan" in result.summary), None)
         if route_started:
             return route_started.summary
@@ -516,6 +731,220 @@ class MasterAgent:
         return "\n\n".join(blocks)
 
 
+_SPECIALIST_PATTERNS = {
+    "research": r"\b(research|investigat\w*|evidence|outbreak|source|citation)\b",
+    "data": r"\b(population|mobility|poi|download|data|county|vax|vaccin\w*)\b",
+    "optimize": r"\b(optimi[sz]\w*|triangle|frontier|pareto|mua|vax|vaccin\w*|placement plan|coverage|eligible locations|depots?)\b",
+    "route": r"\b(route|routing|schedule|van trip|road routes?)\b",
+    "abm": r"\b(abm|simulat\w*|uptake|capacity|queue|attendance|unmet demand)\b",
+    "results": r"\b(show|status|artifact|result|compare|selected|which sites?|rank)\b",
+}
+
+
+def _specialist_is_explicit(name: str, message: str) -> bool:
+    pattern = _SPECIALIST_PATTERNS.get(name)
+    return bool(pattern and re.search(pattern, message, re.I))
+
+
+_MODEL_ACTIONS_BY_SPECIALIST = {
+    "research": frozenset({"research"}),
+    "data": frozenset({"prepare_population", "prepare_mobility"}),
+    "optimize": frozenset({"optimize", "import_frontier"}),
+    "route": frozenset({"select_candidate", "route"}),
+    "abm": frozenset({"train_behavior", "link_abm", "simulate_uptake"}),
+    "results": frozenset({"inspect"}),
+}
+
+
+def _model_action_is_allowed(specialist: str, action: str) -> bool:
+    """Validate the LLM's schema action against that specialist's catalog."""
+
+    return action in _MODEL_ACTIONS_BY_SPECIALIST.get(specialist, frozenset())
+
+
+def _action_is_explicit(action: str, message: str, scenario: Scenario) -> bool:
+    text = message.casefold()
+    patterns = {
+        "research": r"\b(research|investigate|find evidence|look up|search for|source)\b",
+        "prepare_population": r"\b(get|generate|build|create|make|produce|regenerate|rebuild|rerun|run)\b.{0,50}\b(population|synth(?:etic)?\s*pop|(?:vax|vaccination)\s+plan)\b",
+        "prepare_mobility": r"\b(get|generate|build|create|prepare|rerun|run)\b.{0,50}\b(mobility|trip chains?)\b",
+        "optimize": r"\b(optimi[sz]\w*|run (?:the )?optimizer|placement plan|plan triangle)\b",
+        "import_frontier": r"\b(?:import\s+)?(?:frontier|triangle)\s+[^\s]+\.csv\b",
+        "select_candidate": r"\b(?:select|choose|use|want|like|route|routing)\b.{0,40}\btriangle[\s_-]*\d{1,2}\b|\btriangle[\s_-]*\d{1,2}\b.{0,40}\b(?:select|choose|use|want|like|route|routing)\b",
+        "route": r"\b(route|routing|schedule|road routes?|routing plan)\b",
+        "train_behavior": r"\b(train|fit)\b.{0,40}\b(behavior|abm|uptake)\b",
+        "link_abm": r"\blink\b.{0,20}\babm\b",
+        "simulate_uptake": r"\b(run|start|simulate)\b.{0,50}\b(abm|uptake simulation|site[- ]level uptake)\b|\blink the abm and run\b",
+        "inspect": r"\b(show|status|inspect|list|what (?:is|are)|which|compare|rank)\b",
+    }
+    if action in patterns and re.search(patterns[action], text, re.I):
+        return True
+    if action == "optimize" and _looks_like_planning_answer(message):
+        return True
+    if action == "route" and scenario.selected_candidate_id and re.search(r"\b(?:yes|confirm)\b.{0,50}\bdefault data\b", text):
+        return True
+    return False
+
+
+def _looks_like_planning_answer(message: str) -> bool:
+    text = message.casefold()
+    has_fleet = bool(re.search(r"\b\d{1,2}\s*(?:(?:-|–|to|through)\s*\d{1,2}|(?:mobile\s+)?(?:locations?|vans?))\b", text))
+    has_sites = bool(re.search(r"\b(all eligible|all locations|flexible sites?|depots?)\b", text))
+    has_emphasis = bool(re.search(r"\b(mua(?:[-/ ]?p)?|underserved|desert|coverage|resources?|smallest fleet)\b", text))
+    return has_fleet and has_sites and has_emphasis
+
+
+def _fallback_tasks(message: str, scenario: Scenario) -> list[SpecialistTask]:
+    tasks: list[SpecialistTask] = []
+    by_specialist = {
+        "research": ["research"],
+        "data": ["prepare_population", "prepare_mobility"],
+        "optimize": ["optimize", "import_frontier"],
+        "route": ["select_candidate", "route"],
+        "abm": ["train_behavior", "link_abm", "simulate_uptake"],
+        "results": ["inspect"],
+    }
+    for specialist, actions in by_specialist.items():
+        explicit = [action for action in actions if _action_is_explicit(action, message, scenario)]
+        if explicit or _specialist_is_explicit(specialist, message):
+            tasks.append(SpecialistTask(specialist=specialist, intent=message, actions=explicit))
+
+    # A first, clearly stated study location plus vaccination-plan intent is
+    # the documented convenience authorization for the default population flow.
+    facts = _fallback_intake(message)
+    if facts.city and facts.state and re.search(r"\b(?:vax|vaccination)\s+plan\b|\b(?:synthetic\s+)?population\b", message, re.I):
+        data = next((task for task in tasks if task.specialist == "data"), None)
+        if data is None:
+            tasks.append(SpecialistTask(specialist="data", intent=message, actions=["prepare_population"]))
+        elif "prepare_population" not in data.actions:
+            data.actions.append("prepare_population")
+    return tasks
+
+
+def _authorized_actions(intent: TurnIntent, message: str, scenario: Scenario) -> set[str]:
+    if intent.model_parsed:
+        # Schema-constrained LLM intent chooses the action.  The specialist
+        # must still be relevant to the user's words, and the registry will
+        # independently enforce its catalog and all runtime prerequisites.
+        actions = {
+            action for task in intent.tasks for action in task.actions
+            if _specialist_is_explicit(task.specialist, message)
+            and _model_action_is_allowed(task.specialist, action)
+        }
+    else:
+        actions = {
+            action for task in intent.tasks for action in task.actions
+            if _action_is_explicit(action, message, scenario)
+        }
+        actions.update(action for task in _fallback_tasks(message, scenario) for action in task.actions)
+    if intent.routing_requested and _action_is_explicit("route", message, scenario):
+        actions.add("route")
+    if intent.route_candidate_id and _action_is_explicit("select_candidate", message, scenario):
+        actions.add("select_candidate")
+    return actions
+
+
+def _population_path(scenario: Scenario) -> str | None:
+    return next((
+        artifact.paths.get("csv") for artifact in reversed(list(scenario.artifacts.values()))
+        if artifact.kind == "synthetic_population" and artifact.paths.get("csv")
+        and Path(artifact.paths["csv"]).is_file()
+    ), None)
+
+
+def _triangle_request_for(message: str, scenario: Scenario) -> TriangleRequest | None:
+    if not re.search(r"\b(optimi[sz]\w*|run (?:the )?optimizer|placement plan|plan triangle)\b", message, re.I):
+        return None
+    population = _population_path(scenario)
+    if not population or not scenario.request.city or not scenario.request.state:
+        return None
+    mobility = next((artifact for artifact in reversed(list(scenario.artifacts.values()))
+                     if artifact.kind == "weekly_mobility" and artifact.paths.get("legs") and artifact.paths.get("poi_csv")), None)
+    output_dir = Path(population).parent / "deployment" / "split_triangle"
+    return TriangleRequest(
+        county=scenario.request.city, state=scenario.request.state,
+        trip_legs_csv=mobility.paths["legs"] if mobility else "",
+        poi_csv=mobility.paths["poi_csv"] if mobility else "",
+        population_csv=population,
+        output_dir=str(Path(mobility.paths["legs"]).parent / "split_triangle") if mobility else str(output_dir),
+    )
+
+
+def _planning_request_for(message: str, scenario: Scenario) -> TriangleRequest | None:
+    population = _population_path(scenario)
+    if not population or not scenario.request.city or not scenario.request.state:
+        return None
+    text = message.casefold()
+    range_match = re.search(r"\b(?:compare\s*)?(\d{1,2})\s*(?:-|–|to|through)\s*(\d{1,2})\b", text)
+    single_match = re.search(r"\b(\d{1,2})\s*(?:mobile\s+)?(?:locations?|vans?)\b", text)
+    if range_match:
+        k_min, k_max = map(int, range_match.groups())
+    elif single_match:
+        k_min = k_max = int(single_match.group(1))
+    else:
+        return None
+    if k_min < 1 or k_max < k_min:
+        return None
+    fixed = bool(re.search(r"\b(?:keep|fixed|default)\b.{0,40}\bdepots?\b|\bdepots?\b.{0,40}\b(?:fixed|default)\b", text))
+    flexible = bool(re.search(r"\ball eligible|all locations|flexible sites?\b", text))
+    if not (fixed or flexible):
+        return None
+    if re.search(r"\b(?:mua(?:[-/ ]?p)?|underserved|desert)\b", text):
+        emphasis, profile = "mua", "triangle_07"
+    elif re.search(r"\b(?:fewer resources|resources?|smallest fleet)\b", text):
+        emphasis, profile = "resources", "triangle_10"
+    elif re.search(r"\b(?:broad coverage|coverage)\b", text):
+        emphasis, profile = "coverage", "triangle_01"
+    else:
+        return None
+    policy = "fixed_default_depots" if fixed else "all_eligible"
+    scenario.update_request(
+        minimum_mobile_units=k_min, mobile_units=k_max, site_flexibility=policy, planning_emphasis=emphasis,
+    )
+    return TriangleRequest(
+        county=scenario.request.city, state=scenario.request.state, trip_legs_csv="", poi_csv="",
+        population_csv=population, output_dir=str(Path(population).parent / "deployment" / "split_triangle"),
+        k_min=k_min, k_max=k_max, recommended_profile_id=profile, depot_policy=policy,
+    )
+
+
+def _routing_candidate(message: str, scenario: Scenario) -> str | None:
+    match = re.search(r"\btriangle[\s_-]*(\d{1,2})\b", message, re.I)
+    if match:
+        candidate = f"triangle_{int(match.group(1)):02d}"
+        if candidate in scenario.candidates and _action_is_explicit("select_candidate", message, scenario):
+            return candidate
+    if scenario.selected_candidate_id and re.search(r"\b(?:yes|confirm)\b.{0,50}\bdefault data\b", message, re.I):
+        return scenario.selected_candidate_id
+    return scenario.selected_candidate_id
+
+
+def _route_van_count(message: str, task: SpecialistTask | None = None) -> int | None:
+    match = re.search(r"\b(\d{1,2})\s*(?:mobile\s+)?vans?\b", message, re.I)
+    if match:
+        return int(match.group(1))
+    words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+             "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+    match = re.search(r"\b(" + "|".join(words) + r")\s+(?:mobile\s+)?vans?\b", message, re.I)
+    return words[match.group(1).casefold()] if match else None
+
+
+def _find_behavior_model(scenario: Scenario) -> Path | None:
+    for artifact in reversed(list(scenario.artifacts.values())):
+        if artifact.kind == "vaccination_behavior_model" and artifact.paths.get("model"):
+            path = Path(artifact.paths["model"])
+            if path.is_file():
+                return path
+    population = _population_path(scenario)
+    if population:
+        county = (scenario.request.city or "").replace(" ", "_").casefold()
+        state = (scenario.request.state or "").casefold()
+        candidates = list(Path("training/artifacts").glob(f"*{county}*{state}*/vaccination_behavior_model.json"))
+        if candidates:
+            return candidates[-1]
+    return None
+
+
 _STATE_NAMES = {
     "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA", "colorado": "CO",
     "connecticut": "CT", "delaware": "DE", "florida": "FL", "georgia": "GA", "hawaii": "HI", "idaho": "ID",
@@ -560,7 +989,11 @@ def _fallback_intake(message: str) -> IntakeFacts:
     # following a preposition.  The former expression only accepted "in/on/
     # for Hinds County ...", letting the conversational layer acknowledge a
     # place which was never written into the scenario state.
-    county_pairs = list(re.finditer(r"(?=\b([A-Za-z]+(?:\s+[A-Za-z]+){0,2}\s+County)\s*,?\s+([A-Za-z]{2,})\b)", text, re.I))
+    county_pairs = list(re.finditer(
+        r"(?=\b([A-Za-z]+(?:\s+[A-Za-z]+){0,2}\s+County)\s*,?\s+(?:(?:in|on|for)\s+)?((?!(?:in|on|for)\b)[A-Za-z]{2,})\b)",
+        text,
+        re.I,
+    ))
     # The pattern can begin before the county name (for example, at
     # "synth pop on Hinds County"). Prefer the shortest complete county
     # phrase ending before the stated state token.

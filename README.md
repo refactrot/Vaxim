@@ -53,8 +53,12 @@ vaxim> /simulate-uptake uptake-request.json
 vaxim> Which selected sites have the highest simulated uptake under the current capacities?
 ```
 
-The natural-language messages are routed by the master. Long-running actions
-are always explicit managed jobs. Supply their typed JSON request file with
+Natural-language messages are dispatched once by the user-facing master to
+permission-scoped intake/validation, research, data, optimization, routing,
+ABM, or results/context specialists. The specialists use one scenario-aware
+tool registry, so natural-language requests and slash commands share the same
+prerequisite, authorization, active-job, candidate-selection, and persistence
+rules. Long-running actions are always explicit managed jobs. Supply their typed JSON request file with
 `/population`, `/mobility`, `/triangle`, `/route`, `/train-behavior`, or
 `/simulate-uptake`, then inspect the job using `/jobs` or `/job <id>`. Scenario JSON and compact artifact
 metadata are saved in `.vaxim/scenarios/`; raw populations, maps, and other
@@ -85,9 +89,11 @@ Use the saved model only for synthetic site-capacity and access scenarios; it
 is not observed uptake or a real-world forecast.
 
 The terminal's placement tools operate on auditable inputs and never silently
-choose a hospital, open a facility, or select a trade-off profile. Existing
-`vaxim.deployment.pipeline` and its older tool-calling workflow remain available
-for compatibility, but new interactive work should use the master terminal.
+choose a hospital, open a facility, or select a trade-off profile. `MasterAgent`,
+`MasterTerminal`, `Scenario`, `ScenarioStore`, `MasterOperations`, and the typed
+operation request models are the supported deployment API. Historical
+`.vaxim/runs` records from the retired tool-calling workflow are intentionally
+not migrated or resumed.
 
 ## Operational vehicle routing
 
@@ -198,10 +204,11 @@ The optional final parameters are profile (`resource`, `balanced`, or
 `equity_coverage`), mobile units, coverage target, protected groups, budget, and
 equity floor, in that order.
 
-The interactive interface is `vaxim/deployment/pipeline.py`; its tools are
-defined in `vaxim/deployment/tools.py`, the service contracts are in
-`vaxim/deployment/services.py`, and its durable state is in
-`vaxim/deployment/workflow_models.py`.
+The interactive interface is `vaxim/deployment/terminal.py`. Specialist
+contracts and dispatch are in `vaxim/deployment/agents.py`, the guarded shared
+runtime is in `vaxim/deployment/runtime.py`, deterministic slash-command
+translation is in `vaxim/deployment/commands.py`, and durable state lives only
+in `vaxim/deployment/scenario.py`.
 
 `DatasetDownloader` fetches and caches the raw public inputs discussed for the
 Vaxim population-generation pipeline. It uses only Python's standard library.

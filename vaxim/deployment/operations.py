@@ -47,6 +47,19 @@ class TriangleRequest(BaseModel):
     depot_policy: str = "all_eligible"
 
 
+def _scenario_triangle_output_dir(scenario: Scenario, request: TriangleRequest) -> Path:
+    """Keep each scenario's frontier immutable to later county runs.
+
+    The request's output directory is the shared deployment root used by the
+    command and natural-language entry points.  Putting the frontier beneath
+    the scenario ID prevents a later optimization from replacing the HTML,
+    CSV, or per-profile demand files recorded by an earlier scenario.
+    """
+
+    root = Path(request.output_dir)
+    return root if root.name == scenario.scenario_id else root / scenario.scenario_id
+
+
 class PopulationRequest(BaseModel):
     city: str | None = None
     state: str | None = None
@@ -174,7 +187,7 @@ class MasterOperations:
             raise ValueError("k_max must be at least k_min")
 
         def work() -> tuple[list[str], str]:
-            output_dir = Path(request.output_dir)
+            output_dir = _scenario_triangle_output_dir(scenario, request)
             frontier = optimize_split_fleet_triangle(
                 county=request.county, state=request.state, trip_legs_csv=request.trip_legs_csv,
                 poi_csv=request.poi_csv, population_csv=request.population_csv, output_dir=output_dir,
@@ -215,7 +228,8 @@ class MasterOperations:
             progress(f"Preparing weekly mobility inputs for a representative {population_limit:,}-agent sample")
             inputs = DatasetDownloader(data_dir=root).download_weekly_mobility_inputs(county=request.county, state=request.state)
             cbsa = resolve_cbsa(request.county, request.state, cache_dir=root)
-            weekly_dir = Path(request.output_dir).parent / "weekly_mobility_10000"
+            output_dir = _scenario_triangle_output_dir(scenario, request)
+            weekly_dir = output_dir.parent / "weekly_mobility_10000"
             progress("Generating seven-day trip chains")
             paths = assign_weekly_trip_chains(
                 request.population_csv, inputs["mobility_pois"], inputs["nhts_persons"], inputs["nhts_trips"],
@@ -229,8 +243,8 @@ class MasterOperations:
             progress("Running the ten-profile placement triangle")
             frontier = optimize_split_fleet_triangle(
                 county=request.county, state=request.state, trip_legs_csv=paths["legs"], poi_csv=inputs["mobility_pois"],
-                population_csv=request.population_csv, output_dir=request.output_dir,
-                output_csv=Path(request.output_dir) / "split_triangle.csv", k_min=request.k_min, k_max=request.k_max,
+                population_csv=request.population_csv, output_dir=output_dir,
+                output_csv=output_dir / "split_triangle.csv", k_min=request.k_min, k_max=request.k_max,
                 routine_coverage_target=request.routine_coverage_target, mua_coverage_target=request.mua_coverage_target,
                 data_dir=request.data_dir, time_limit_seconds=request.time_limit_seconds,
             )
@@ -239,7 +253,7 @@ class MasterOperations:
             healthcare = root / "web" / "osm" / f"{county_key}_healthcare_locations.csv"
             mua = root / "web" / "hrsa" / f"{county_key}_mua.geojson"
             boundary = root / "web" / "osm" / f"{county_key}_boundary.json"
-            map_path = Path(request.output_dir) / "split_triangle_triangle_map.html"
+            map_path = output_dir / "split_triangle_triangle_map.html"
             if healthcare.is_file():
                 generate_epsilon_triangle_map(frontier, healthcare, mua_geojson=mua if mua.is_file() else None,
                                              county_boundary_json=boundary if boundary.is_file() else None, output_path=map_path)
@@ -247,7 +261,7 @@ class MasterOperations:
                 self._open_visualization(map_path)
             candidates = import_frontier_csv(scenario, frontier, source="triangle", map_path=map_path if map_path.is_file() else None)
             for candidate in candidates:
-                demand = Path(request.output_dir) / candidate.id / "site_demand_estimates.csv"
+                demand = output_dir / candidate.id / "site_demand_estimates.csv"
                 if demand.is_file():
                     artifact = scenario.add_artifact(Artifact(kind="site_demand", producer="OptimizationAgent", paths={"csv": str(demand.resolve())}, input_artifact_ids=[candidate.artifact_id] if candidate.artifact_id else []))
                     candidate.demand_artifact_id = artifact.id
