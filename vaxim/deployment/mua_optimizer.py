@@ -400,6 +400,10 @@ def optimize_mua_frontier(*, county: str, state: str, population_csv: str | Path
     geometries, _mua_cache_key, _geometries_cached = _load_mua_geometries(mua)
     parking_csv = downloader.download_osm_parking_locations(county=county, state=state)
     parking, parking_source_count, parking_cached = _load_eligible_mua_parking(mua, parking_csv)
+    if not parking:
+        raise OptimizationError(
+            "No parking candidates fall within the downloaded MUA/P polygons"
+        )
     healthcare = tuple(load_healthcare_locations(downloader.download_osm_healthcare_locations(county=county, state=state)).values())
     parking_before_healthcare = len(parking)
     parking = tuple(exclude_parking_near_healthcare(

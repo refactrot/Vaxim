@@ -57,6 +57,15 @@ class DatasetDownloader:
         "https://gisportal.hrsa.gov/server/rest/services/Shortage/"
         "MedicallyUnderservedAreas_FS/MapServer/0/query"
     )
+    # Public ArcGIS Online snapshot used only when HRSA's live ArcGIS query
+    # operation returns an error.  The hosted layer uses abbreviated field
+    # names, which are normalized before its GeoJSON enters Vaxim's cache.
+    HRSA_MUA_FALLBACK_URL = (
+        "https://services6.arcgis.com/VUy2G8qE1g0VRkcr/arcgis/rest/services/"
+        "MUA_SHP/FeatureServer/0/query"
+    )
+    HRSA_MUA_FALLBACK_SNAPSHOT_DATE = "2025-12-02"
+    HRSA_MUA_CACHE_VERSION = "arcgis-fallback-v1"
     # Daily HRSA Health Center Service Delivery and Look-Alike Sites export.
     # It is a national file, so it is downloaded once and then filtered locally
     # for each county that Vaxim processes.
@@ -1050,7 +1059,7 @@ class DatasetDownloader:
         state = self._normalize_state(state)
         safe_name = self._safe_name(f"{county}_{state}")
         destination = self.web_data_dir / "hrsa" / f"{safe_name}_mua.geojson"
-        if self._is_cached(destination, overwrite):
+        if self._hrsa_mua_cache_is_valid(destination, overwrite):
             return destination
 
         boundary_results = self._query_nominatim(
@@ -1072,41 +1081,63 @@ class DatasetDownloader:
         if esri_geometry is None:
             raise DownloadError(f"Nominatim returned no usable county polygon for {county}, {state}")
 
-        features: list[object] = []
-        offset = 0
-        while True:
-            query = {
+        geometry_query = {
+            "geometry": json.dumps(esri_geometry, separators=(",", ":")),
+            "geometryType": "esriGeometryPolygon",
+            "inSR": "4326",
+            "spatialRel": "esriSpatialRelIntersects",
+            "returnGeometry": "true",
+            "outSR": "4326",
+            "f": "geojson",
+        }
+        source = "HRSA MUA/P perimeter polygons"
+        source_url = self.HRSA_MUA_PERIMETER_URL
+        source_is_fallback = False
+        source_snapshot_date: str | None = None
+        try:
+            primary_query = {
+                **geometry_query,
                 "where": (
                     f"STATE_FIPS_CODE='{self.STATE_FIPS[state]}' "
                     "AND STATUS_DESCRIPTION='Designated'"
                 ),
-                "geometry": json.dumps(esri_geometry, separators=(",", ":")),
-                "geometryType": "esriGeometryPolygon",
-                "inSR": "4326",
-                "spatialRel": "esriSpatialRelIntersects",
                 "outFields": (
                     "SOURCE_ID,SERVICE_AREA_NAME,DESIGNATION_TYPE_DESCRIPTION,"
                     "STATUS_DESCRIPTION,DESIGNATION_DT,UPDATE_DT"
                 ),
-                "returnGeometry": "true",
-                "outSR": "4326",
-                "resultOffset": str(offset),
-                "resultRecordCount": "1000",
-                "f": "geojson",
             }
-            page = self._request_json(self.HRSA_MUA_PERIMETER_URL, form=query)
-            page_features = page.get("features", []) if isinstance(page, dict) else []
-            if not isinstance(page_features, list):
-                raise DownloadError("HRSA returned malformed MUA/P GeoJSON")
-            features.extend(page_features)
-            if len(page_features) < 1000:
-                break
-            offset += len(page_features)
+            response = self._request_json(self.HRSA_MUA_PERIMETER_URL, form=primary_query)
+            features = self._arcgis_geojson_features(response, source="HRSA")
+        except DownloadError as exc:
+            print(f"HRSA MUA/P query failed ({exc}); using the ArcGIS snapshot fallback.")
+            fallback_query = {
+                **geometry_query,
+                "where": (
+                    f"PriStFips='{self.STATE_FIPS[state]}' "
+                    "AND MuaStatD='Designated'"
+                ),
+                "outFields": (
+                    "MuaSrcID,MuaSvcArNM,MuaDgnTypD,MuaStatD,MuaDgnDT,MuaUpdDt"
+                ),
+            }
+            response = self._request_json(self.HRSA_MUA_FALLBACK_URL, form=fallback_query)
+            fallback_features = self._arcgis_geojson_features(
+                response, source="ArcGIS MUA/P snapshot fallback"
+            )
+            features = [self._normalize_mua_fallback_feature(feature) for feature in fallback_features]
+            source = "ArcGIS Online mirror of HRSA MUA/P snapshot"
+            source_url = self.HRSA_MUA_FALLBACK_URL
+            source_is_fallback = True
+            source_snapshot_date = self.HRSA_MUA_FALLBACK_SNAPSHOT_DATE
 
         payload = {
             "type": "FeatureCollection",
-            "source": "HRSA MUA/P perimeter polygons",
-            "source_url": self.HRSA_MUA_PERIMETER_URL,
+            "source": source,
+            "source_url": source_url,
+            "source_is_fallback": source_is_fallback,
+            "source_snapshot_date": source_snapshot_date,
+            "cache_version": self.HRSA_MUA_CACHE_VERSION,
+            "query_succeeded": True,
             "county": county,
             "state": state,
             "features": features,
@@ -1120,6 +1151,60 @@ class DatasetDownloader:
             partial.unlink(missing_ok=True)
             raise
         return destination
+
+    def _hrsa_mua_cache_is_valid(self, destination: Path, overwrite: bool) -> bool:
+        """Accept old populated caches and only explicitly confirmed empty caches."""
+
+        if not self._is_cached(destination, overwrite):
+            return False
+        try:
+            payload = json.loads(destination.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(payload, dict) or payload.get("type") != "FeatureCollection":
+            return False
+        features = payload.get("features")
+        if not isinstance(features, list):
+            return False
+        # Previous code converted ArcGIS {"error": ...} responses into empty
+        # FeatureCollections.  Do not trust an old empty cache unless a newer
+        # downloader explicitly recorded that the query succeeded.
+        return bool(features) or payload.get("query_succeeded") is True
+
+    @staticmethod
+    def _arcgis_geojson_features(payload: object, *, source: str) -> list[object]:
+        """Validate an ArcGIS GeoJSON response without hiding service errors."""
+
+        if not isinstance(payload, dict):
+            raise DownloadError(f"{source} returned a non-object MUA/P response")
+        error = payload.get("error")
+        if isinstance(error, dict):
+            code = error.get("code", "unknown")
+            message = error.get("message", "unknown ArcGIS error")
+            raise DownloadError(f"{source} ArcGIS error {code}: {message}")
+        features = payload.get("features")
+        if payload.get("type") != "FeatureCollection" or not isinstance(features, list):
+            raise DownloadError(f"{source} returned malformed MUA/P GeoJSON")
+        return features
+
+    @staticmethod
+    def _normalize_mua_fallback_feature(feature: object) -> object:
+        """Translate the snapshot mirror's abbreviated fields to HRSA names."""
+
+        if not isinstance(feature, dict):
+            raise DownloadError("ArcGIS MUA/P snapshot returned a malformed feature")
+        properties = feature.get("properties")
+        if not isinstance(properties, dict):
+            raise DownloadError("ArcGIS MUA/P snapshot feature has no properties")
+        normalized = {
+            "SOURCE_ID": properties.get("MuaSrcID"),
+            "SERVICE_AREA_NAME": properties.get("MuaSvcArNM"),
+            "DESIGNATION_TYPE_DESCRIPTION": properties.get("MuaDgnTypD"),
+            "STATUS_DESCRIPTION": properties.get("MuaStatD"),
+            "DESIGNATION_DT": properties.get("MuaDgnDT"),
+            "UPDATE_DT": properties.get("MuaUpdDt"),
+        }
+        return {**feature, "properties": normalized}
 
     @staticmethod
     def _csv_has_column(path: Path, column: str) -> bool:

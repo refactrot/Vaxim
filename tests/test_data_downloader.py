@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import csv
+import json
 import tempfile
 import unittest
 from pathlib import Path
 import sys
+from typing import Mapping
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
@@ -176,3 +178,106 @@ class RoadEdgeDownloadTests(unittest.TestCase):
         self.assertEqual(len(rows), 3)
         self.assertEqual({(row["from_node_id"], row["to_node_id"]) for row in rows}, {("1", "2"), ("2", "1"), ("2", "3")})
         self.assertTrue(all(float(row["length_meters"]) > 0 for row in rows))
+
+
+class HrsaMuaDownloadTests(unittest.TestCase):
+    BOUNDARY = {
+        "type": "Polygon",
+        "coordinates": [[
+            [-90.7, 32.0], [-90.0, 32.0], [-90.0, 32.6],
+            [-90.7, 32.6], [-90.7, 32.0],
+        ]],
+    }
+
+    def test_arcgis_error_uses_snapshot_fallback_and_normalizes_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            downloader = DatasetDownloader(temporary)
+            downloader._query_nominatim = lambda *_args, **_kwargs: [  # type: ignore[method-assign]
+                {"geojson": self.BOUNDARY}
+            ]
+            calls: list[tuple[str, Mapping[str, str]]] = []
+
+            def request(url: str, *, form: Mapping[str, str], **_kwargs):
+                calls.append((url, form))
+                if url == downloader.HRSA_MUA_PERIMETER_URL:
+                    return {"error": {"code": 400, "message": "Unable to complete operation."}}
+                return {
+                    "type": "FeatureCollection",
+                    "features": [{
+                        "type": "Feature",
+                        "geometry": self.BOUNDARY,
+                        "properties": {
+                            "MuaSrcID": "01831",
+                            "MuaSvcArNM": "Hinds Service Area",
+                            "MuaDgnTypD": "Medically Underserved Area",
+                            "MuaStatD": "Designated",
+                            "MuaDgnDT": 123,
+                            "MuaUpdDt": 456,
+                        },
+                    }],
+                }
+
+            downloader._request_json = request  # type: ignore[method-assign]
+            path = downloader.download_hrsa_mua_polygons(
+                county="Hinds County", state="MS"
+            )
+            payload = json.loads(path.read_text(encoding="utf-8"))
+
+        self.assertEqual([url for url, _form in calls], [
+            DatasetDownloader.HRSA_MUA_PERIMETER_URL,
+            DatasetDownloader.HRSA_MUA_FALLBACK_URL,
+        ])
+        self.assertEqual(calls[1][1]["where"], "PriStFips='28' AND MuaStatD='Designated'")
+        self.assertTrue(payload["source_is_fallback"])
+        self.assertEqual(payload["source_snapshot_date"], "2025-12-02")
+        self.assertTrue(payload["query_succeeded"])
+        self.assertEqual(payload["features"][0]["properties"], {
+            "SOURCE_ID": "01831",
+            "SERVICE_AREA_NAME": "Hinds Service Area",
+            "DESIGNATION_TYPE_DESCRIPTION": "Medically Underserved Area",
+            "STATUS_DESCRIPTION": "Designated",
+            "DESIGNATION_DT": 123,
+            "UPDATE_DT": 456,
+        })
+
+    def test_old_empty_cache_is_refreshed_but_confirmed_empty_cache_is_reused(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            downloader = DatasetDownloader(temporary)
+            destination = Path(temporary) / "web" / "hrsa" / "Hinds_County_MS_mua.geojson"
+            destination.parent.mkdir(parents=True)
+            destination.write_text(
+                json.dumps({"type": "FeatureCollection", "features": []}),
+                encoding="utf-8",
+            )
+            downloader._query_nominatim = lambda *_args, **_kwargs: [  # type: ignore[method-assign]
+                {"geojson": self.BOUNDARY}
+            ]
+            requests = 0
+
+            def request(_url: str, **_kwargs):
+                nonlocal requests
+                requests += 1
+                return {"type": "FeatureCollection", "features": []}
+
+            downloader._request_json = request  # type: ignore[method-assign]
+            downloader.download_hrsa_mua_polygons(county="Hinds County", state="MS")
+            downloader._request_json = lambda *_args, **_kwargs: self.fail("should reuse cache")  # type: ignore[method-assign]
+            downloader.download_hrsa_mua_polygons(county="Hinds County", state="MS")
+            payload = json.loads(destination.read_text(encoding="utf-8"))
+
+        self.assertEqual(requests, 1)
+        self.assertTrue(payload["query_succeeded"])
+
+    def test_arcgis_errors_from_both_sources_are_not_cached(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            downloader = DatasetDownloader(temporary)
+            downloader._query_nominatim = lambda *_args, **_kwargs: [  # type: ignore[method-assign]
+                {"geojson": self.BOUNDARY}
+            ]
+            downloader._request_json = lambda *_args, **_kwargs: {  # type: ignore[method-assign]
+                "error": {"code": 500, "message": "Error performing query operation"}
+            }
+            with self.assertRaisesRegex(DownloadError, "snapshot fallback ArcGIS error 500"):
+                downloader.download_hrsa_mua_polygons(county="Hinds County", state="MS")
+            destination = Path(temporary) / "web" / "hrsa" / "Hinds_County_MS_mua.geojson"
+            self.assertFalse(destination.exists())
