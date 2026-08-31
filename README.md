@@ -3,13 +3,45 @@
 ## Unified map and chat interface
 
 Vaxim's local browser interface keeps the generated maps and the master-agent
-conversation in one workspace. Install the requirements, then launch it from
-the repository root:
+conversation in one workspace. It includes the road-path builder, WebGL
+renderer, and pinned browser assets needed for ABM animations; no separate
+ASSIP-26 checkout is required.
+
+### Fresh laptop setup
+
+Install 64-bit Python 3.12 and Git, clone this repository, and run the commands
+for your operating system from the repository root.
+
+Windows:
 
 ```console
+py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
+copy .env.example .env
 .venv\Scripts\python.exe run_vaxim_ui.py
 ```
+
+macOS or Linux:
+
+```console
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+cp .env.example .env
+.venv/bin/python run_vaxim_ui.py
+```
+
+Before launching, replace the placeholder values in `.env`. `GROQ_API_KEY` is
+the normal chat-model key. `GEMINI_API_KEY` provides chat fallback and powers
+opt-in grounded outbreak research. A `CENSUS_API_KEY` is required to download
+and generate fresh county populations. The WHO ICD credentials are required
+only for live ICD-11 disease validation. Tavily, Brave, and Serper keys are
+optional search alternatives; when none is configured, Vaxim uses the `ddgs`
+package installed by `requirements.txt`.
+
+The repository plus the completed `.env` file are the only local project files
+needed. Internet access is still required for model calls, public-data
+downloads, OpenStreetMap tiles, and other live services. Generated data,
+scenario state, and outputs are created locally as Vaxim runs.
 
 The launcher binds only to `127.0.0.1:8765` and opens the default browser. The
 right-hand chat accepts the same natural-language requests and slash commands

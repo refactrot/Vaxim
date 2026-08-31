@@ -8,14 +8,9 @@ from __future__ import annotations
 
 import argparse
 import csv
-import importlib.util
 import json
 import math
-import os
 import re
-import sys
-import types
-from contextlib import contextmanager
 from collections import defaultdict
 from pathlib import Path
 
@@ -52,48 +47,10 @@ def _number(value: object) -> float | None:
 
 
 def _assip_script_modules():
-    """Load the unmodified ASSIP-26 path builder and WebGL renderer."""
-    root = Path(os.environ.get("ASSIP_26_ROOT", Path(__file__).resolve().parents[3] / "ASSIP-26"))
-    scripts = root / "scripts"
-    if not (scripts / "render_tick_webgl.py").is_file():
-        raise FileNotFoundError("ASSIP-26 renderer was not found; set ASSIP_26_ROOT to its repository path")
-    if str(scripts) not in sys.path:
-        sys.path.insert(0, str(scripts))
-    # The exact renderer uses alive-progress only for terminal cosmetics. Keep
-    # it runnable in an existing Vaxim environment before dependencies refresh.
-    if "alive_progress" not in sys.modules:
-        try:
-            import alive_progress  # noqa: F401
-        except ModuleNotFoundError:
-            fallback = types.ModuleType("alive_progress")
-            @contextmanager
-            def alive_bar(_total, *args, **kwargs):
-                yield lambda: None
-            fallback.alive_bar = alive_bar
-            sys.modules["alive_progress"] = fallback
-    def load(name: str):
-        spec = importlib.util.spec_from_file_location(name, scripts / f"{name}.py")
-        module = importlib.util.module_from_spec(spec)
-        assert spec and spec.loader
-        # ASSIP asks csv for ``sys.maxsize`` at import time.  On Windows that
-        # value exceeds the C-long accepted by csv.field_size_limit, so retain
-        # ASSIP's behaviour with the platform's largest accepted value.
-        original_field_size_limit = csv.field_size_limit
+    """Load Vaxim's bundled ASSIP-26 path builder and WebGL renderer."""
+    from ._vendor.assip26 import generate_agent_paths_fast, render_tick_webgl
 
-        def windows_safe_field_size_limit(limit=None):
-            try:
-                return original_field_size_limit(limit)
-            except OverflowError:
-                return original_field_size_limit(2**31 - 1)
-
-        sys.modules[name] = module
-        csv.field_size_limit = windows_safe_field_size_limit
-        try:
-            spec.loader.exec_module(module)
-        finally:
-            csv.field_size_limit = original_field_size_limit
-        return module
-    return load("generate_agent_paths_fast"), load("render_tick_webgl")
+    return generate_agent_paths_fast, render_tick_webgl
 
 
 def _assip_network_files(road_edges_path: Path, output: Path) -> tuple[Path, Path]:
@@ -621,7 +578,7 @@ def _add_vaccination_color_mode(output: Path, population_path: Path | None = Non
 
 
 def generate_webgl_visualization(ticks_path: str | Path, road_edges_path: str | Path, output_html: str | Path, *, population_path: str | Path | None = None, seird_path: str | Path | None = None, tick_minutes: int = 5, max_agents: int | None = 1_000, seed: int = 42, vaccination_outlets=None, mua_geojson: str | Path | None = None, county_boundary_json: str | Path | None = None) -> dict[str, Path]:
-    """Use ASSIP-26's unmodified path router and WebGL renderer."""
+    """Use Vaxim's bundled ASSIP-26 path router and WebGL renderer."""
     output = Path(output_html); output.parent.mkdir(parents=True, exist_ok=True)
     path_builder, renderer = _assip_script_modules()
     if not report_status("Normalizing road edges"):
@@ -642,7 +599,7 @@ def generate_webgl_visualization(ticks_path: str | Path, road_edges_path: str | 
         print("Routing observed mobility changes on the road network...", flush=True)
     path_builder.generate_temporal_paths(ticks, nodes, edges_path, paths_path, 8, max_agents, 16)
     if not report_status("Writing temporal paths"):
-        print("Rendering the original ASSIP-26 WebGL viewer...", flush=True)
+        print("Rendering the bundled WebGL viewer...", flush=True)
     renderer.make_html(paths_path, output, "agent_id", "path", "disease_states", 45.0, max_agents, 30.0, 1, 200, series, None)
     _apply_vaxim_widget_theme(output)
     _add_vaccination_markers(output, vaccination_outlets or ())
