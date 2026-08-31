@@ -17,14 +17,16 @@ candidate_radius_km: 15.0
 candidate_counts: {restaurants: 10, recreation: 10, errands: 20}
 zipf_exponent: 1.0
 need_threshold: 1.0
-need_rates_per_hour: {restaurants: 0.01, recreation: 0.014, errands: 0.033}
+# Baseline Vaxim-owned national-NHTS profile. The runner automatically replaces
+# these with its cached 2017 NHTS-CBSA profile unless explicitly skipped.
+need_rates_per_hour: {restaurants: 0.012, recreation: 0.018, errands: 0.040}
 dwell_minutes: {restaurants: 60, recreation: 90, errands: 45}
-stay_home_probability: 0.04
-flexible_activity_day_probability: 0.76
-work_attendance_probability: 0.85
-school_participation_probability: 0.12
-mandatory_return_home_probability: 0.25
-flexible_return_home_probability: 0.25
+stay_home_probability: 0.06
+flexible_activity_day_probability: 0.80
+work_attendance_probability: 0.90
+school_participation_probability: 0.08
+mandatory_return_home_probability: 0.30
+flexible_return_home_probability: 0.30
 retain_excess_need: true
 
 # Co-location disease dynamics. Probabilities are per possible contact per

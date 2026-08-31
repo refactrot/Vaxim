@@ -473,6 +473,25 @@ per-agent trace is genuinely needed. `vaxim.abm.decision_maker` also exposes `sh
 `vaccinate(agent)` placeholders, each returning `0.5`; v1 intentionally does
 not invoke them so they do not alter the calibrated mobility behavior.
 
+Each normal run resolves the population's county to an NHTS CBSA, then loads a
+Vaxim-owned calibration cached at
+`output/calibration/nhts_2017_cbsa_<code>_need_scheduler.json`. The first run
+for a CBSA fits it from 100 agents over seven days; later runs reuse that profile
+without the calibration delay. When the public-use release has no eligible
+records for a resolved CBSA, Vaxim uses NHTS's national `XXXXX` fallback and
+records that decision in the cache report. Refresh a CBSA's fit explicitly with
+`--refresh-nhts-calibration`, or bypass the cache with
+`--skip-nhts-calibration`.
+
+To run a calibration directly after downloading the national NHTS tables:
+
+```console
+python -m vaxim.abm.calibrate_nhts_2017 data/Hinds_County_MS_synthetic_population.csv data/deployment/split_triangle/triangle_08/abm_uptake/derived_mobility_pois.csv
+```
+
+The calibration records every grid trial and fits activity shares,
+origin-destination flows, trip counts, and complete daily chains.
+
 The default profile now uses 60-minute ticks for practical county-scale runs.
 Its infection and reinfection probabilities compound the former 5-minute
 values over an hour, while it uses one bounded contact batch per hour. This is

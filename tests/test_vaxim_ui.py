@@ -298,8 +298,18 @@ def test_frontend_contains_requested_interaction_and_visual_contracts() -> None:
     assert "#a579cc 360deg" in styles
     assert "rgba(134,96,169,.08) 90deg" in styles
     assert "rgba(134,96,169,.08) 270deg" in styles
-    assert "startProgressOrbit" in script
-    assert "Math.atan2" in script
+    assert "@property --progress-angle" in styles
+    assert "animation: border-orbit 2.6s linear infinite" in styles
+    assert "@keyframes border-orbit" in styles
+    assert "25% { --progress-angle: 90deg; }" in styles
+    assert "50% { --progress-angle: 180deg; }" in styles
+    assert "75% { --progress-angle: 270deg; }" in styles
+    assert 'id="message-history"' in page
+    assert "messageHistory.replaceChildren" in script
+    assert "messageHistory.append(messageElement(temporary));" in script
+    assert "conversation.insertBefore(messageElement(temporary), liveWork);" not in script
+    assert "conversation.replaceChildren" not in script
+    assert "/assets/app.js?v=20260831-message-dedupe" in page
     assert "statusLine.textContent = label;" in script
     assert "progressCard.hidden = true;" in script
     assert "waiting-cursor" in page

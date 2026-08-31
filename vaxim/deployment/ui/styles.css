@@ -1,3 +1,9 @@
+@property --progress-angle {
+  syntax: "<angle>";
+  inherits: true;
+  initial-value: 0deg;
+}
+
 :root {
   color-scheme: dark;
   --background: #0d141f;
@@ -102,7 +108,7 @@ button { -webkit-tap-highlight-color: transparent; }
 .work-details ul { margin: 0 0 12px; padding: 0 0 0 17px; }
 .work-details li { margin: 4px 0; }
 
-.live-work { min-height: 58px; margin-top: -8px; padding-top: 8px; }
+.live-work { min-height: 58px; margin-top: -8px; padding-top: 8px; animation: border-orbit 2.6s linear infinite; }
 /* Both ends are the same base color, so restarting this sweep is invisible. */
 .status-line { display: inline-block; margin: 0 0 10px; color: rgba(255,255,255,.88); font-size: 14px; background: linear-gradient(90deg, rgba(255,255,255,.28) 0%, rgba(255,255,255,.28) 42%, rgba(255,255,255,.98) 50%, rgba(255,255,255,.28) 58%, rgba(255,255,255,.28) 100%); background-size: 250% 100%; background-position: 125% 0; -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; animation: status-shimmer 1.7s linear infinite; }
 /* Keep one bright lobe centered on the perimeter position.  Matching the
@@ -131,6 +137,13 @@ button { -webkit-tap-highlight-color: transparent; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 
 @keyframes status-shimmer { from { background-position: 125% 0; } to { background-position: -125% 0; } }
+@keyframes border-orbit {
+  0% { --progress-angle: 0deg; }
+  25% { --progress-angle: 90deg; }
+  50% { --progress-angle: 180deg; }
+  75% { --progress-angle: 270deg; }
+  100% { --progress-angle: 360deg; }
+}
 @keyframes cursor-blink { 0%, 48% { opacity: 1; } 49%, 100% { opacity: .08; } }
 @keyframes line-reveal { to { opacity: 1; clip-path: inset(0 0 0 0); } }
 @keyframes notice-in { from { opacity: 0; transform: translateY(-8px); } }

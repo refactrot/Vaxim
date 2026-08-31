@@ -12,6 +12,7 @@ const sendButton = document.querySelector('#send-button');
 const composerState = document.querySelector('#composer-state');
 const cancelButton = document.querySelector('#cancel-button');
 const notices = document.querySelector('#notices');
+const messageHistory = document.querySelector('#message-history');
 const liveWork = document.querySelector('#live-work');
 const statusLine = document.querySelector('#status-line');
 const progressCard = document.querySelector('#progress-card');
@@ -34,36 +35,6 @@ let stateReconcileTimer = null;
 // tab locally instead of snapping back to the scenario's initial tab on each
 // refresh.
 let selectedVisualizationKey = null;
-let progressOrbitFrame = null;
-let progressOrbitStartedAt = 0;
-
-function stopProgressOrbit() {
-  if (progressOrbitFrame !== null) cancelAnimationFrame(progressOrbitFrame);
-  progressOrbitFrame = null;
-}
-
-function startProgressOrbit() {
-  if (progressOrbitFrame !== null) return;
-  progressOrbitStartedAt = performance.now();
-  const animate = now => {
-    if (progressCard.hidden) return stopProgressOrbit();
-    const {width, height} = progressCard.getBoundingClientRect();
-    const halfTop = width / 2;
-    const perimeter = width * 2 + height * 2;
-    let distance = ((now - progressOrbitStartedAt) % 2600) / 2600 * perimeter;
-    let x = width / 2;
-    let y = 0;
-    if (distance < halfTop) x += distance;
-    else if ((distance -= halfTop) < height) { x = width; y = distance; }
-    else if ((distance -= height) < width) { x = width - distance; y = height; }
-    else if ((distance -= width) < height) { x = 0; y = height - distance; }
-    else { x = distance; }
-    const angle = (Math.atan2(x - width / 2, height / 2 - y) * 180 / Math.PI + 360) % 360;
-    progressCard.style.setProperty('--progress-angle', `${angle}deg`);
-    progressOrbitFrame = requestAnimationFrame(animate);
-  };
-  progressOrbitFrame = requestAnimationFrame(animate);
-}
 
 function reconcileActiveTurn() {
   if (stateReconcileTimer !== null) return;
@@ -187,8 +158,9 @@ function messageElement(message, animate = false) {
 }
 
 function renderMessages(messages, animateId = null) {
-  conversation.replaceChildren(...messages.map(message => messageElement(message, message.id === animateId)));
-  conversation.append(liveWork);
+  // Keep liveWork mounted. Replacing the whole conversation used to detach it
+  // on every state refresh, which could restart the border animation mid-lap.
+  messageHistory.replaceChildren(...messages.map(message => messageElement(message, message.id === animateId)));
   scrollConversationToLatest();
 }
 
@@ -205,7 +177,6 @@ function setBusy(value) {
   liveWork.hidden = !value;
   waitingCursor.hidden = !value;
   if (!value) {
-    stopProgressOrbit();
     statusLine.hidden = true;
     progressCard.hidden = true;
   }
@@ -217,7 +188,6 @@ function showStatus(label) {
   waitingCursor.hidden = true;
   statusLine.hidden = false;
   statusLine.textContent = label;
-  stopProgressOrbit();
   progressCard.hidden = true;
   scrollConversationToLatest();
 }
@@ -227,7 +197,6 @@ function showProgress(label, percent) {
   waitingCursor.hidden = true;
   statusLine.hidden = true;
   progressCard.hidden = false;
-  startProgressOrbit();
   progressLabel.textContent = label;
   progressPercent.textContent = `${percent}%`;
   progressFill.style.width = `${percent}%`;
@@ -416,7 +385,10 @@ async function refreshState({animateLast = false, animateTabs = false} = {}) {
 
 function appendOptimisticUser(text) {
   const temporary = {id: `temporary-${Date.now()}`, role: 'user', text};
-  conversation.insertBefore(messageElement(temporary), liveWork);
+  // State refreshes replace this list with the persisted conversation.  Keep
+  // the temporary bubble in that list so the real saved message replaces it
+  // instead of leaving a second copy next to the live-work panel.
+  messageHistory.append(messageElement(temporary));
   scrollConversationToLatest();
 }
 

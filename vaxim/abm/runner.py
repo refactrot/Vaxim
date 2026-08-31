@@ -18,6 +18,8 @@ from .model import Agent, Building, Leg, NeedScheduler, _haversine_km, _role, as
 from .sampling import representative_agent_ids
 
 DEFAULT_CONFIG = Path(__file__).with_name("config") / "need_mobility.yaml"
+DEFAULT_NHTS_PERSONS = Path("data/web/nhts/2017/National_DC/perpub.csv")
+DEFAULT_NHTS_TRIPS = Path("data/web/nhts/2017/National_DC/trippub.csv")
 
 
 def _progress(label: str, current: int, total: int) -> None:
@@ -39,6 +41,45 @@ def load_config(path: str | Path | None = None) -> dict:
     if not isinstance(config, dict):
         raise ValueError("ABM config must be a YAML mapping")
     return config
+
+
+def _population_geography(path: str | Path) -> tuple[str, str] | None:
+    """Return the county/state embedded in a Vaxim population CSV."""
+    with Path(path).open(newline="", encoding="utf-8") as handle:
+        row = next(csv.DictReader(handle), None)
+    if row and row.get("county", "").strip() and row.get("state", "").strip():
+        return row["county"].strip(), row["state"].strip()
+    return None
+
+
+def _nhts_inputs() -> tuple[Path, Path]:
+    """Return cached national NHTS tables, downloading them once if necessary."""
+    if not (DEFAULT_NHTS_PERSONS.is_file() and DEFAULT_NHTS_TRIPS.is_file()):
+        from vaxim.preprocessing.data_downloader import DatasetDownloader
+        paths = DatasetDownloader("data").download_nhts_2017(county="National", state="DC")
+        return paths["nhts_persons"], paths["nhts_trips"]
+    return DEFAULT_NHTS_PERSONS, DEFAULT_NHTS_TRIPS
+
+
+def _apply_cbsa_calibration(config: dict, population_path: str | Path, poi_path: str | Path, *, refresh: bool = False) -> str:
+    """Load or fit a scheduler profile for this population's NHTS CBSA."""
+    geography = _population_geography(population_path)
+    if geography is None:
+        cbsa = "XXXXX"
+    else:
+        from vaxim.mobility.cbsa import resolve_cbsa
+        cbsa = resolve_cbsa(*geography, cache_dir="data")
+    report_path = Path("output/calibration") / f"nhts_2017_cbsa_{cbsa}_need_scheduler.json"
+    if refresh or not report_path.is_file():
+        from .calibrate_nhts_2017 import calibrate
+        persons, trips = _nhts_inputs()
+        print(f"Calibrating need scheduler to 2017 NHTS CBSA {cbsa}; this is cached for later runs...", flush=True)
+        report = calibrate(population=population_path, pois=poi_path, person_path=persons, trip_path=trips, output=report_path, cbsa=cbsa, population_limit=100, days=7)
+    else:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        print(f"Using cached need-scheduler calibration for 2017 NHTS CBSA {cbsa}.", flush=True)
+    config.update(report["best"]["parameters"])
+    return cbsa
 
 
 def _number(value: object) -> float | None:
@@ -98,7 +139,10 @@ def read_agents(population_path: str | Path, poi_path: str | Path, config: dict,
             buildings[home_id] = home
             role = _role(row.get("role", ""))
             work = _choose_anchor(home, poi_categories.get("workplace", []), int(config["seed"]), agent_id) if role in {"worker", "student_worker"} else None
-            school = _choose_anchor(home, poi_categories.get("schools", []), int(config["seed"]) + 1, agent_id) if role in {"student", "student_worker"} else None
+            # Every resident receives a stable school anchor when one is
+            # available. Students use it unconditionally; the scheduler uses
+            # the calibrated latent participation rate for other residents.
+            school = _choose_anchor(home, poi_categories.get("schools", []), int(config["seed"]) + 1, agent_id)
             age = (row.get("age_group") or "").strip()
             mortality = float(config["mortality_probabilities"].get(age, 0.0))
             agents.append(Agent(agent_id, role, home_id, work, school, _truth(row.get("vaccinated")), mortality_probability=mortality, attributes=dict(row)))
@@ -213,12 +257,14 @@ class _NullWriter:
     def __exit__(self, *_args): return False
 
 
-def run_simulation(population_path: str | Path, poi_path: str | Path, output_dir: str | Path, *, config_path: str | Path | None = None, days: int | None = None, population_limit: int | None = None, agent_ids: set[str] | None = None, trace_agent_count: int | None = 1_000, seed: int | None = None, vaccination_model_path: str | Path | None = None, vaccination_outlets=None) -> dict[str, Path]:
+def run_simulation(population_path: str | Path, poi_path: str | Path, output_dir: str | Path, *, config_path: str | Path | None = None, days: int | None = None, population_limit: int | None = None, agent_ids: set[str] | None = None, trace_agent_count: int | None = 1_000, seed: int | None = None, vaccination_model_path: str | Path | None = None, vaccination_outlets=None, calibrate_nhts: bool = True, refresh_nhts_calibration: bool = False) -> dict[str, Path]:
     """Run the independent need-based ABM and return its output paths."""
     config = load_config(config_path)
     if days is not None: config["simulation_days"] = days
     if seed is not None: config["seed"] = seed
     print("Starting Vaxim need-based ABM...", flush=True)
+    if calibrate_nhts:
+        _apply_cbsa_calibration(config, population_path, poi_path, refresh=refresh_nhts_calibration)
     agents, buildings = read_agents(population_path, poi_path, config, population_limit, agent_ids)
     scheduler, legs = NeedScheduler(buildings, config, int(config["seed"])), []
     total_days = int(config["simulation_days"])
@@ -279,8 +325,10 @@ def main() -> None:
     parser.add_argument("--output", required=True, help="Output directory")
     parser.add_argument("--config", help="Editable YAML scenario configuration")
     parser.add_argument("--days", type=int); parser.add_argument("--population-limit", type=int); parser.add_argument("--trace-agent-count", type=int, default=1_000, help="Representative agents with detailed ticks; use 0 for all agents"); parser.add_argument("--seed", type=int)
+    parser.add_argument("--skip-nhts-calibration", action="store_true", help="Use the supplied config without loading a cached NHTS-CBSA profile")
+    parser.add_argument("--refresh-nhts-calibration", action="store_true", help="Refit this CBSA's cached NHTS profile before running")
     args = parser.parse_args()
-    paths = run_simulation(args.population, args.pois, args.output, config_path=args.config, days=args.days, population_limit=args.population_limit, trace_agent_count=args.trace_agent_count, seed=args.seed)
+    paths = run_simulation(args.population, args.pois, args.output, config_path=args.config, days=args.days, population_limit=args.population_limit, trace_agent_count=args.trace_agent_count, seed=args.seed, calibrate_nhts=not args.skip_nhts_calibration, refresh_nhts_calibration=args.refresh_nhts_calibration)
     for name, path in paths.items(): print(f"{name}: {path}")
 
 
