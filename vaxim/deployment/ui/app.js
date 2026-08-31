@@ -30,6 +30,40 @@ let eventStream = null;
 let eventReconnectTimer = null;
 let renderedVisualizationKeys = new Set();
 let stateReconcileTimer = null;
+// Progress refreshes occur while a job is running.  Keep a person's chosen
+// tab locally instead of snapping back to the scenario's initial tab on each
+// refresh.
+let selectedVisualizationKey = null;
+let progressOrbitFrame = null;
+let progressOrbitStartedAt = 0;
+
+function stopProgressOrbit() {
+  if (progressOrbitFrame !== null) cancelAnimationFrame(progressOrbitFrame);
+  progressOrbitFrame = null;
+}
+
+function startProgressOrbit() {
+  if (progressOrbitFrame !== null) return;
+  progressOrbitStartedAt = performance.now();
+  const animate = now => {
+    if (progressCard.hidden) return stopProgressOrbit();
+    const {width, height} = progressCard.getBoundingClientRect();
+    const halfTop = width / 2;
+    const perimeter = width * 2 + height * 2;
+    let distance = ((now - progressOrbitStartedAt) % 2600) / 2600 * perimeter;
+    let x = width / 2;
+    let y = 0;
+    if (distance < halfTop) x += distance;
+    else if ((distance -= halfTop) < height) { x = width; y = distance; }
+    else if ((distance -= height) < width) { x = width - distance; y = height; }
+    else if ((distance -= width) < height) { x = 0; y = height - distance; }
+    else { x = distance; }
+    const angle = (Math.atan2(x - width / 2, height / 2 - y) * 180 / Math.PI + 360) % 360;
+    progressCard.style.setProperty('--progress-angle', `${angle}deg`);
+    progressOrbitFrame = requestAnimationFrame(animate);
+  };
+  progressOrbitFrame = requestAnimationFrame(animate);
+}
 
 function reconcileActiveTurn() {
   if (stateReconcileTimer !== null) return;
@@ -171,6 +205,7 @@ function setBusy(value) {
   liveWork.hidden = !value;
   waitingCursor.hidden = !value;
   if (!value) {
+    stopProgressOrbit();
     statusLine.hidden = true;
     progressCard.hidden = true;
   }
@@ -182,6 +217,7 @@ function showStatus(label) {
   waitingCursor.hidden = true;
   statusLine.hidden = false;
   statusLine.textContent = label;
+  stopProgressOrbit();
   progressCard.hidden = true;
   scrollConversationToLatest();
 }
@@ -191,6 +227,7 @@ function showProgress(label, percent) {
   waitingCursor.hidden = true;
   statusLine.hidden = true;
   progressCard.hidden = false;
+  startProgressOrbit();
   progressLabel.textContent = label;
   progressPercent.textContent = `${percent}%`;
   progressFill.style.width = `${percent}%`;
@@ -210,6 +247,12 @@ function showNotice(kind, text) {
 function visualizationUrl(visualization) {
   const filename = String(visualization.path).split(/[\\/]/).pop();
   const parameters = new URLSearchParams({embed: 'workspace'});
+  // The server deliberately presents a stable route for a visualization
+  // slot.  Add its owning scenario and artifact to the iframe URL so a
+  // county switch always navigates the frame, even when both maps have the
+  // same generated filename (for example split_triangle_triangle_map.html).
+  if (state?.scenario_id) parameters.set('scenario', state.scenario_id);
+  if (visualization.artifact_id) parameters.set('artifact', visualization.artifact_id);
   if (visualization.mode) parameters.set('mode', visualization.mode);
   return `/visualizations/${encodeURIComponent(visualization.key)}/${encodeURIComponent(filename)}?${parameters}`;
 }
@@ -217,8 +260,16 @@ function visualizationUrl(visualization) {
 function selectVisualization(key) {
   const visualization = state?.visualizations?.find(item => item.key === key);
   if (!visualization) return;
+  selectedVisualizationKey = key;
   rail.querySelectorAll('.visualization-tab').forEach(tab => tab.classList.toggle('active', tab.dataset.key === key));
-  frame.src = visualizationUrl(visualization);
+  const nextUrl = visualizationUrl(visualization);
+  // State refreshes also arrive while a task reports its live progress.  Do
+  // not navigate an already-loaded map for those UI-only updates: assigning
+  // the same iframe src still restarts the visualization in the browser.
+  if (frame.dataset.visualizationUrl !== nextUrl) {
+    frame.src = nextUrl;
+    frame.dataset.visualizationUrl = nextUrl;
+  }
   frame.hidden = false;
   welcome.hidden = true;
 }
@@ -237,7 +288,10 @@ function renderVisualizations(visualizations, activeKey, animateNew = false) {
     return button;
   }));
   renderedVisualizationKeys = newKeys;
-  if (visualizations.length) selectVisualization(activeKey || visualizations.at(-1).key);
+  const retainedKey = visualizations.some(item => item.key === selectedVisualizationKey)
+    ? selectedVisualizationKey
+    : null;
+  if (visualizations.length) selectVisualization(retainedKey || activeKey || visualizations.at(-1).key);
   else { frame.hidden = true; welcome.hidden = false; }
 }
 
@@ -339,6 +393,7 @@ async function refreshState({animateLast = false, animateTabs = false} = {}) {
   if (!response.ok) throw new Error('Unable to load Vaxim state');
   const next = await response.json();
   const scenarioChanged = next.scenario_id !== state?.scenario_id;
+  if (scenarioChanged) selectedVisualizationKey = null;
   const previousAssistantIds = new Set((state?.messages || []).filter(item => item.role === 'assistant').map(item => item.id));
   state = next;
   const newest = animateLast ? [...next.messages].reverse().find(item => item.role === 'assistant' && !previousAssistantIds.has(item.id)) : null;

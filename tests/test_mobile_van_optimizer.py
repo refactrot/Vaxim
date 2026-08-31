@@ -389,6 +389,35 @@ class MobileVanOptimizerTests(unittest.TestCase):
             self.assertIn("1. Location 1; 2. Location 2", answer)
             self.assertIn("relative simulated pattern", answer)
 
+    def test_demographic_answer_reports_every_requested_group_and_tract_id(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            summary = Path(temporary) / "vaccination_uptake_summary.json"
+            summary.write_text(json.dumps({
+                "metrics": {"vaccinated": {"mean": 9}, "unmet_capacity": {"mean": 0}, "no_visit": {"mean": 4}},
+                "site_arrivals": {},
+                "vaccinations_by_demographic": {
+                    "tract_geoid": {"28049010700": 8},
+                    "age_group": {"30-49": 6},
+                    "race_ethnicity": {"black_non_hispanic": 7},
+                },
+                "campaign_uptake_rate_by_demographic": {
+                    "tract_geoid": {"28049010700": 0.4},
+                    "age_group": {"30-49": 0.5},
+                    "race_ethnicity": {"black_non_hispanic": 0.6},
+                },
+            }), encoding="utf-8")
+            scenario = Scenario(selected_candidate_id="triangle_01")
+            scenario.add_artifact(Artifact(kind="uptake_simulation", producer="test", paths={"uptake_summary": str(summary)}))
+
+            answer = MasterTerminal._abm_site_answer(
+                "Summarize the strongest tract, age-group, and race/ethnicity access patterns.", scenario,
+            )
+
+            self.assertIn("Census tract 28049010700", answer)
+            self.assertIn("30-49", answer)
+            self.assertIn("black non hispanic", answer)
+            self.assertEqual(answer.count("modeled campaign uptake rate"), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

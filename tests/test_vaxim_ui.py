@@ -234,6 +234,7 @@ def test_registered_visualizations_are_served_but_traversal_is_blocked(tmp_path:
 
     assert response.status_code == 200
     assert "Population" in response.text
+    assert response.headers["cache-control"] == "no-store"
     assert client.get("/visualizations/population/../secret.txt").status_code in {403, 404}
     assert controller.scenario.ui.visualizations["population"].artifact_id == artifact.id
 
@@ -278,7 +279,13 @@ def test_frontend_contains_requested_interaction_and_visual_contracts() -> None:
     assert "event.key === 'Enter'" in script
     assert "Worked for" in script
     assert "new URLSearchParams({embed: 'workspace'})" in script
+    assert "parameters.set('scenario', state.scenario_id)" in script
+    assert "parameters.set('artifact', visualization.artifact_id)" in script
     assert "parameters.set('mode', visualization.mode)" in script
+    assert "frame.dataset.visualizationUrl !== nextUrl" in script
+    assert "let selectedVisualizationKey = null;" in script
+    assert "selectedVisualizationKey = key;" in script
+    assert "const retainedKey = visualizations.some(item => item.key === selectedVisualizationKey)" in script
     assert "scenario-menu-button" in page
     assert "scenario-menu" in styles
     assert "/api/scenarios/select" in script
@@ -286,6 +293,13 @@ def test_frontend_contains_requested_interaction_and_visual_contracts() -> None:
     assert "scenario-delete" in styles
     assert "status-line" in page
     assert "status-shimmer" in styles
+    assert "conic-gradient(from var(--progress-angle" in styles
+    assert "#a579cc 0deg" in styles
+    assert "#a579cc 360deg" in styles
+    assert "rgba(134,96,169,.08) 90deg" in styles
+    assert "rgba(134,96,169,.08) 270deg" in styles
+    assert "startProgressOrbit" in script
+    assert "Math.atan2" in script
     assert "statusLine.textContent = label;" in script
     assert "progressCard.hidden = true;" in script
     assert "waiting-cursor" in page
@@ -294,3 +308,11 @@ def test_frontend_contains_requested_interaction_and_visual_contracts() -> None:
     assert "stopEvents();" in script
     assert "const scenarioChanged = next.scenario_id !== state?.scenario_id;" in script
     assert "scenarioId !== state?.scenario_id" in script
+
+
+def test_route_then_uptake_is_an_explicit_browser_workflow_only() -> None:
+    message = "Regenerate routes, animation, and uptake for triangle 4."
+
+    assert UIController._route_then_uptake_requested(message, "route_selected_triangle")
+    assert not UIController._route_then_uptake_requested("Regenerate routes for triangle 4.", "route_selected_triangle")
+    assert not UIController._route_then_uptake_requested(message, "simulate_uptake")

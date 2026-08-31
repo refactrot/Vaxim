@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vaxim.deployment.agents import MasterAgent, TurnIntent, _fallback_intake
+from vaxim.deployment.agents import MasterAgent, TurnIntent, _action_is_explicit, _authorized_actions, _fallback_intake
 from vaxim.deployment.commands import CommandAdapter
 from vaxim.deployment.jobs import ManagedJobRunner
 from vaxim.deployment.models import EpidemiologyBrief
@@ -125,6 +125,57 @@ def test_model_failure_uses_narrow_operational_fallback(tmp_path: Path) -> None:
     assert operations.calls[0][0] == "mobility_triangle"
 
 
+def test_simulate_uptake_reuses_saved_behavior_model_without_separate_link_authorization() -> None:
+    scenario = validated_scenario()
+    message = "Simulate uptake and rank each site by popularity."
+
+    assert _action_is_explicit("simulate_uptake", message, scenario)
+    actions = _authorized_actions(TurnIntent(), message, scenario)
+
+    assert {"simulate_uptake", "link_abm"} <= actions
+
+
+def test_combined_triangle_route_and_uptake_request_keeps_every_explicit_action() -> None:
+    scenario = validated_scenario()
+    scenario.add_candidate(PlacementCandidate(id="triangle_04", source="triangle", title="triangle_04"))
+    message = "Regenerate routes, animation, and uptake for triangle 4."
+
+    actions = _authorized_actions(TurnIntent(), message, scenario)
+
+    assert {"select_candidate", "route", "simulate_uptake", "link_abm"} <= actions
+
+
+def test_complete_planning_answer_queues_optimizer_when_model_omits_action(tmp_path: Path) -> None:
+    """The three answers in the population handoff are optimizer authorization."""
+
+    class LLM:
+        def structured(self, _prompt: str, schema: type):
+            return schema(tasks=[
+                {"specialist": "optimize", "intent": "record the choices", "actions": []},
+            ])
+
+    scenario = validated_scenario()
+    population = tmp_path / "population.csv"
+    population.write_text("fixture", encoding="utf-8")
+    scenario.add_artifact(Artifact(kind="synthetic_population", producer="test", paths={"csv": str(population)}))
+    operations = FakeOperations()
+    registry = ScenarioToolRegistry(checker=Checker())
+    agent = MasterAgent(llm=LLM(), registry=registry)
+    ctx = context(tmp_path, scenario, operations, registry)
+    message = "I want to compare 1-6 locations, use all the default depots, and prioritize healthcare deserts."
+
+    intent = agent.extract_turn_intent(message, scenario)
+    agent.dispatch(message, scenario, intent=intent, context=ctx)
+
+    assert ctx.authorizations >= {"optimize"}
+    assert [name for name, _ in operations.calls] == ["mobility_triangle"]
+    request, population_limit = operations.calls[0][1]
+    assert population_limit == 10_000
+    assert (request.k_min, request.k_max) == (1, 6)
+    assert request.depot_policy == "fixed_default_depots"
+    assert request.recommended_profile_id == "triangle_07"
+
+
 def test_plain_vax_plan_for_new_county_queues_population_even_when_model_omits_data_task(tmp_path: Path) -> None:
     """A location plus "vax plan" starts data preparation, not disease intake."""
 
@@ -156,6 +207,38 @@ def test_plain_vax_plan_for_new_county_queues_population_even_when_model_omits_d
     assert scenario.request.state == "AZ"
     assert operations.calls == [("population", ("Apache County", "AZ", "data"))]
     assert "prepare_population" in ctx.authorizations
+
+
+def test_structured_intake_cannot_drop_a_user_stated_county_suffix() -> None:
+    class LLM:
+        def structured(self, _prompt: str, schema: type):
+            # This reproduces the model response behind the Hinds failure:
+            # correct county name, but an incomplete geographic type.
+            return schema(city="Hinds", state="Mississippi", agents=["data"])
+
+    agent = MasterAgent(llm=LLM())
+    intent = agent.extract_turn_intent(
+        "Can you help me create a synthetic population for Hinds county in misisipi?",
+        Scenario(),
+    )
+
+    assert intent.model_parsed is True
+    assert intent.city == "Hinds County"
+    assert intent.state == "MS"
+
+
+def test_retry_repairs_a_previously_truncated_county_in_the_active_scenario() -> None:
+    scenario = Scenario()
+    scenario.update_request(city="Hinds", state="MS")
+    agent = MasterAgent()
+
+    agent.record_user_facts(
+        "Can you help me create a synthetic population for Hinds county in misisipi?",
+        scenario,
+    )
+
+    assert scenario.request.city == "Hinds County"
+    assert scenario.request.state == "MS"
 
 
 def test_structured_plan_intent_authorizes_population_without_population_words(tmp_path: Path) -> None:
@@ -218,6 +301,35 @@ def test_user_facing_llm_prompt_declines_unrelated_requests() -> None:
     assert response == "I can help with Vaxim vaccination-planning work."
     assert "If the user's request is unrelated, politely decline it" in llm.prompt
     assert "do not answer, perform, or pretend to perform the unrelated request" in llm.prompt
+
+
+def test_user_facing_llm_receives_completed_artifacts_and_full_chat_history(tmp_path: Path) -> None:
+    class LLM:
+        def __init__(self) -> None:
+            self.prompt = ""
+
+        def text(self, prompt: str) -> str:
+            self.prompt = prompt
+            return "The population is ready."
+
+    population = tmp_path / "Hinds_County_MS_synthetic_population.csv"
+    population.write_text("fixture", encoding="utf-8")
+    scenario = Scenario()
+    scenario.add_artifact(Artifact(
+        kind="synthetic_population", producer="test", paths={"csv": str(population)},
+    ))
+    scenario.append_history("user", "Please create the population.")
+    scenario.append_history("master", "The synthetic population is ready.")
+    scenario.append_history("user", "I want to compare 1-6 locations.")
+    llm = LLM()
+
+    MasterAgent(llm=llm).respond("I want to compare 1-6 locations.", scenario, [])
+
+    assert "Recorded completed artifacts (hard facts):" in llm.prompt
+    assert f"synthetic_population: csv={population}" in llm.prompt
+    assert "Full active-scenario chat history" in llm.prompt
+    assert "[master] The synthetic population is ready." in llm.prompt
+    assert "[user] I want to compare 1-6 locations." in llm.prompt
 
 
 @pytest.mark.parametrize(

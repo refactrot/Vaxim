@@ -109,7 +109,9 @@ class MasterTerminal:
 
         # Completed ABM evidence and unsupported-result refusals are
         # deterministic safety responses and take precedence over composition.
-        site_answer = self._abm_site_answer(message, scenario)
+        # A newly queued route or simulation must take precedence over a
+        # completed ABM's older result summary.
+        site_answer = None if any(result.job_ids for result in results) else self._abm_site_answer(message, scenario)
         if site_answer is not None:
             scenario.append_history("master", site_answer)
             self.store.save(scenario)
@@ -266,16 +268,44 @@ class MasterTerminal:
                 "per-site utilization detail needed to rank bottlenecks. Rerun the ABM to generate it."
             )
         if re.search(r"\b(?:tract|demographic|age|race|ethnicity)\b", question):
-            groups = summary.get("vaccinations_by_demographic", {})
-            field = next((name for name in ("tract_geoid", "age_group", "race_ethnicity") if name.replace("_", " ") in question or name.split("_")[0] in question), "tract_geoid")
-            values = groups.get(field, {})
-            if not values:
+            counts = summary.get("vaccinations_by_demographic", {})
+            rates = summary.get("campaign_uptake_rate_by_demographic", {})
+            requested_fields: list[str] = []
+            if re.search(r"\btract\b", question):
+                requested_fields.append("tract_geoid")
+            if re.search(r"\bage(?:[- ]?group)?\b", question):
+                requested_fields.append("age_group")
+            if re.search(r"\b(?:race|ethnicity)\b", question):
+                requested_fields.append("race_ethnicity")
+            if not requested_fields:
+                requested_fields = ["tract_geoid", "age_group", "race_ethnicity"]
+
+            labels = {
+                "tract_geoid": "tract", "age_group": "age group", "race_ethnicity": "race/ethnicity",
+            }
+            findings: list[str] = []
+            has_rate = False
+            for field in requested_fields:
+                values = rates.get(field) or counts.get(field, {})
+                if not values:
+                    continue
+                leading = max(values, key=values.get)
+                if field == "tract_geoid":
+                    group_label = f"Census tract {leading}" if leading != "unknown" else "tract not recorded"
+                elif field == "race_ethnicity":
+                    group_label = leading.replace("_", " ")
+                else:
+                    group_label = leading
+                has_rate = has_rate or bool(rates.get(field))
+                measure = "modeled campaign uptake rate" if rates.get(field) else "completed simulated-vaccination volume"
+                findings.append(f"{labels[field].capitalize()}: **{group_label}** has the highest {measure}.")
+            if not findings:
                 return "This simulation did not produce the requested demographic breakdown."
-            leading = max(values, key=values.get)
-            group_label = "an unnamed census tract" if field == "tract_geoid" else leading
+            legacy_note = " This older run records volumes rather than group-normalized rates; rerun the ABM for an access-rate comparison." if not has_rate else ""
             return (
-                f"In this synthetic scenario, {group_label} has the highest relative modeled uptake for the requested "
-                f"{field.replace('_', ' ')} grouping. Treat this as a directional access pattern, not a population estimate."
+                "Synthetic uptake pattern summary:\n\n- " + "\n- ".join(findings)
+                + legacy_note
+                + " These are modeled directional patterns, not observed uptake or population estimates."
             )
         if not re.search(r"\b(?:site|uptake|arrival|vaccinat|most|highest|lowest)\b", question):
             return (

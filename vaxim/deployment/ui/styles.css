@@ -103,9 +103,12 @@ button { -webkit-tap-highlight-color: transparent; }
 .work-details li { margin: 4px 0; }
 
 .live-work { min-height: 58px; margin-top: -8px; padding-top: 8px; }
-.status-line { display: inline-block; margin: 0 0 10px; color: rgba(255,255,255,.88); font-size: 14px; background: linear-gradient(90deg, rgba(255,255,255,.28) 0%, rgba(255,255,255,.28) 35%, rgba(255,255,255,.98) 50%, rgba(255,255,255,.28) 65%, rgba(255,255,255,.28) 100%); background-size: 220% 100%; -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; animation: status-shimmer 1.7s ease-in-out infinite; }
-.progress-card { position: relative; margin-bottom: 10px; padding: 18px 20px 20px; border-radius: 25px; background: var(--background); }
-.progress-card::before { content: ""; position: absolute; inset: -1px; z-index: -1; border-radius: 26px; background: conic-gradient(from var(--progress-angle, 0deg), rgba(134,96,169,.08), #a579cc, rgba(134,96,169,.12), #6d4f89, rgba(134,96,169,.08)); animation: border-orbit 2.6s linear infinite; }
+/* Both ends are the same base color, so restarting this sweep is invisible. */
+.status-line { display: inline-block; margin: 0 0 10px; color: rgba(255,255,255,.88); font-size: 14px; background: linear-gradient(90deg, rgba(255,255,255,.28) 0%, rgba(255,255,255,.28) 42%, rgba(255,255,255,.98) 50%, rgba(255,255,255,.28) 58%, rgba(255,255,255,.28) 100%); background-size: 250% 100%; background-position: 125% 0; -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; animation: status-shimmer 1.7s linear infinite; }
+/* Keep one bright lobe centered on the perimeter position.  Matching the
+   0deg and 360deg stops lets it cross the conic seam without introducing an
+   opposite lobe that looks like a halfway restart. */
+.progress-card { position: relative; margin-bottom: 10px; padding: 18px 20px 20px; border: 1px solid transparent; border-radius: 25px; background: linear-gradient(var(--background), var(--background)) padding-box, conic-gradient(from var(--progress-angle, 0deg), #a579cc 0deg, #6d4f89 18deg, rgba(134,96,169,.12) 54deg, rgba(134,96,169,.08) 90deg, rgba(134,96,169,.08) 270deg, rgba(134,96,169,.12) 306deg, #6d4f89 342deg, #a579cc 360deg) border-box; }
 .progress-card::after { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; box-shadow: 0 0 22px rgba(134,96,169,.13); }
 .progress-head { display: flex; align-items: center; justify-content: space-between; gap: 18px; color: rgba(255,255,255,.88); font-size: 14px; }
 .progress-head strong { color: var(--purple-bright); font-size: 13px; }
@@ -127,9 +130,7 @@ button { -webkit-tap-highlight-color: transparent; }
 .reveal-line { opacity: 0; clip-path: inset(0 100% 0 0); animation: line-reveal .58s cubic-bezier(.2,.8,.2,1) forwards; animation-delay: calc(var(--line-index) * 90ms); }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 
-@property --progress-angle { syntax: "<angle>"; initial-value: 0deg; inherits: false; }
-@keyframes border-orbit { to { --progress-angle: 360deg; } }
-@keyframes status-shimmer { from { background-position: -120% 0; } to { background-position: 120% 0; } }
+@keyframes status-shimmer { from { background-position: 125% 0; } to { background-position: -125% 0; } }
 @keyframes cursor-blink { 0%, 48% { opacity: 1; } 49%, 100% { opacity: .08; } }
 @keyframes line-reveal { to { opacity: 1; clip-path: inset(0 0 0 0); } }
 @keyframes notice-in { from { opacity: 0; transform: translateY(-8px); } }

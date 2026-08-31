@@ -111,6 +111,16 @@ class UIController:
         self.terminal.scenario = self._restore_scenario()
         self._sync_visualizations(publish=False)
 
+    @staticmethod
+    def _route_then_uptake_requested(message: str, job_kind: str) -> bool:
+        """Whether one user turn explicitly asks for the route-to-ABM sequence."""
+
+        return (
+            job_kind in {"route_selected_triangle", "route_selected_candidate"}
+            and bool(re.search(r"\b(routes?|routing|schedule)\b", message, re.I))
+            and bool(re.search(r"\b(?:uptake|abm|simulation|animation)\b", message, re.I))
+        )
+
     @property
     def scenario(self) -> Scenario:
         assert self.terminal.scenario is not None
@@ -343,7 +353,29 @@ class UIController:
                     await asyncio.sleep(0.25)
                 self._sync_visualizations(publish=True)
                 if active.status == "succeeded":
-                    response = await asyncio.to_thread(self.terminal._job_completion, active)
+                    if self._route_then_uptake_requested(message, active.kind):
+                        self._publish("status", label="Route plan complete; starting uptake and animation for the selected candidate")
+                        response = await asyncio.to_thread(
+                            self.terminal.execute,
+                            "Simulate uptake for the selected candidate.",
+                        )
+                        uptake_job = self.terminal._active_job(self.scenario)
+                        if uptake_job is not None:
+                            self._publish("job", label=f"Starting {JOB_LABELS.get(uptake_job.kind, 'Vaxim task')}")
+                            while uptake_job.status in {"queued", "running"}:
+                                await asyncio.sleep(0.25)
+                            self._sync_visualizations(publish=True)
+                            if uptake_job.status == "succeeded":
+                                response = self.terminal._abm_site_answer(message, self.scenario) or await asyncio.to_thread(
+                                    self.terminal._job_completion, uptake_job,
+                                )
+                            elif uptake_job.status == "cancelled":
+                                response = f"I stopped {JOB_LABELS.get(uptake_job.kind, 'that task').lower()}."
+                            else:
+                                self._publish("fallback", text="The uptake stage stopped before it could finish")
+                                response = self._job_failure_response(uptake_job.kind, uptake_job.error)
+                    else:
+                        response = await asyncio.to_thread(self.terminal._job_completion, active)
                 elif active.status == "cancelled":
                     response = f"I stopped {JOB_LABELS.get(active.kind, 'that task').lower()}."
                 else:
@@ -587,7 +619,10 @@ def create_app(
         except FileNotFoundError:
             raise HTTPException(404) from None
         media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-        return FileResponse(target, media_type=media_type)
+        # Generated maps can share a filename across scenarios.  The browser
+        # receives a scenario/artifact-specific iframe URL, and this header
+        # prevents a stale generated document being reused on a county switch.
+        return FileResponse(target, media_type=media_type, headers={"Cache-Control": "no-store"})
 
     return app
 

@@ -260,6 +260,17 @@ def simulate_vaccination_uptake(
     events_path, summary_path = root / "vaccination_uptake_events.csv", root / "vaccination_uptake_summary.json"
     event_rows: list[dict[str, object]] = []
     run_totals: list[dict[str, float]] = []
+    # These are campaign-start eligibility denominators.  They make group
+    # comparisons about modeled uptake propensity rather than simply about
+    # which demographic group is largest in the synthetic population.
+    eligible_by_demographic: dict[str, Counter[str]] = {
+        "tract_geoid": Counter(), "age_group": Counter(), "race_ethnicity": Counter(),
+    }
+    for row in agents:
+        if _truth(row.get("vaccinated")):
+            continue
+        for field, counter in eligible_by_demographic.items():
+            counter[str(row.get(field) or "unknown")] += 1
     total_steps, completed_steps = len(seed_values) * total_days, 0
     print(f"Running uptake simulation for {len(agents):,} agents across {len(seed_values)} seed(s) and {total_days} day(s).", flush=True)
     for seed_index, seed in enumerate(seed_values, 1):
@@ -314,5 +325,13 @@ def simulate_vaccination_uptake(
     }
     for value in site_capacity.values():
         value["utilization"] = value["delivered"] / value["available"] if value["available"] else 0.0
-    summary_path.write_text(json.dumps({"days": total_days, "seeds": seed_values, "outlets": [item.__dict__ for item in outlet_list], "metrics": metrics, "site_arrivals": {key: dict(value) for key, value in site_counts.items()}, "site_capacity": site_capacity, "vaccinations_by_demographic": {key: dict(value) for key, value in demographic_counts.items()}, "caveat": SYNTHETIC_CAVEAT}, indent=2), encoding="utf-8")
+    campaign_uptake_rate_by_demographic = {
+        field: {
+            value: count / (eligible_by_demographic[field][value] * len(seed_values))
+            for value, count in counts.items()
+            if eligible_by_demographic[field][value]
+        }
+        for field, counts in demographic_counts.items()
+    }
+    summary_path.write_text(json.dumps({"days": total_days, "seeds": seed_values, "outlets": [item.__dict__ for item in outlet_list], "metrics": metrics, "site_arrivals": {key: dict(value) for key, value in site_counts.items()}, "site_capacity": site_capacity, "vaccinations_by_demographic": {key: dict(value) for key, value in demographic_counts.items()}, "eligible_population_by_demographic": {key: dict(value) for key, value in eligible_by_demographic.items()}, "campaign_uptake_rate_by_demographic": campaign_uptake_rate_by_demographic, "caveat": SYNTHETIC_CAVEAT}, indent=2), encoding="utf-8")
     return {"events": events_path, "summary": summary_path}

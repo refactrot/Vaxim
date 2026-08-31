@@ -325,16 +325,35 @@ fetch(DATA_URL).then(r=>r.json()).then(d=>{{data=d;document.querySelector('#time
 
 
 def _add_vaccination_markers(output: Path, outlets) -> None:
-    """Add purple vaccination-site teardrops without altering ASSIP controls."""
-    sites = [{"id": outlet.outlet_id, "label": outlet.label or outlet.outlet_id, "longitude": outlet.longitude, "latitude": outlet.latitude} for outlet in outlets]
+    """Add numbered purple vaccination-site teardrops without altering ASSIP controls."""
+    # Keep the identifier in step with the route and uptake maps: selected
+    # candidate sites are numbered by their stable internal key, while raw OSM
+    # keys remain out of the displayed map.
+    sites = [
+        {
+            "id": outlet.outlet_id,
+            "label": outlet.label or outlet.outlet_id,
+            "number": number,
+            "longitude": outlet.longitude,
+            "latitude": outlet.latitude,
+        }
+        for number, outlet in enumerate(sorted(outlets, key=lambda outlet: outlet.outlet_id), start=1)
+    ]
     if not sites:
         return
     document = output.read_text(encoding="utf-8")
-    marker_script = f"""const vaximVaccinationSites={json.dumps(sites)};map.on('load',()=>vaximVaccinationSites.forEach(site=>{{const pin=document.createElement('div');pin.title=`Vaccination site: ${{site.label}}`;pin.style.cssText='width:40px;height:50px;cursor:pointer;z-index:10000;pointer-events:auto';pin.innerHTML='<svg viewBox="0 0 40 50" width="40" height="50" aria-hidden="true" style="filter:drop-shadow(0 2px 4px rgba(0,0,0,.45))"><path d="M20 2C10.1 2 2 10.1 2 20c0 13.5 18 28 18 28s18-14.5 18-28C38 10.1 29.9 2 20 2z" fill="#a855f7" stroke="white" stroke-width="3"/><circle cx="20" cy="20" r="7" fill="white"/></svg>';const marker=new maplibregl.Marker({{element:pin,anchor:'bottom'}}).setLngLat([site.longitude,site.latitude]).setPopup(new maplibregl.Popup({{offset:28}}).setHTML(`<strong>Vaccination site</strong><br>${{site.label}}`)).addTo(map);marker.getElement().style.zIndex='10000';}}));"""
+    marker_script = f"""const vaximVaccinationSites={json.dumps(sites)};map.on('load',()=>vaximVaccinationSites.forEach(site=>{{const pin=document.createElement('div');pin.title=`Route ${{site.number}}: ${{site.label}}`;pin.style.cssText='width:40px;height:50px;cursor:pointer;z-index:10000;pointer-events:auto';pin.innerHTML=`<svg viewBox="0 0 40 50" width="40" height="50" aria-hidden="true" style="filter:drop-shadow(0 2px 4px rgba(0,0,0,.45))"><path d="M20 2C10.1 2 2 10.1 2 20c0 13.5 18 28 18 28s18-14.5 18-28C38 10.1 29.9 2 20 2z" fill="#a855f7" stroke="white" stroke-width="3"/><circle cx="20" cy="20" r="8" fill="white"/><text x="20" y="24" text-anchor="middle" font-family="system-ui,sans-serif" font-size="10" font-weight="700" fill="#111827">${{site.number}}</text></svg>`;const marker=new maplibregl.Marker({{element:pin,anchor:'bottom'}}).setLngLat([site.longitude,site.latitude]).setPopup(new maplibregl.Popup({{offset:28}}).setHTML(`<strong>Route ${{site.number}}</strong><br>${{site.label}}`)).addTo(map);marker.getElement().style.zIndex='10000';}}));"""
     anchor = "    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');"
     if anchor not in document:
         raise ValueError(f"ASSIP viewer map anchor was not found: {output}")
-    output.write_text(document.replace(anchor, marker_script + "\n" + anchor, 1), encoding="utf-8")
+    existing_start = document.find("const vaximVaccinationSites=")
+    if existing_start >= 0:
+        # Updating an existing artifact should replace its marker layer, rather
+        # than stack an old unnumbered layer underneath the new one.
+        document = document[:existing_start] + marker_script + document[document.index(anchor, existing_start):]
+    else:
+        document = document.replace(anchor, marker_script + "\n" + anchor, 1)
+    output.write_text(document, encoding="utf-8")
 
 
 def _add_mua_and_county_boundary(output: Path, mua_geojson: str | Path | None, county_boundary_json: str | Path | None) -> None:
