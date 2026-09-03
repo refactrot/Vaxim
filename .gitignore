@@ -16,3 +16,6 @@ tests/*
 .vaxim/
 output/
 .test*/
+evaluation/artifacts/
+data/
+styling/

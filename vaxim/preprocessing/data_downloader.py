@@ -913,7 +913,11 @@ class DatasetDownloader:
             ("errand amenities", ('nwr["amenity"~"^(pharmacy|bank|post_office|marketplace|clinic|doctors)$"]',)),
             ("errand retail", ('nwr["shop"~"^(supermarket|convenience|department_store|mall|clothes|shoes|hardware|furniture|electronics|beauty|hairdresser|bakery|butcher|greengrocer|variety_store|general|discount)$"]',)),
             ("recreation", ('nwr["leisure"~"^(park|garden|pitch|sports_centre|fitness_centre|stadium|playground|swimming_pool)$"]',)),
-            ("workplaces", ('nwr["office"]', 'nwr["craft"]')),
+            # Keep sparse rural counties from depending on one combined
+            # workplace query: an Overpass timeout for either tag used to
+            # discard the otherwise bounded activity download.
+            ("office workplaces", ('nwr["office"]',)),
+            ("craft workplaces", ('nwr["craft"]',)),
         )
         elements: dict[tuple[str, object], object] = {}
         for index, (label, activity_filters) in enumerate(filters):

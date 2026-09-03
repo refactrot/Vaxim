@@ -27,6 +27,18 @@ SYNTHETIC_CAVEAT = (
     "Synthetic behavioral scenario: the source vaccination flag has no date or provider/site outcome; "
     "uptake and outlet results are not observed behavioral forecasts."
 )
+DEFAULT_CHOICE_PRIORS = {
+    "distance_km_mean": -0.35,
+    "distance_km_std": 0.08,
+    "depot_intercept_mean": 0.0,
+    "van_intercept_mean": 0.0,
+}
+DEFAULT_ACCESS_PRIORS = {
+    # Added to the daily uptake log-odds at zero distance.  The default keeps
+    # historical behavior unchanged until an evaluation explicitly tunes it.
+    "nearby_site_uplift_log_odds": 0.0,
+    "nearby_site_decay_km": 3.0,
+}
 
 
 def _progress(label: str, current: int, total: int) -> None:
@@ -57,7 +69,14 @@ def _haversine_km(lon_a: float, lat_a: float, lon_b: float, lat_b: float) -> flo
 
 @dataclass(frozen=True)
 class VaccinationOutlet:
-    """A capacity-bearing depot or mobile stop supplied by a user-selected plan."""
+    """A capacity-bearing depot or mobile stop supplied by a user-selected plan.
+
+    ``daily_capacities`` is an optional campaign-day profile.  It is primarily
+    for historical evaluation, where a public weekly shipment is a more
+    defensible constraint than inventing one constant capacity for every day.
+    When omitted, the legacy ``daily_capacity`` and ``open_days`` behavior is
+    retained.
+    """
 
     outlet_id: str
     kind: str  # ``depot`` or ``van``
@@ -66,9 +85,25 @@ class VaccinationOutlet:
     daily_capacity: int
     open_days: tuple[int, ...] = ()
     label: str = ""
+    daily_capacities: tuple[int, ...] = ()
+    # Multiplier for the local access-propensity effect.  A value below one is
+    # appropriate for a general healthcare inventory that is only a proxy for
+    # vaccine availability; it does not alter capacity or site choice.
+    access_weight: float = 1.0
 
     def is_open(self, day: int) -> bool:
-        return not self.open_days or day in self.open_days
+        return self.capacity_on(day) > 0
+
+    def capacity_on(self, day: int) -> int:
+        """Return capacity available on one zero-based campaign day."""
+
+        if self.daily_capacities:
+            profiled = self.daily_capacities[day] if 0 <= day < len(self.daily_capacities) else 0
+            return max(0, int(profiled)) if not self.open_days or day in self.open_days else 0
+        return max(0, int(self.daily_capacity)) if not self.open_days or day in self.open_days else 0
+
+    def total_capacity(self, days: int) -> int:
+        return sum(self.capacity_on(day) for day in range(days))
 
 
 class VaccinationBehaviorModel:
@@ -82,7 +117,7 @@ class VaccinationBehaviorModel:
 
     FORMAT = "vaxim.synthetic-vaccination-behavior/v1"
 
-    def __init__(self, *, features: list[str], coefficients: list[float], posterior_std: list[float], campaign_horizon_days: int, training_rows: int, observed_rate: float, seed: int) -> None:
+    def __init__(self, *, features: list[str], coefficients: list[float], posterior_std: list[float], campaign_horizon_days: int, training_rows: int, observed_rate: float, seed: int, choice_priors: dict[str, float] | None = None, access_priors: dict[str, float] | None = None) -> None:
         self.features = features
         self.coefficients = coefficients
         self.posterior_std = posterior_std
@@ -90,13 +125,26 @@ class VaccinationBehaviorModel:
         self.training_rows = training_rows
         self.observed_rate = observed_rate
         self.seed = seed
+        self.choice_priors = DEFAULT_CHOICE_PRIORS | {
+            key: float(value) for key, value in (choice_priors or {}).items()
+            if key in DEFAULT_CHOICE_PRIORS
+        }
+        if self.choice_priors["distance_km_std"] < 0:
+            raise ValueError("choice_priors.distance_km_std must be non-negative")
+        self.access_priors = DEFAULT_ACCESS_PRIORS | {
+            key: float(value) for key, value in (access_priors or {}).items()
+            if key in DEFAULT_ACCESS_PRIORS
+        }
+        if self.access_priors["nearby_site_decay_km"] <= 0:
+            raise ValueError("access_priors.nearby_site_decay_km must be positive")
 
     def to_dict(self) -> dict:
         return {
             "format": self.FORMAT, "features": self.features, "coefficients": self.coefficients,
             "posterior_std": self.posterior_std, "campaign_horizon_days": self.campaign_horizon_days,
             "training_rows": self.training_rows, "observed_rate": self.observed_rate, "seed": self.seed,
-            "choice_priors": {"distance_km_mean": -0.35, "distance_km_std": 0.08, "depot_intercept_mean": 0.0, "van_intercept_mean": 0.0},
+            "choice_priors": self.choice_priors,
+            "access_priors": self.access_priors,
             "caveat": SYNTHETIC_CAVEAT,
         }
 
@@ -108,6 +156,8 @@ class VaccinationBehaviorModel:
             features=list(value["features"]), coefficients=[float(item) for item in value["coefficients"]],
             posterior_std=[float(item) for item in value["posterior_std"]], campaign_horizon_days=int(value["campaign_horizon_days"]),
             training_rows=int(value["training_rows"]), observed_rate=float(value["observed_rate"]), seed=int(value["seed"]),
+            choice_priors=dict(value.get("choice_priors") or {}),
+            access_priors=dict(value.get("access_priors") or {}),
         )
 
     def _design(self, row: dict[str, str]) -> np.ndarray:
@@ -210,22 +260,88 @@ def load_vaccination_behavior(path: str | Path) -> VaccinationBehaviorModel:
     return VaccinationBehaviorModel.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
-def _choice(outlets: list[VaccinationOutlet], row: dict[str, str], rng: random.Random, remaining: dict[str, int]) -> tuple[VaccinationOutlet | None, float, str]:
+def _choice(
+    outlets: list[VaccinationOutlet], row: dict[str, str], rng: random.Random,
+    remaining: dict[str, int], choice_priors: dict[str, float] | None = None,
+) -> tuple[VaccinationOutlet | None, float, str]:
     longitude, latitude = float(row["home_longitude"]), float(row["home_latitude"])
     available = [outlet for outlet in outlets if remaining[outlet.outlet_id] > 0]
     if not available:
         return None, 0.0, "unmet_capacity"
-    distance_weight = rng.gauss(-0.35, 0.08)
+    priors = DEFAULT_CHOICE_PRIORS | (choice_priors or {})
+    distance_weight = rng.gauss(float(priors["distance_km_mean"]), float(priors["distance_km_std"]))
     scores = []
     for outlet in available:
         distance = _haversine_km(longitude, latitude, outlet.longitude, outlet.latitude)
-        score = distance_weight * distance + (0.0 if outlet.kind == "depot" else 0.0)
+        score = distance_weight * distance + float(priors[f"{outlet.kind}_intercept_mean"])
         scores.append(score)
     maximum = max(scores)
     weights = [math.exp(score - maximum) for score in scores]
     outlet = rng.choices(available, weights=weights, k=1)[0]
     distance = _haversine_km(longitude, latitude, outlet.longitude, outlet.latitude)
     return outlet, distance, "dedicated_trip"
+
+
+def _nearest_open_site_distance_km(
+    home_longitudes: np.ndarray, home_latitudes: np.ndarray,
+    open_outlets: tuple[VaccinationOutlet, ...],
+) -> np.ndarray:
+    """Vectorized distance to the nearest currently capacity-bearing outlet."""
+
+    if not open_outlets:
+        return np.full(len(home_longitudes), np.inf)
+    radians = math.pi / 180.0
+    latitudes = home_latitudes * radians
+    nearest = np.full(len(home_longitudes), np.inf)
+    for outlet in open_outlets:
+        d_lat = (outlet.latitude - home_latitudes) * radians
+        d_lon = (outlet.longitude - home_longitudes) * radians
+        distance = 6371.0088 * 2 * np.arcsin(np.sqrt(
+            np.sin(d_lat / 2) ** 2
+            + np.cos(latitudes) * math.cos(outlet.latitude * radians) * np.sin(d_lon / 2) ** 2
+        ))
+        nearest = np.minimum(nearest, distance)
+    return nearest
+
+
+def _open_site_access_score(
+    home_longitudes: np.ndarray, home_latitudes: np.ndarray,
+    open_outlets: tuple[VaccinationOutlet, ...], decay_km: float,
+) -> np.ndarray:
+    """Return the strongest local-access signal from currently open outlets."""
+
+    if not open_outlets:
+        return np.zeros(len(home_longitudes))
+    if decay_km <= 0:
+        raise ValueError("decay_km must be positive")
+    radians = math.pi / 180.0
+    latitudes = home_latitudes * radians
+    exposure = np.zeros(len(home_longitudes))
+    for outlet in open_outlets:
+        d_lat = (outlet.latitude - home_latitudes) * radians
+        d_lon = (outlet.longitude - home_longitudes) * radians
+        distance = 6371.0088 * 2 * np.arcsin(np.sqrt(
+            np.sin(d_lat / 2) ** 2
+            + np.cos(latitudes) * math.cos(outlet.latitude * radians) * np.sin(d_lon / 2) ** 2
+        ))
+        exposure = np.maximum(exposure, max(0.0, float(outlet.access_weight)) * np.exp(-distance / decay_km))
+    return exposure
+
+
+def _access_adjusted_hazard(
+    base_hazard: np.ndarray, nearest_distance_km: np.ndarray,
+    access_priors: dict[str, float], *, access_score: np.ndarray | None = None,
+) -> np.ndarray:
+    """Raise daily uptake propensity near an open site without changing choice."""
+
+    uplift = float(access_priors["nearby_site_uplift_log_odds"])
+    if uplift == 0:
+        return base_hazard
+    decay = float(access_priors["nearby_site_decay_km"])
+    base_logit = np.log(np.clip(base_hazard, 1e-12, 1 - 1e-12) / np.clip(1 - base_hazard, 1e-12, 1))
+    exposure = np.exp(-nearest_distance_km / decay) if access_score is None else access_score
+    access_effect = uplift * exposure
+    return 1 / (1 + np.exp(-np.clip(base_logit + access_effect, -35, 35)))
 
 
 def simulate_vaccination_uptake(
@@ -238,7 +354,19 @@ def simulate_vaccination_uptake(
     seeds: Iterable[int] = (0,),
     progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Path]:
-    """Simulate user-selected outlet uptake with daily capacities and uncertainty."""
+    """Simulate uptake with a vectorized daily hazard and streamed events.
+
+    The capacity decision remains sequential because capacity is a shared state,
+    but the 100M-plus non-seeking agent/day decisions at county scale are made
+    in NumPy.  Events are written immediately instead of retained in RAM.
+    """
+    return _simulate_vectorized_uptake(
+        population_path, behavior_model_path, outlets, output_dir,
+        days=days, seeds=seeds, progress=progress,
+    )
+
+    # Legacy implementation retained below temporarily for source-history
+    # readability; execution returns through the scalable engine above.
 
     model = load_vaccination_behavior(behavior_model_path)
     total_days = days or model.campaign_horizon_days
@@ -254,8 +382,10 @@ def simulate_vaccination_uptake(
         raise ValueError("At least one explicit, capacity-bearing depot or van outlet is required")
     if not seed_values:
         raise ValueError("At least one seed is required")
-    if any(item.kind not in {"depot", "van"} or item.daily_capacity < 1 for item in outlet_list):
-        raise ValueError("Outlets must be depots or vans with positive daily_capacity")
+    if any(item.kind not in {"depot", "van"} for item in outlet_list) or not any(
+        item.total_capacity(total_days) > 0 for item in outlet_list
+    ):
+        raise ValueError("Outlets must be depots or vans with positive campaign capacity")
     root = Path(output_dir); root.mkdir(parents=True, exist_ok=True)
     events_path, summary_path = root / "vaccination_uptake_events.csv", root / "vaccination_uptake_summary.json"
     event_rows: list[dict[str, object]] = []
@@ -280,7 +410,7 @@ def simulate_vaccination_uptake(
         totals: Counter[str] = Counter()
         outlet_totals: Counter[str] = Counter()
         for day in range(total_days):
-            remaining = {outlet.outlet_id: outlet.daily_capacity if outlet.is_open(day) else 0 for outlet in outlet_list}
+            remaining = {outlet.outlet_id: outlet.capacity_on(day) for outlet in outlet_list}
             for row in agents:
                 agent_id = row["agent_id"]
                 if agent_id in vaccinated:
@@ -290,7 +420,7 @@ def simulate_vaccination_uptake(
                     totals["no_visit"] += 1
                     continue
                 outlets_today = [item for item in outlet_list if item.is_open(day)]
-                outlet, distance, mode = _choice(outlets_today, row, rng, remaining)
+                outlet, distance, mode = _choice(outlets_today, row, rng, remaining, model.choice_priors)
                 if outlet is None:
                     totals["unmet_capacity"] += 1
                     event_rows.append({"seed": seed, "day": day, "agent_id": agent_id, "home_latitude": row.get("home_latitude", ""), "home_longitude": row.get("home_longitude", ""), "outlet_id": "", "outlet_kind": "", "outcome": mode, "travel_km": "", "tract_geoid": row.get("tract_geoid", ""), "age_group": row.get("age_group", ""), "race_ethnicity": row.get("race_ethnicity", "")})
@@ -319,7 +449,7 @@ def simulate_vaccination_uptake(
     site_capacity = {
         outlet.outlet_id: {
             "delivered": site_counts[outlet.outlet_id]["vaccinated"],
-            "available": outlet.daily_capacity * sum(outlet.is_open(day) for day in range(total_days)) * len(seed_values),
+            "available": outlet.total_capacity(total_days) * len(seed_values),
         }
         for outlet in outlet_list
     }
@@ -334,4 +464,101 @@ def simulate_vaccination_uptake(
         for field, counts in demographic_counts.items()
     }
     summary_path.write_text(json.dumps({"days": total_days, "seeds": seed_values, "outlets": [item.__dict__ for item in outlet_list], "metrics": metrics, "site_arrivals": {key: dict(value) for key, value in site_counts.items()}, "site_capacity": site_capacity, "vaccinations_by_demographic": {key: dict(value) for key, value in demographic_counts.items()}, "eligible_population_by_demographic": {key: dict(value) for key, value in eligible_by_demographic.items()}, "campaign_uptake_rate_by_demographic": campaign_uptake_rate_by_demographic, "caveat": SYNTHETIC_CAVEAT}, indent=2), encoding="utf-8")
+    return {"events": events_path, "summary": summary_path}
+
+
+def _simulate_vectorized_uptake(
+    population_path: str | Path, behavior_model_path: str | Path,
+    outlets: Iterable[VaccinationOutlet], output_dir: str | Path, *,
+    days: int | None, seeds: Iterable[int], progress: Callable[[int, int], None] | None,
+) -> dict[str, Path]:
+    """Scalable uptake engine; one Python loop per seeker, not per resident-day."""
+    model = load_vaccination_behavior(behavior_model_path)
+    total_days, outlet_list, seed_values = days or model.campaign_horizon_days, list(outlets), list(seeds)
+    if total_days < 1 or not outlet_list or not seed_values:
+        raise ValueError("days, outlets, and seeds must be non-empty")
+    if any(item.kind not in {"depot", "van"} for item in outlet_list) or not any(
+        item.total_capacity(total_days) > 0 for item in outlet_list
+    ):
+        raise ValueError("Outlets must be depots or vans with positive campaign capacity")
+    with Path(population_path).open(newline="", encoding="utf-8-sig") as handle:
+        agents = list(csv.DictReader(handle))
+    required = {"agent_id", "home_longitude", "home_latitude", "vaccinated"}
+    if not agents or required - set(agents[0]):
+        raise ValueError("Population CSV lacks required vaccination simulation columns")
+    root = Path(output_dir); root.mkdir(parents=True, exist_ok=True)
+    events_path, summary_path = root / "vaccination_uptake_events.csv", root / "vaccination_uptake_summary.json"
+    n = len(agents)
+    baseline = np.fromiter((_truth(row.get("vaccinated")) for row in agents), dtype=bool, count=n)
+    eligible_by_demographic = {field: Counter(str(row.get(field) or "unknown") for row, vaccinated in zip(agents, baseline) if not vaccinated) for field in ("tract_geoid", "age_group", "race_ethnicity")}
+    fields = ["seed", "day", "agent_id", "home_latitude", "home_longitude", "outlet_id", "outlet_kind", "outcome", "travel_km", "tract_geoid", "age_group", "race_ethnicity"]
+    totals_by_seed: list[dict[str, float]] = []
+    site_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    demographic_counts = {field: Counter() for field in eligible_by_demographic}
+    total_steps = len(seed_values) * total_days; completed_steps = 0
+    print(f"Running vectorized uptake simulation for {n:,} agents across {len(seed_values)} seed(s) and {total_days} day(s).", flush=True)
+    with events_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields); writer.writeheader()
+        for seed_index, seed in enumerate(seed_values, 1):
+            print(f"ABM seed {seed_index}/{len(seed_values)}: simulating daily uptake.", flush=True)
+            rng, choice_rng = np.random.default_rng(seed), random.Random(seed)
+            # One posterior draw per seed preserves parameter uncertainty while
+            # avoiding an expensive, unidentifiable redraw per person-day.
+            seed_model = VaccinationBehaviorModel(
+                features=model.features,
+                coefficients=[choice_rng.gauss(mean, deviation) for mean, deviation in zip(model.coefficients, model.posterior_std)],
+                posterior_std=[0.0] * len(model.posterior_std),
+                campaign_horizon_days=model.campaign_horizon_days,
+                training_rows=model.training_rows, observed_rate=model.observed_rate, seed=seed,
+                choice_priors=model.choice_priors,
+                access_priors=model.access_priors,
+            )
+            base_hazard = np.fromiter((seed_model.daily_hazard(row) for row in agents), dtype=float, count=n)
+            home_longitudes = np.fromiter((float(row["home_longitude"]) for row in agents), dtype=float, count=n)
+            home_latitudes = np.fromiter((float(row["home_latitude"]) for row in agents), dtype=float, count=n)
+            # Site availability changes only with the campaign calendar, not
+            # the seed; cache each distinct open-site pattern once per seed.
+            access_score_cache: dict[tuple[str, ...], np.ndarray] = {}
+            vaccinated = baseline.copy(); totals: Counter[str] = Counter()
+            for day in range(total_days):
+                remaining = {item.outlet_id: item.capacity_on(day) for item in outlet_list}
+                eligible = ~vaccinated
+                totals["eligible_agent_days"] += int(eligible.sum())
+                open_outlets = tuple(item for item in outlet_list if item.capacity_on(day) > 0)
+                access_key = tuple(item.outlet_id for item in open_outlets)
+                if access_key not in access_score_cache:
+                    access_score_cache[access_key] = _open_site_access_score(
+                        home_longitudes, home_latitudes, open_outlets,
+                        float(seed_model.access_priors["nearby_site_decay_km"]),
+                    )
+                hazard = _access_adjusted_hazard(
+                    base_hazard, np.empty(0), seed_model.access_priors,
+                    access_score=access_score_cache[access_key],
+                )
+                seekers = np.flatnonzero(eligible & (rng.random(n) < hazard))
+                totals["no_visit"] += int(eligible.sum() - len(seekers))
+                # Randomized arrival order preserves the fair capacity race.
+                for index in rng.permutation(seekers):
+                    row = agents[int(index)]
+                    available_today = [item for item in outlet_list if item.is_open(day)]
+                    outlet, distance, outcome = _choice(
+                        available_today, row, choice_rng, remaining, seed_model.choice_priors,
+                    )
+                    common = {"seed": seed, "day": day, "agent_id": row["agent_id"], "home_latitude": row.get("home_latitude", ""), "home_longitude": row.get("home_longitude", ""), "tract_geoid": row.get("tract_geoid", ""), "age_group": row.get("age_group", ""), "race_ethnicity": row.get("race_ethnicity", "")}
+                    if outlet is None:
+                        totals["unmet_capacity"] += 1
+                        writer.writerow(common | {"outlet_id": "", "outlet_kind": "", "outcome": outcome, "travel_km": ""})
+                        continue
+                    remaining[outlet.outlet_id] -= 1; vaccinated[index] = True; totals["vaccinated"] += 1
+                    writer.writerow(common | {"outlet_id": outlet.outlet_id, "outlet_kind": outlet.kind, "outcome": outcome, "travel_km": f"{distance:.6f}"})
+                    site_counts[outlet.outlet_id]["arrivals"] += 1; site_counts[outlet.outlet_id]["vaccinated"] += 1
+                    for field, counter in demographic_counts.items(): counter[str(row.get(field) or "unknown")] += 1
+                completed_steps += 1; _progress("ABM uptake", completed_steps, total_steps)
+                if progress is not None: progress(completed_steps, total_steps)
+            totals_by_seed.append({key: float(totals[key]) for key in ("eligible_agent_days", "vaccinated", "no_visit", "unmet_capacity")})
+    metrics = {key: {"mean": float(np.mean([run[key] for run in totals_by_seed])), "low": float(np.quantile([run[key] for run in totals_by_seed], .025)), "high": float(np.quantile([run[key] for run in totals_by_seed], .975))} for key in ("vaccinated", "no_visit", "unmet_capacity")}
+    capacity = {item.outlet_id: {"delivered": site_counts[item.outlet_id]["vaccinated"], "available": item.total_capacity(total_days) * len(seed_values)} for item in outlet_list}
+    for value in capacity.values(): value["utilization"] = value["delivered"] / value["available"] if value["available"] else 0.0
+    uptake_rates = {field: {value: count / (eligible_by_demographic[field][value] * len(seed_values)) for value, count in counts.items() if eligible_by_demographic[field][value]} for field, counts in demographic_counts.items()}
+    summary_path.write_text(json.dumps({"days": total_days, "seeds": seed_values, "engine": "vectorized-streaming-v1", "outlets": [item.__dict__ for item in outlet_list], "metrics": metrics, "site_arrivals": {key: dict(value) for key, value in site_counts.items()}, "site_capacity": capacity, "vaccinations_by_demographic": {key: dict(value) for key, value in demographic_counts.items()}, "eligible_population_by_demographic": {key: dict(value) for key, value in eligible_by_demographic.items()}, "campaign_uptake_rate_by_demographic": uptake_rates, "caveat": SYNTHETIC_CAVEAT}, indent=2), encoding="utf-8")
     return {"events": events_path, "summary": summary_path}
