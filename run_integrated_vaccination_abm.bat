@@ -1,11 +1,22 @@
 @echo off
 setlocal
-set "REQUEST_JSON=data\deployment\split_triangle\triangle_08\abm_uptake_request.json"
-set "ROAD_EDGES_CSV=output\Hinds_County_MS_need_abm\need_webgl_edges.csv"
+cd /d "%~dp0"
+if "%~2"=="" goto :usage
+set "REQUEST_JSON=%~1"
+set "ROAD_EDGES_CSV=%~2"
+set "DAYS=%~3"
+set "AGENTS=%~4"
+if not defined DAYS set "DAYS=7"
+if not defined AGENTS set "AGENTS=1000"
 set "PYTHON=.venv\Scripts\python.exe"
-%PYTHON% -m vaxim.abm.integrated_vaccination "%REQUEST_JSON%" --road-edges "%ROAD_EDGES_CSV%" --integrated-days 7 --integrated-agents 1000
+if not exist "%PYTHON%" exit /b 1
+if not exist "%REQUEST_JSON%" exit /b 1
+if not exist "%ROAD_EDGES_CSV%" exit /b 1
+"%PYTHON%" -m vaxim.abm.integrated_vaccination "%REQUEST_JSON%" --road-edges "%ROAD_EDGES_CSV%" --integrated-days %DAYS% --integrated-agents %AGENTS%
 if errorlevel 1 exit /b 1
-for %%I in ("%REQUEST_JSON%") do set "OUTPUT_DIR=%%~dpIabm_uptake"
-start "" "%OUTPUT_DIR%\vaccination_uptake_map.html"
-start "" "%OUTPUT_DIR%\integrated_animation.html"
-endlocal
+echo Finished. Serve the output directory printed above over HTTP to view its maps.
+exit /b 0
+
+:usage
+echo Usage: %~nx0 REQUEST_JSON ROAD_EDGES_CSV [DAYS] [DISPLAY_AGENTS]
+exit /b 2

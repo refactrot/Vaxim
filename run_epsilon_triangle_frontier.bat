@@ -1,5 +1,6 @@
 @echo off
 setlocal EnableExtensions
+cd /d "%~dp0"
 
 REM Usage: run_epsilon_triangle_frontier.bat "County Name" ST [K_MIN] [K_MAX] [ROUTINE_COVERAGE] [MUA_COVERAGE] [MIN_VAN_SEPARATION_KM]
 if "%~1"=="" goto :usage

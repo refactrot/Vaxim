@@ -1,0 +1,2 @@
+# Editable package, runtime dependencies, tests, and notebook kernel.
+-e .[dev]

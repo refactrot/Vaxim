@@ -2,7 +2,6 @@
 
 from typing import Any
 
-from .preprocessing.data_downloader import DatasetDownloader, DownloadError
 
 __all__ = [
     "DatasetDownloader",
@@ -25,6 +24,9 @@ __all__ = [
 def __getattr__(name: str) -> Any:
     """Load population-generation classes lazily for clean module execution."""
 
+    if name in {"DatasetDownloader", "DownloadError"}:
+        from .preprocessing import data_downloader
+        return getattr(data_downloader, name)
     if name in {"PopulationGenerationError", "SyntheticPopulationGenerator"}:
         from .preprocessing.population_generator import (
             PopulationGenerationError,

@@ -1,5 +1,6 @@
 @echo off
 setlocal EnableExtensions
+cd /d "%~dp0"
 
 REM Usage: run_split_fleet_optimizer.bat "County Name" ST K_MIN K_MAX [MUA_FRACTION] [MIN_VAN_SEPARATION_KM]
 if "%~4"=="" goto :usage

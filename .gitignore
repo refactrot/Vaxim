@@ -1,21 +1,34 @@
+# Local credentials (keep the setup template)
 .env
-tmp/
-data/*
-data/validation/*
-!data/validation/chicago_west_side_mobile_campaign.json
-__pycache__/
-tests/*
-!tests/test_mobile_van_optimizer.py
-!tests/test_routing.py
-!tests/test_data_downloader.py
-!tests/test_route_visualization.py
-!tests/test_picture_tint.py
-!tests/test_vaxim_ui.py
-!tests/test_master_specialist_runtime.py
+.env.*
+!.env.example
+
+# Python environments, bytecode, and tool caches
 .venv/
-.vaxim/
-output/
-.test*/
-evaluation/artifacts/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
+build/
+dist/
+*.egg-info/
+
+# Downloaded inputs, durable local scenarios, and generated results
 data/
-styling/
+/.vaxim/
+output/
+/tmp/
+/.test*/
+/evaluation/artifacts/
+/evaluation/styling/
+/training/artifacts/
+
+# Desktop metadata
+.DS_Store
+Thumbs.db

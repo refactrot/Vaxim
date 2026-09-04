@@ -1,6 +1,6 @@
 """Road-routed WebGL viewer for :mod:`vaxim.abm` tick output.
 
-The generated HTML uses MapLibre and deck.gl from their public CDNs. Serve its
+The generated HTML uses the bundled MapLibre and deck.gl assets. Serve its
 directory over HTTP (for example ``python -m http.server``) so the browser can
 load the adjacent JSON payload.
 """

@@ -26,13 +26,13 @@ from .runtime import AgentContext, ScenarioToolRegistry, SpecialistResult, Speci
 from .commands import CommandAdapter
 
 _OPTIMIZER_EXPORTS = {
-    "CampaignInput", "EpsilonTriangleProfile", "EpsilonTriangleResult", "MobileVaccinationOptimizer", "OptimizationError",
+    "EpsilonTriangleProfile", "EpsilonTriangleResult", "MobileVaccinationOptimizer", "OptimizationError",
     "build_distance_lookup", "find_min_radius", "generate_pareto_frontier",
     "geodesic_distance_km", "load_client_activity_locations", "run_epsilon_triangle_frontier", "run_optimizer",
-    "solve_set_cover", "write_epsilon_triangle_csv", "write_frontier_csv", "optimize_vaccination",
+    "solve_set_cover", "write_epsilon_triangle_csv", "write_frontier_csv",
 }
 _ADAPTER_EXPORTS = {
-    "development_optimizer", "development_simulator", "production_optimizer",
+    "development_optimizer", "development_simulator",
     "vaxim_population_loader",
 }
 

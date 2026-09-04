@@ -24,7 +24,6 @@ from .terminal import MasterTerminal
 
 
 UI_ROOT = Path(__file__).with_name("ui")
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
 VISUALIZATION_ORDER = ("population", "candidates", "routes", "animation", "uptake", "abm")
 VISUALIZATION_LABELS = {
     "population": "Population",
@@ -542,12 +541,8 @@ def create_app(
 
     @app.get("/assets/{asset_name}")
     def asset(asset_name: str):
-        path = (
-            PROJECT_ROOT / asset_name
-            if asset_name in {"vaxim_logo.png", "favicon.png", "mini_logo.png"}
-            else UI_ROOT / asset_name
-        )
-        if not path.is_file() or path.parent not in {UI_ROOT, PROJECT_ROOT}:
+        path = UI_ROOT / asset_name
+        if not path.is_file() or path.parent != UI_ROOT:
             raise HTTPException(404)
         return FileResponse(path)
 

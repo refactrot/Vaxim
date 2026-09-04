@@ -37,18 +37,18 @@ if not exist "%PYTHON%" (
 
 echo.
 echo [1/7] Downloading or reusing population-generation inputs for %COUNTY%, %STATE%...
-"%PYTHON%" -c "from vaxim.preprocessing.data_downloader import DatasetDownloader; import sys; print(DatasetDownloader('data').download_census_tract_geometries(county=sys.argv[1], state=sys.argv[2]))" "%COUNTY%" "%STATE%"
+"%PYTHON%" -m vaxim.preprocessing.data_downloader --county "%COUNTY%" --state "%STATE%"
 if errorlevel 1 goto :error
 
 echo.
 echo [2/7] Generating the synthetic population...
 if defined POPULATION_SIZE (
   echo Limiting synthetic population to %POPULATION_SIZE% agents.
-  set "POPULATION_ARG=--population %POPULATION_SIZE%"
+  set "POPULATION_ARG=%POPULATION_SIZE%"
 ) else (
   set "POPULATION_ARG="
 )
-"%PYTHON%" tests\pop_gen.py --county "%COUNTY%" --state "%STATE%" --output "%POPULATION_CSV%" %POPULATION_ARG%
+"%PYTHON%" -m vaxim.preprocessing.population_generator "%COUNTY%" "%STATE%" %POPULATION_ARG% --output "%POPULATION_CSV%"
 if errorlevel 1 goto :error
 
 echo.

@@ -1,5 +1,7 @@
 @echo off
 setlocal
+cd /d "%~dp0"
+if "%~2"=="" goto :usage
 
 rem ---- Edit these constants --------------------------------------------------
 set "COUNTY=%~1"
@@ -20,12 +22,12 @@ if not exist "%PYTHON%" (
 
 echo.
 echo [1/4] Downloading data for %COUNTY%, %STATE%...
-"%PYTHON%" tests\test_data_downloader.py --county "%COUNTY%" --state "%STATE%"
+"%PYTHON%" -m vaxim.preprocessing.data_downloader --county "%COUNTY%" --state "%STATE%"
 if errorlevel 1 goto :error
 
 echo.
 echo [2/4] Generating the synthetic population...
-"%PYTHON%" tests\pop_gen.py --county "%COUNTY%" --state "%STATE%" --output "%POPULATION_CSV%"
+"%PYTHON%" -m vaxim.preprocessing.population_generator "%COUNTY%" "%STATE%" --output "%POPULATION_CSV%"
 if errorlevel 1 goto :error
 
 echo.
@@ -45,3 +47,7 @@ exit /b 0
 echo.
 echo Pipeline stopped because a step failed.
 exit /b 1
+
+:usage
+echo Usage: %~nx0 "County Name" ST
+exit /b 2

@@ -66,13 +66,14 @@ def _cached_county_exists(place: str, state: str) -> bool:
         return False
     county_key = re.sub(r"[^a-z0-9]+", "_", place.casefold()).strip("_")
     state_key = state.upper()
-    data_root = Path(__file__).resolve().parents[2] / "data"
+    data_root = Path("data")
     patterns = (
         f"{county_key}_{state_key}_tracts.geojson",
         f"{county_key}_{state_key}_boundary.json",
         f"{county_key}_{state_key}_synthetic_population.csv",
     )
-    return any(any(data_root.rglob(pattern)) for pattern in patterns)
+    wanted = {name.casefold() for name in patterns}
+    return any(path.name.casefold() in wanted and path.is_file() for path in data_root.rglob("*"))
 
 
 class VaccineEligibilityChecker:

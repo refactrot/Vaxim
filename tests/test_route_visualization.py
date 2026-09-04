@@ -13,19 +13,8 @@ from vaxim.progress import reporting_to
 
 
 def _load_visualizations_module():
-    # Route-map generation does not use Matplotlib; provide a tiny stand-in so
-    # this focused test does not require the plot-rendering dependency.
-    matplotlib = types.ModuleType("matplotlib")
-    matplotlib.use = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
-    pyplot = types.ModuleType("matplotlib.pyplot")
-    sys.modules.setdefault("matplotlib", matplotlib)
-    sys.modules.setdefault("matplotlib.pyplot", pyplot)
-    source = Path(__file__).parents[1] / "vaxim" / "deployment" / "visualizations.py"
-    spec = importlib.util.spec_from_file_location("vaxim_route_map_test", source)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    from vaxim.visualization import route_maps
+    return route_maps
 
 
 class RouteVisualizationTests(unittest.TestCase):

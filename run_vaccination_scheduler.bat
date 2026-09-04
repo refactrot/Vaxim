@@ -1,7 +1,8 @@
 @echo off
 setlocal EnableExtensions
+cd /d "%~dp0"
 
-REM Usage: run_vaccination_scheduler.bat "County Name" ST SITE_PLAN_K [VAN_COUNT] [START_DATE] [HORIZON_DAYS] [VAN_CAPACITY] [SERVICE_MINUTES]
+REM Usage: run_vaccination_scheduler.bat "County Name" ST SITE_PLAN_K VAN_COUNT START_DATE [HORIZON_DAYS] [VAN_CAPACITY] [SERVICE_MINUTES]
 if "%~3"=="" goto :usage
 
 set "COUNTY=%~1"
@@ -13,7 +14,10 @@ set "HORIZON_DAYS=%~6"
 set "VAN_CAPACITY=%~7"
 set "SERVICE_MINUTES=%~8"
 if "%VAN_COUNT%"=="" set "VAN_COUNT=5"
-if "%START_DATE%"=="" set "START_DATE=2026-09-01"
+if "%START_DATE%"=="" (
+  echo START_DATE is required. Supply the campaign date in YYYY-MM-DD format.
+  goto :usage
+)
 if "%HORIZON_DAYS%"=="" set "HORIZON_DAYS=30"
 if "%VAN_CAPACITY%"=="" set "VAN_CAPACITY=1000"
 if "%SERVICE_MINUTES%"=="" set "SERVICE_MINUTES=120"
@@ -73,7 +77,7 @@ echo Map: %MAP%
 exit /b 0
 
 :usage
-echo Usage: %~nx0 "County Name" ST SITE_PLAN_K [VAN_COUNT] [START_DATE] [HORIZON_DAYS] [VAN_CAPACITY] [SERVICE_MINUTES]
+echo Usage: %~nx0 "County Name" ST SITE_PLAN_K VAN_COUNT START_DATE [HORIZON_DAYS] [VAN_CAPACITY] [SERVICE_MINUTES]
 echo SITE_PLAN_K selects the previously optimized location plan; it is not the fleet size.
 echo VAN_COUNT is the number of vans to schedule and defaults to 5.
 echo Example: %~nx0 "Hinds County" MS 16 5 2026-09-01 30 1000 120

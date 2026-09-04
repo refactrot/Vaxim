@@ -1,5 +1,28 @@
 # Vaxim
 
+Vaxim builds synthetic adult populations, assigns mobility, places mobile
+vaccination sites, schedules vans, and simulates uptake. Results describe
+planning scenarios under explicit assumptions, not operational forecasts.
+
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `vaxim/preprocessing/` | Public-data acquisition and synthetic populations |
+| `vaxim/mobility/` | NHTS diary assignment, POI catalogs, and validation |
+| `vaxim/deployment/` | Scenario state, agents, jobs, placement, and browser UI |
+| `vaxim/routing.py`, `vaxim/routing_cli.py` | Van scheduling and routing CLI |
+| `vaxim/abm/` | Need-based mobility, uptake, calibration, and animation |
+| `vaxim/abm/_vendor/` | Required bundled renderer and browser assets |
+| `vaxim/visualization/` | Population and uptake-validation maps |
+| `evaluation/` | Research and evaluation notebooks |
+| `training/` | Synthetic uptake-proxy training |
+| `tests/` | Offline automated regression tests |
+| `scripts/` | Manual provider smoke check and environment snapshot utility |
+| `data/`, `output/`, `.vaxim/` | Ignored downloads, generated outputs, and saved scenarios |
+
+See [repository review](docs/repository-review.md) for the completed cleanup and verification results.
+
 ## Unified map and chat interface
 
 Vaxim's local browser interface keeps the generated maps and the master-agent
@@ -16,7 +39,7 @@ Windows:
 
 ```console
 py -3.12 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m pip install -e .
 copy .env.example .env
 .venv\Scripts\python.exe run_vaxim_ui.py
 ```
@@ -25,10 +48,14 @@ macOS or Linux:
 
 ```console
 python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install -e .
 cp .env.example .env
 .venv/bin/python run_vaxim_ui.py
 ```
+
+The remaining `python` examples assume this environment is activated (or that
+you substitute its Python executable). Multiline examples using `\` are POSIX
+shell syntax; on Windows, run them as a single line.
 
 Before launching, replace the placeholder values in `.env`. `GROQ_API_KEY` is
 the normal chat-model key. `GEMINI_API_KEY` provides chat fallback and powers
@@ -162,88 +189,27 @@ For a graph path between two ``(latitude, longitude)`` points, call
 It snaps both coordinates to the nearest graph nodes and returns the ordered
 directed OSM node IDs using A* with `length_meters` as cost.
 
-## Mobile vaccination campaign inventory
+## Public-data acquisition
 
-`DatasetDownloader` is the single API-backed acquisition module. It caches ACS,
-LODES, NPPES, and OSM inputs, including the city POI candidate universe. It
-records source artifacts but does not fabricate site approval or capacity:
+`DatasetDownloader` downloads ACS, NPS, CDC, PUMS, LODES, Overture, OSM,
+NHTS, and HRSA inputs. It uses `python-dotenv` for configuration and the
+`overturemaps` command installed by the runtime requirements for housing exports.
 
-```python
-from vaxim.preprocessing.data_downloader import DatasetDownloader
+Use `download_osm_parking_locations(county=..., state=...)` and
+`download_osm_healthcare_locations(county=..., state=...)` for the current
+placement inventories. Downloaded sites are candidate evidence, not venue
+approvals or verified operating capacities. The retired campaign-inventory
+API and its nonfunctional adapter have been removed.
 
-raw = DatasetDownloader("data", census_api_key="...").download_vaccination_poi_candidates(
-    city="Seattle", state="WA"
-)
-```
-
-Transform the checked raw inputs and local operating data into an auditable JSON
-inventory, then pass its path as `DeploymentRequest.optimizer_data_path`. The
-minimum operational schema is:
-
-```json
-{
-  "provenance": [{"source": "ACS 2024", "version": "2024", "retrieved_at": "...", "geographic_vintage": "2024"}],
-  "demand_cells": [{"id": "53033000100", "latitude": 47.61, "longitude": -122.33, "expected_demand": 120, "upper_demand": 150, "groups": {"priority": 55}, "travel_burden_score": 0.8, "hpsa_designated": true}],
-  "depots": [{"id": "hospital-1", "latitude": 47.61, "longitude": -122.34, "source_id": "CMS:123"}],
-  "mobile_stops": [{"id": "library-1", "latitude": 47.60, "longitude": -122.31, "source_id": "OSM:node/1", "max_doses_per_day": 80, "approved": false}],
-  "mobile_vans": [{"id": "van-1", "daily_dose_capacity": 80, "route_minutes_limit": 480, "cold_chain_minutes_limit": 420}],
-  "travel_times": {"source": "road router", "geographic_vintage": "2026-08", "minutes": {"hospital-1|library-1": 12, "53033000100|library-1": 8}}
-}
-```
-
-Every depot and mobile stop must have a source ID (for example, `CMS:...` or
-`OSM:node/...`). The solver never uses a demand-cell centroid or arbitrary road
-coordinate as a stop. Candidate POIs are not venue approvals; selected public
-POIs are reported as `proposed_pending_operator_approval`.
-
-The optimizer returns up to three **distinct non-dominated** resource, balanced,
-and equity/desert plans. Each starts and ends at a user-designated depot and is
-constrained by daily capacity, availability, route duration, cold chain,
-resident travel time, coverage, protected-group equity, and desert coverage.
-
-For a manual local run, provide a campaign JSON and an existing synthetic
-population CSV. The batch file defaults to the reproducible Chicago West Side
-fixture and writes mobile route-plan JSON:
+To acquire population inputs from the command line:
 
 ```console
-run_manual_optimizer.bat Chicago IL measles data\validation\chicago_west_side_mobile_campaign.json data\chicago_il_synthetic_population.csv 2 2 stroger-hospital lawndale-community-stop
+python -m vaxim.preprocessing.data_downloader --county "King County" --state WA
 ```
 
-Run `run_manual_optimizer.bat` with no parameters to test the included Chicago
-West Side fixture with two vans over two days. The fixture is planning support,
-not an approved deployment schedule.
-
-To download and parse every usable mapped POI for a city, call the existing
-data downloader. It fetches OSM and NPPES itself through their APIs and writes
-the normalized candidate JSON/CSV under `data/web/optimizer`:
-
-```python
-from vaxim.preprocessing.data_downloader import DatasetDownloader
-
-paths = DatasetDownloader("data").download_vaccination_poi_candidates(
-    city="Chicago", state="IL", permanent_capacity_per_day=75,
-    temporary_capacity_per_day=150,
-)
-```
-
-This parses all supported OSM POIs with coordinates and produces both a
-normalized POI JSON and CSV. Standard NPPES records lacking coordinates are
-retained as downloaded evidence but are not guessed or road-geocoded. The
-capacity values are explicit scenario assumptions and all mapped candidates
-remain unapproved until confirmed by the operator.
-
-The optional final parameters are profile (`resource`, `balanced`, or
-`equity_coverage`), mobile units, coverage target, protected groups, budget, and
-equity floor, in that order.
-
-The interactive interface is `vaxim/deployment/terminal.py`. Specialist
-contracts and dispatch are in `vaxim/deployment/agents.py`, the guarded shared
-runtime is in `vaxim/deployment/runtime.py`, deterministic slash-command
-translation is in `vaxim/deployment/commands.py`, and durable state lives only
-in `vaxim/deployment/scenario.py`.
-
-`DatasetDownloader` fetches and caches the raw public inputs discussed for the
-Vaxim population-generation pipeline. It uses only Python's standard library.
+Add `--refresh` to replace the requested source files without deleting other
+counties' cached inputs. Shared state/national source files may also be refreshed
+when requested by that county workflow.
 
 ```python
 from vaxim import DatasetDownloader
@@ -262,8 +228,9 @@ osm_file = downloader.download_osm_residential_buildings(county="Fairfax County"
 ```
 
 Instead of passing the Census key directly, set the `CENSUS_API_KEY`
-environment variable. Existing non-empty files are reused by default; pass
-`overwrite=True` to refresh them.
+environment variable. Individual download methods generally reuse non-empty
+cached files unless `overwrite=True` is supplied. `download_all()` follows
+the same rule and preserves unrelated county files in `data/web`.
 
 To invoke the population-generation sources for a county, set
 `CENSUS_API_KEY` and call `download_all(county="Fairfax County", state="VA")`.
@@ -288,7 +255,8 @@ activities = downloader.download_osm_activity_locations(county="Fairfax County",
 
 ACS PUMS supplies employment/school role and insurance variables. LODES
 supplies block-level residence-to-workplace flows;
-OSM supplies candidate home, school, and workplace features. Later pipeline
+Overture supplies preferred housing locations, with OSM residential buildings
+as fallback; OSM also supplies school and workplace features. Later pipeline
 stages synthesize the actual
 `home_id` and `work_id` values from these raw sources.
 
@@ -305,8 +273,8 @@ CSV row per synthetic adult. The output includes the NPS health-behavior fields
 alongside canonical demographic fields and census tract IDs. It then adds
 `role`, `home_id`, `work_id`, and `health_insured`
 from the extended public datasets downloaded by `DatasetDownloader`.
-This implements the workflow in [Von Hoene et al. (2025)](https://doi.org/10.1371/journal.pcbi.1012439)
-and its companion population-generation repository.
+The fitting stages are implemented locally in
+`vaxim/preprocessing/population_generator.py`; no sibling checkout is required.
 
 ```python
 from vaxim import SyntheticPopulationGenerator
@@ -345,8 +313,8 @@ Extended attributes are generated as follows:
 - `role` and the individual insurance propensity use weighted ACS PUMS person
   records. Roles are `worker`, `student`, `student_worker`, `unemployed`,
   `homemaker`, `retired`, or `not_in_labor_force`.
-- `home_id` identifies an OSM residential building assigned within the agent's
-  census tract. `home_latitude` and `home_longitude` contain that building's
+- `home_id` identifies a residential location assigned within the agent's
+  census tract, using Overture housing where available and OSM buildings as fallback. `home_latitude` and `home_longitude` contain that building's
   centroid, and every repeated `home_id` has the same coordinates. When a tract
   has no mapped residential building, the nearest mapped residential building
   is used. These are synthetic assignments, not respondents' street addresses.
@@ -503,8 +471,8 @@ Generate the road-routed interactive WebGL viewer after a simulation by passing
 the tick trace and Vaxim's directed OSM road-edge CSV. It animates agents along
 shortest road paths, supports selecting/following an agent, and includes a
 click-scrubbable SEIRD chart. Keep the generated HTML and JSON together and
-serve their directory over HTTP; the viewer loads MapLibre, deck.gl, and map
-tiles from the internet.
+serve their directory over HTTP. MapLibre and deck.gl assets are bundled
+locally and copied beside the viewer; basemap tiles still require internet access.
 
 ```console
 python -m vaxim.abm.visualization output/chicago_need_abm/need_agent_ticks.csv data/web/osm/Cook_County_IL_road_edges.csv --population data/chicago_il_synthetic_population.csv --output output/chicago_need_abm/need_webgl.html
@@ -515,23 +483,28 @@ The viewer defaults to a 1,000-agent display sample. With `--population`, it
 uses deterministic stratified sampling across tract, age group, sex, and
 race/ethnicity; pass `--seed` to reproduce or vary that display sample.
 
-On Windows, [run_need_based_abm.bat](run_need_based_abm.bat) runs the complete
-population-to-WebGL workflow. Edit its scenario section to choose matching
-population, POI catalog, road-edge, output, and optional YAML config paths.
+On Windows, [run_need_based_abm.bat](run_need_based_abm.bat) runs the ABM and
+viewer using explicit input paths:
+
+```console
+run_need_based_abm.bat POPULATION_CSV POI_CSV ROAD_EDGES_CSV OUTPUT_DIR [DAYS] [CONFIG_YAML] [POPULATION_LIMIT]
+```
+
+Inputs must already exist; the defaults are seven days and a 1,000-agent trace.
 
 For the mixed uptake experiment, [run_integrated_vaccination_abm.bat](run_integrated_vaccination_abm.bat)
 runs nine full-population uptake-only seeds plus one 1,000-agent, seven-day
-vaccination-and-SEIRD animation seed. Edit its request, POI, and road-edge
-paths before running it.
+vaccination-and-SEIRD animation seed:
 
-On Windows, [run_weekly_mobility.bat](run_weekly_mobility.bat) performs the
-download, seven-day assignment, and NHTS validation figure in one run. Edit
-`COUNTY`, `STATE`, and `POPULATION_CSV` at the top of the file. It resolves
-the CBSA automatically, using the national NHTS fallback where needed.
+```console
+run_integrated_vaccination_abm.bat REQUEST_JSON ROAD_EDGES_CSV [DAYS] [DISPLAY_AGENTS]
+```
+
+Serve the reported output directory over HTTP to open the generated viewers.
 
 ## Mobile vaccination-van placement
 
-`vaxim.deployment.optimizer` implements the paper's ClientCover Search model
+`vaxim.deployment.optimizer` implements a ClientCover radius-search model
 for a completed weekly mobility run. An agent is covered if any activity POI
 they visit is within the selected geodesic radius of an existing healthcare
 location or a selected non-garage parking location. Healthcare locations are
@@ -578,11 +551,12 @@ Use `--disable-clustering` to preserve original activity locations while
 letting the spatial index handle large inputs; the full pipeline uses this
 mode by default.
 
-The full pipeline also writes sensitivity frontiers for 100% routine-path
+Passing `--sensitivity-analysis` to the optimizer CLI additionally writes sensitivity frontiers for 100% routine-path
 coverage and for the configured coverage target without fixed healthcare
 coverage. `coverage_concentration.csv` reports, for each solution, how many
 serviced activity POIs greedily account for 95% of physically covered clients.
-The full pipeline sets a 30-second CP-SAT limit for each radius test; a
+The full pipeline does not enable sensitivity analysis by default. It sets a
+30-second CP-SAT limit for each radius test (not for the entire workflow); a
 `FEASIBLE` status is a valid solution that was not proven minimum within that
 limit, while `OPTIMAL` is proven minimum.
 
@@ -609,11 +583,6 @@ generate_optimizer_map(
 )
 ```
 
-On Windows, [run_mobile_van_optimizer.bat](run_mobile_van_optimizer.bat) runs
-the inventory download/reuse, Pareto optimization, CSV export, and map step
-after the weekly mobility files exist. Edit its county, input paths, budget
-range, coverage target, and map row at the top.
-
 For a fresh county, [run_full_mobile_van_pipeline.bat](run_full_mobile_van_pipeline.bat)
 runs the complete population, weekly mobility, validation, facility-download,
 optimizer, and map workflow. Provide the county and state; optional arguments
@@ -631,3 +600,62 @@ For a bounded pilot in a large county, pass a sixth population-size argument:
 ```console
 run_full_mobile_van_pipeline.bat "Cook County" IL 1 6 0.95 10000
 ```
+
+## Tests and evaluation notebooks
+
+Install the additional development dependencies into the same environment:
+
+```console
+python -m pip install -r requirements-dev.txt
+python -m pip check
+python -m pytest
+```
+
+Open the notebooks in `evaluation/` with a notebook-capable editor and select
+this environment's Python kernel. Read each notebook's configuration before
+running: county data and saved artifacts are generated locally, and some
+notebooks call live data/model providers. The notebooks are not offline tests.
+
+The test suite uses temporary fixtures and requires no live provider calls.
+The manual Groq check is `python scripts/groq_smoke.py`; it requires a configured
+API key and makes a real model request.
+
+## Installation and reproducibility
+
+`pyproject.toml` supports editable installs and wheels on Python 3.12. Installing
+the package also provides `vaxim-ui`, `vaxim-terminal`, `vaxim-download`, and
+`vaxim-population` commands. UI images, ABM configuration, and the bundled
+renderer assets are included in the wheel. Relative data/output paths are
+resolved from your working directory.
+
+`requirements.txt` contains runtime version ranges. The development extra
+(`requirements-dev.txt`) installs tests and a notebook kernel.
+[requirements-lock-windows-py312.txt](requirements-lock-windows-py312.txt) records
+the tested Windows/Python 3.12 dependency versions, including transitive,
+development, and build dependencies. It is a platform-specific version snapshot,
+not a cross-platform or hash-verified lockfile. For that environment:
+
+```console
+python -m pip install -r requirements-lock-windows-py312.txt
+python -m pip install --no-deps --no-build-isolation -e .
+python -m pytest
+```
+
+After an intentional dependency update, regenerate the snapshot using:
+
+```console
+python scripts/snapshot_requirements.py --output requirements-lock-windows-py312.txt
+```
+
+Retain inputs, seeds, configuration, and outputs alongside the environment
+snapshot for research reproducibility. New training artifacts stay local under
+`training/artifacts/`; they are no longer tracked in Git.
+
+The routing launcher requires an explicit campaign date:
+
+```console
+run_vaccination_scheduler.bat "County Name" ST SITE_PLAN_K VAN_COUNT START_DATE [HORIZON_DAYS] [VAN_CAPACITY] [SERVICE_MINUTES]
+```
+
+See [architecture](docs/architecture.md) for module ownership and supported
+compatibility imports.
