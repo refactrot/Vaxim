@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.youtube.com/watch?v=hg627re2K2Y">Watch the full film</a> · Read the paper (forthcoming)
+  <a href="https://www.youtube.com/watch?v=hg627re2K2Y">Watch the full film</a> · Read the paper (under publication)
 </p>
 
 **First Place, Track B — ACM SIGSPATIAL OASIS 2026**
@@ -16,7 +16,7 @@ With a limited fleet, every stop affects who can get vaccinated close to home or
 
 ## How it works
 
-A chat-based AI planner coordinates specialist tools and saves their outputs to the current scenario.
+A ReAct-style AI Agent coordinates specialist tools and saves their outputs to the current scenario through natural-language interactions with the user.
 
 1. **Build a synthetic county population.** Census data inform resident profiles, and National Household Travel Survey patterns guide simulated trips to workplaces and other destinations mapped in OpenStreetMap.
 2. **Compare sites and schedule vans.** A CP-SAT optimizer looks for stops near places residents already visit, while spatial clustering identifies stops near homes in federally designated Medically Underserved Areas. Once the planner selects a site plan, Vaxim schedules the vans within the specified capacity limits.
