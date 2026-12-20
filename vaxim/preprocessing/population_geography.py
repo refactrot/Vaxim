@@ -9,6 +9,7 @@ from typing import Iterable, Mapping, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from vaxim.network import full_jitter_delay
 from .data_downloader import DatasetDownloader
 from .population_types import PopulationGenerationError
 
@@ -523,7 +524,7 @@ class PopulationGeography:
             except (HTTPError, URLError, OSError, json.JSONDecodeError) as exc:
                 last_error = exc
                 if attempt < self.retries:
-                    time.sleep(min(2 ** (attempt - 1), 4))
+                    time.sleep(full_jitter_delay(attempt))
         raise PopulationGenerationError(
             f"Failed to retrieve required geographic data after {self.retries} attempts: "
             f"{last_error}"

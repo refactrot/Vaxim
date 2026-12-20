@@ -48,6 +48,18 @@ class MuaPlacementInfeasibility(OptimizationError):
         )
 
 
+class NoAdditionalMuaPlacementNeeded(OptimizationError):
+    """Existing healthcare already meets the configured MUA/P access rule."""
+
+    def __init__(self, *, total_residents: int, service_km: float):
+        self.total_residents = total_residents
+        self.service_km = service_km
+        super().__init__(
+            f"All {total_residents:,} MUA residents are within {service_km:g} km of existing healthcare; "
+            "no additional MUA van placement is needed"
+        )
+
+
 def _print_progress(label: str, current: int, total: int, *, last: int = -1) -> int:
     """Render a compact progress bar and return the last displayed percentage."""
     percent = int(100 * current / total) if total else 100
@@ -425,8 +437,9 @@ def optimize_mua_frontier(*, county: str, state: str, population_csv: str | Path
     total_residents = sum(residents for _home, residents in homes.values())
     residual_homes, healthcare_served_residents = _homes_outside_healthcare_service(homes, healthcare)
     if not residual_homes:
-        raise OptimizationError(
-            f"All {total_residents:,} MUA residents are within {DEFAULT_HEALTHCARE_SERVICE_KM:g} km of existing healthcare; no additional MUA van placement is needed"
+        raise NoAdditionalMuaPlacementNeeded(
+            total_residents=total_residents,
+            service_km=DEFAULT_HEALTHCARE_SERVICE_KM,
         )
     residual_residents = total_residents - healthcare_served_residents
     print(

@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 
 from vaxim.deployment.demand_estimation import estimate_mobile_van_demand
-from vaxim.deployment.mua_optimizer import optimize_mua_frontier
+from vaxim.deployment.mua_optimizer import NoAdditionalMuaPlacementNeeded, optimize_mua_frontier
 from vaxim.deployment.optimizer import DEFAULT_MIN_VAN_SEPARATION_KM, EPSILON_TRIANGLE_PROFILES, EpsilonTriangleProfile, MobileVaccinationOptimizer, OptimizationError, prepare_mobile_van_optimizer, run_optimizer
 from vaxim.deployment.visualizations import generate_epsilon_triangle_map, generate_split_fleet_slider_map, generate_split_triangle_tradeoff_plots
 from vaxim.preprocessing.data_downloader import DatasetDownloader
@@ -30,9 +30,42 @@ def split_fleet_budget(total_van_budget: int, mua_van_fraction: float) -> tuple[
     return total_van_budget - mua_vans, mua_vans
 
 
+def _write_no_incremental_mua_solution(
+    output_csv: Path, *, requested_vans: int, total_residents: int, service_km: float,
+) -> None:
+    """Record an intentional zero-van MUA allocation for split-fleet outputs."""
+
+    fields = (
+        "solution_id", "budget", "requested_mobile_van_count", "mobile_van_count",
+        "allocation_status", "infeasibility_reason", "radius_km", "mua_covered_residents",
+        "mua_target_residents", "mua_total_residents", "mua_existing_healthcare_served_residents",
+        "mua_residual_residents", "solver_status", "site_id", "longitude", "latitude",
+    )
+    with output_csv.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerow({
+            "solution_id": f"mua_k{requested_vans}_no_incremental_need",
+            "budget": requested_vans,
+            "requested_mobile_van_count": requested_vans,
+            "mobile_van_count": 0,
+            "allocation_status": "NO_INCREMENTAL_MUA_NEED",
+            "infeasibility_reason": "ALL_MUA_RESIDENTS_WITHIN_EXISTING_HEALTHCARE_SERVICE",
+            "radius_km": service_km,
+            "mua_covered_residents": total_residents,
+            "mua_target_residents": total_residents,
+            "mua_total_residents": total_residents,
+            "mua_existing_healthcare_served_residents": total_residents,
+            "mua_residual_residents": 0,
+            "solver_status": "EXISTING_HEALTHCARE_SUFFICIENT",
+            "site_id": "", "longitude": "", "latitude": "",
+        })
+
+
 def optimize_split_fleet(*, county: str, state: str, trip_legs_csv: str | Path, poi_csv: str | Path, population_csv: str | Path, output_dir: str | Path, total_van_budget: int, mua_van_fraction: float = 1 / 3, routine_coverage_target: float = .95, mua_coverage_target: float = .95, data_dir: str | Path = "data", time_limit_seconds: int | None = 30, max_distance_pairs: int = 10_000_000, enable_clustering: bool = False, min_van_separation_km: float = DEFAULT_MIN_VAN_SEPARATION_KM, mua_infeasibility_policy: str = "underfill", prepared_routine_optimizer: MobileVaccinationOptimizer | None = None, prepared_parking_csv: str | Path | None = None, prepared_healthcare_csv: str | Path | None = None, routine_cache: dict[int, Path] | None = None, mua_cache: dict[int, Path] | None = None) -> dict[str, Path]:
     """Run one routine deployment plus one dedicated MUA deployment."""
     routine_vans, mua_vans = split_fleet_budget(total_van_budget, mua_van_fraction)
+    initially_allocated_routine_vans = routine_vans
     if mua_infeasibility_policy not in {"underfill", "strict"}:
         raise ValueError("mua_infeasibility_policy must be 'underfill' or 'strict'")
     destination = Path(output_dir); destination.mkdir(parents=True, exist_ok=True)
@@ -50,17 +83,50 @@ def optimize_split_fleet(*, county: str, state: str, trip_legs_csv: str | Path, 
                 routine_cache[routine_vans] = routine_csv
     else:
         routine_csv.write_text("allocation_status\nnot allocated for this total-budget split\n", encoding="utf-8")
+    mua_reassigned_to_routine = 0
+    mua_no_incremental_need = False
     if mua_vans:
         cached_mua = mua_cache.get(mua_vans) if mua_cache is not None else None
         if cached_mua is not None:
             print(f"Reusing exact MUA solution for k={mua_vans}.")
             shutil.copyfile(cached_mua, mua_csv)
+            with mua_csv.open(newline="", encoding="utf-8-sig") as handle:
+                mua_no_incremental_need = next(csv.DictReader(handle), {}).get("allocation_status") == "NO_INCREMENTAL_MUA_NEED"
         else:
-            optimize_mua_frontier(county=county, state=state, population_csv=population_csv, output_csv=mua_csv, k_min=mua_vans, k_max=mua_vans, coverage_target=mua_coverage_target, data_dir=data_dir, time_limit_seconds=time_limit_seconds, min_van_separation_km=min_van_separation_km, allow_underfilled=mua_infeasibility_policy == "underfill")
-            if mua_cache is not None:
-                mua_cache[mua_vans] = mua_csv
+            try:
+                optimize_mua_frontier(county=county, state=state, population_csv=population_csv, output_csv=mua_csv, k_min=mua_vans, k_max=mua_vans, coverage_target=mua_coverage_target, data_dir=data_dir, time_limit_seconds=time_limit_seconds, min_van_separation_km=min_van_separation_km, allow_underfilled=mua_infeasibility_policy == "underfill")
+            except NoAdditionalMuaPlacementNeeded as exc:
+                _write_no_incremental_mua_solution(
+                    mua_csv, requested_vans=mua_vans, total_residents=exc.total_residents,
+                    service_km=exc.service_km,
+                )
+                mua_no_incremental_need = True
+                if mua_cache is not None:
+                    mua_cache[mua_vans] = mua_csv
+            else:
+                if mua_cache is not None:
+                    mua_cache[mua_vans] = mua_csv
     else:
         mua_csv.write_text("allocation_status\nnot allocated for this total-budget split\n", encoding="utf-8")
+    if mua_no_incremental_need:
+        mua_reassigned_to_routine = mua_vans
+        routine_vans = total_van_budget
+        print(
+            f"MUA access need is already met by existing healthcare; reassigning "
+            f"{mua_vans} MUA-reserved van(s) to routine access (k={routine_vans})."
+        )
+        # The initial routine output may be cached under its smaller split
+        # budget, but this path is about to be replaced by the full-fleet plan.
+        if routine_cache is not None and routine_cache.get(initially_allocated_routine_vans) == routine_csv:
+            routine_cache.pop(initially_allocated_routine_vans)
+        cached_routine = routine_cache.get(routine_vans) if routine_cache is not None else None
+        if cached_routine is not None:
+            print(f"Reusing exact routine solution for k={routine_vans}.")
+            shutil.copyfile(cached_routine, routine_csv)
+        else:
+            run_optimizer(county=county, state=state, trip_legs_csv=trip_legs_csv, poi_csv=poi_csv, output_csv=routine_csv, data_dir=data_dir, k_min=routine_vans, k_max=routine_vans, coverage_target=routine_coverage_target, time_limit_seconds=time_limit_seconds, max_distance_pairs=max_distance_pairs, enable_clustering=enable_clustering, min_van_separation_km=min_van_separation_km, prepared_optimizer=prepared_routine_optimizer, parking_csv=prepared_parking_csv, healthcare_csv=prepared_healthcare_csv)
+            if routine_cache is not None:
+                routine_cache[routine_vans] = routine_csv
     demand_csv = destination / "site_demand_estimates.csv"
     sampled_population = Path(trip_legs_csv).with_name("weekly_assignment_population_sample.csv")
     demand_status = "UNAVAILABLE"
@@ -81,7 +147,7 @@ def optimize_split_fleet(*, county: str, state: str, trip_legs_csv: str | Path, 
     if mua_vans:
         with mua_csv.open(newline="", encoding="utf-8-sig") as handle:
             mua_result = next(csv.DictReader(handle), {})
-    summary.write_text(json.dumps({"total_van_budget": total_van_budget, "mua_van_fraction": mua_van_fraction, "routine_van_budget": routine_vans, "mua_van_budget": mua_vans, "routine_coverage_target": routine_coverage_target, "mua_home_coverage_target": mua_coverage_target, "min_van_separation_km": min_van_separation_km, "mua_infeasibility_policy": mua_infeasibility_policy, "mua_allocation_status": mua_result.get("allocation_status", "NOT_ALLOCATED"), "mua_requested_van_count": int(mua_result.get("requested_mobile_van_count") or 0), "mua_placed_van_count": int(mua_result.get("mobile_van_count") or 0), "mua_infeasibility_reason": mua_result.get("infeasibility_reason", ""), "demand_estimation_status": demand_status, "site_demand_estimates_csv": demand_csv.name if demand_status != "UNAVAILABLE" else "", "routine_solution_csv": routine_csv.name, "mua_solution_csv": mua_csv.name}, indent=2), encoding="utf-8")
+    summary.write_text(json.dumps({"total_van_budget": total_van_budget, "mua_van_fraction": mua_van_fraction, "routine_van_budget": routine_vans, "mua_van_budget": mua_vans, "mua_vans_reassigned_to_routine": mua_reassigned_to_routine, "routine_coverage_target": routine_coverage_target, "mua_home_coverage_target": mua_coverage_target, "min_van_separation_km": min_van_separation_km, "mua_infeasibility_policy": mua_infeasibility_policy, "mua_allocation_status": mua_result.get("allocation_status", "NOT_ALLOCATED"), "mua_requested_van_count": int(mua_result.get("requested_mobile_van_count") or 0), "mua_placed_van_count": int(mua_result.get("mobile_van_count") or 0), "mua_infeasibility_reason": mua_result.get("infeasibility_reason", ""), "demand_estimation_status": demand_status, "site_demand_estimates_csv": demand_csv.name if demand_status != "UNAVAILABLE" else "", "routine_solution_csv": routine_csv.name, "mua_solution_csv": mua_csv.name}, indent=2), encoding="utf-8")
     return {"routine": routine_csv, "mua": mua_csv, "allocation": summary}
 
 

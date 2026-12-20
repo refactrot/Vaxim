@@ -8,6 +8,11 @@ import csv
 import json
 import math
 import sys
+import re
+import os
+import hashlib
+from functools import lru_cache
+from uuid import uuid4
 from array import array
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
@@ -24,6 +29,50 @@ ROLE_INDEX = {
 }
 ROLE_LABELS = [*ROLE_INDEX, "other"]
 DEFAULT_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+POINT_DATA_FORMAT = "vaxim.population-points/v1"
+
+
+def _point_data_path(source: Path) -> Path:
+    return source.parent / ".map_data" / f"{source.stem}.points.json"
+
+
+def _population_fingerprint(source: Path) -> dict:
+    stat = source.stat()
+    return {"bytes": stat.st_size, "modified_ns": stat.st_mtime_ns}
+
+
+def population_view_signature(source: str | Path, study_name: str | None = None) -> str:
+    source = Path(source)
+    root = source.parent / "web" / "osm"
+    key = source.stem.removesuffix("_synthetic_population")
+    inputs = [_population_fingerprint(source), study_name, os.getenv("VAXIM_MAP_TILE_URL", DEFAULT_TILE_URL)]
+    for name in (f"{key}_boundary.json",):
+        path = root / name
+        inputs.append(_population_fingerprint(path) if path.is_file() else None)
+    return hashlib.sha256((_HTML_TEMPLATE + json.dumps(inputs, sort_keys=True)).encode()).hexdigest()
+
+
+@lru_cache(maxsize=8)
+def _read_point_cache(path: str, modified: int, size: int) -> dict:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _cached_point_data(source: Path) -> dict | None:
+    path = _point_data_path(source)
+    try:
+        stat = path.stat()
+        data = _read_point_cache(str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+        if data["format"] != POINT_DATA_FORMAT or data["population"] != _population_fingerprint(source):
+            return None
+        metadata = data["metadata"]
+        people = int(metadata["people"])
+        for key, count in (("points", people * 12), ("ids", people * 4),
+                           ("attributes", people * int(metadata["attributeStride"]))):
+            if len(data[key]) != 4 * ((count + 2) // 3):
+                return None
+        return data if people > 0 else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def _mercator(longitude: float, latitude: float) -> tuple[float, float]:
@@ -116,7 +165,8 @@ def render_population_map(
     output_path: str | Path | None = None,
     *,
     boundary_path: str | Path | None = None,
-    tile_url: str = DEFAULT_TILE_URL,
+    study_name: str | None = None,
+    tile_url: str | None = None,
 ) -> Path:
     """Read a synthetic-population CSV and write a standalone WebGL HTML map."""
 
@@ -129,6 +179,10 @@ def render_population_map(
         else source.with_name(f"{source.stem}_map.html")
     )
     destination.parent.mkdir(parents=True, exist_ok=True)
+
+    cached = _cached_point_data(source)
+    if cached is not None:
+        return _write_population_view(source, destination, cached, boundary_path, study_name, tile_url)
 
     vertices = array("f")
     agent_ids = array("I")
@@ -206,13 +260,8 @@ def render_population_map(
             "coordinates; refusing to produce a map that omits people."
         )
 
-    resolved_boundary = Path(boundary_path) if boundary_path else _default_boundary(
-        source, county, state
-    )
-    boundary = _load_boundary(resolved_boundary)
-    title = f"{county}, {state} synthetic population".strip(", ")
     metadata = {
-        "title": title or source.stem,
+        "county": county, "state": state,
         "people": row_count,
         "renderedPeople": row_count,
         "sampled": False,
@@ -223,15 +272,47 @@ def render_population_map(
         "attributeNames": attribute_names,
         "attributeCategories": categories,
         "attributeStride": len(attribute_names) + 2,
-        "boundary": boundary,
-        "tileUrl": tile_url,
     }
-    html = _HTML_TEMPLATE.replace("__METADATA__", json.dumps(metadata, separators=(",", ":")))
-    html = html.replace("__POINT_DATA__", _encoded_array(vertices))
-    html = html.replace("__AGENT_IDS__", _encoded_array(agent_ids))
-    html = html.replace("__AGENT_ATTRIBUTES__", _encoded_array(attributes))
+    data = {"format": POINT_DATA_FORMAT, "population": _population_fingerprint(source), "metadata": metadata,
+            "points": _encoded_array(vertices), "ids": _encoded_array(agent_ids), "attributes": _encoded_array(attributes)}
+    cache_path = _point_data_path(source)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = cache_path.with_suffix(f".{uuid4().hex}.tmp")
+    temporary.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+    temporary.replace(cache_path)
+    return _write_population_view(source, destination, data, boundary_path, study_name, tile_url)
+
+
+def _write_population_view(source: Path, destination: Path, data: dict, boundary_path, study_name, tile_url) -> Path:
+    metadata = dict(data["metadata"])
+    county, state = metadata.pop("county"), metadata.pop("state")
+    resolved_boundary = Path(boundary_path) if boundary_path else _default_boundary(source, county, state)
+    metadata["boundary"] = _load_boundary(resolved_boundary)
+    metadata["title"] = f"{study_name or county}, {state} synthetic population".strip(", ") or source.stem
+    metadata["tileUrl"] = os.getenv("VAXIM_MAP_TILE_URL", DEFAULT_TILE_URL) if tile_url is None else tile_url
+    html = _population_document(metadata, data["points"], data["ids"], data["attributes"])
     destination.write_text(html, encoding="utf-8")
     return destination
+
+
+def _population_document(metadata: dict, points: str, ids: str, attributes: str) -> str:
+    html = _HTML_TEMPLATE.replace("__METADATA__", json.dumps(metadata, separators=(",", ":")).replace("</", "<\\/"))
+    return (html.replace("__POINT_DATA__", points).replace("__AGENT_IDS__", ids)
+            .replace("__AGENT_ATTRIBUTES__", attributes))
+
+
+def refresh_population_basemap(map_path: str | Path, road_csv: str | Path | None) -> bool:
+    """Update presentation of a saved population map without rebuilding agents."""
+    path = Path(map_path)
+    page = path.read_text(encoding="utf-8")
+    match = re.search(r'const meta=(\{.*?\});const encoded="([^"]*)",encodedIds="([^"]*)",encodedAttributes="([^"]*)";', page, re.S)
+    if match is None:
+        return False
+    metadata = json.loads(match[1])
+    metadata["tileUrl"] = os.getenv("VAXIM_MAP_TILE_URL", DEFAULT_TILE_URL)
+    metadata.pop("localRoads", None)
+    path.write_text(_population_document(metadata, match[2], match[3], match[4]), encoding="utf-8")
+    return True
 
 
 _HTML_TEMPLATE = r'''<!doctype html>
@@ -250,6 +331,7 @@ _HTML_TEMPLATE = r'''<!doctype html>
 #controls{left:16px;bottom:62px;padding:12px;width:220px}label{display:grid;grid-template-columns:1fr 52px;gap:6px;margin:7px 0;color:#cbd9e7}input{grid-column:1/-1;width:100%}input[type=range]{accent-color:#a855f7}input[type=range]::-webkit-slider-thumb{background:#a855f7}input[type=range]::-webkit-slider-runnable-track{accent-color:#a855f7}input[type=range]::-moz-range-thumb{background:#a855f7;border-color:#d8b4fe}input[type=range]::-moz-range-progress{background:#a855f7}
 #coords{left:16px;bottom:16px;padding:7px 10px;color:#a9bed2;font-variant-numeric:tabular-nums}.hint{margin-top:9px;color:#7f96aa;font-size:12px}
 #attribution{position:fixed;z-index:3;right:5px;bottom:4px;padding:2px 5px;background:#fffd;color:#253443;font-size:11px}#attribution a{color:#245b82}
+#basemap{grid-column:1/-1;width:100%;padding:7px 9px;background:#18334b;border:1px solid #ffffff25;border-radius:6px;color:#e9f2ff;font:inherit}#basemapStatus{font-size:11px;color:#9db2c8;margin-top:7px}
 button{background:#18334b;color:#e9f2ff;border:1px solid #ffffff20;border-radius:6px;padding:5px 9px;cursor:pointer}
 #agent{left:16px;top:16px;z-index:5;width:430px;max-width:calc(100vw - 32px);padding:14px 16px;background:#fffffff7;color:#293544;border:1px solid #c8d1dc;box-shadow:0 8px 30px #0005}.hidden{display:none}.agent-title{font-size:18px;font-weight:700;margin:0 26px 10px 0}.close{position:absolute;right:12px;top:8px;background:transparent;border:0;color:#3f4d5d;font-size:25px;padding:0 4px}.agent-grid{display:grid;grid-template-columns:1fr auto;gap:5px 20px;font-size:16px}.agent-grid dt{color:#5a6b7d}.agent-grid dd{margin:0;font-weight:700;text-align:right}.agent-note{margin-top:10px;color:#697887;font-size:12px}
 </style>
@@ -257,10 +339,10 @@ button{background:#18334b;color:#e9f2ff;border:1px solid #ffffff20;border-radius
 <body>
 <canvas id="map"></canvas><canvas id="points"></canvas>
 <section id="info" class="panel"><h1 id="title"></h1><div class="sub" id="summary"></div><div id="legend"></div><div class="hint">Drag to pan · wheel to zoom · click a person for details · double-click to reset</div></section>
-<section id="controls" class="panel"><label>Point size <span id="sizeValue">2.0</span><input id="size" type="range" min="1" max="30" step="0.5" value="2"></label><label>Opacity <span id="alphaValue">1.00</span><input id="alpha" type="range" min="0.01" max="1" step="0.01" value="1.00"></label><button id="reset">Reset view</button></section>
+<section id="controls" class="panel"><label>Point size <span id="sizeValue">2.0</span><input id="size" type="range" min="1" max="30" step="0.5" value="2"></label><label>Opacity <span id="alphaValue">1.00</span><input id="alpha" type="range" min="0.01" max="1" step="0.01" value="1.00"></label><label for="basemap">Background</label><select id="basemap"><option value="osm">Street map</option><option value="detailed">Terrain map</option></select><button id="reset">Reset view</button><div id="basemapStatus" aria-live="polite"></div></section>
 <aside id="agent" class="panel hidden" aria-live="polite"><button class="close" id="closeAgent" aria-label="Close">×</button><h2 class="agent-title">Synthetic agent</h2><dl class="agent-grid" id="agentInfo"></dl><div class="agent-note">All fields describe a synthetic individual. Home coordinates are the stored synthetic-home location.</div></aside>
 <div id="coords" class="panel">WebGL population layer</div>
-<div id="attribution">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a></div>
+<div id="attribution"></div>
 <script>
 const meta=__METADATA__;const encoded="__POINT_DATA__",encodedIds="__AGENT_IDS__",encodedAttributes="__AGENT_ATTRIBUTES__";
 const colors=[[0.22,0.72,1],[0.98,0.72,0.2],[0.54,0.43,1],[1,0.38,0.4],[0.2,0.85,0.57],[0.72,0.62,0.95],[0.55,0.67,0.75],[0.9,0.9,0.9]];
@@ -274,11 +356,16 @@ function shader(type,source){const s=gl.createShader(type);gl.shaderSource(s,sou
 const buffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);const stride=12,pos=gl.getAttribLocation(program,'a_position'),role=gl.getAttribLocation(program,'a_role');gl.enableVertexAttribArray(pos);gl.vertexAttribPointer(pos,2,gl.FLOAT,false,stride,0);gl.enableVertexAttribArray(role);gl.vertexAttribPointer(role,1,gl.FLOAT,false,stride,8);
 const uniforms={center:gl.getUniformLocation(program,'u_center'),viewport:gl.getUniformLocation(program,'u_viewport'),scale:gl.getUniformLocation(program,'u_scale'),size:gl.getUniformLocation(program,'u_size'),alpha:gl.getUniformLocation(program,'u_alpha')};
 const tileCache=new Map();let center=[0,0],scale=1,initialScale=1,drag=null;const b=meta.bounds;
+const osmCredit='© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>',providers={detailed:{url:'https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}',label:'Terrain map',credit:'<a href="https://www.usgs.gov/programs/national-geospatial-program/national-map" target="_blank" rel="noopener">USGS The National Map</a>'},osm:{url:'https://tile.openstreetmap.org/{z}/{x}/{y}.png',label:'Street map',credit:osmCredit}};
+const basemapSelect=document.querySelector('#basemap'),basemapStatus=document.querySelector('#basemapStatus');let initialMap=!meta.tileUrl?'osm':meta.tileUrl===providers.osm.url?'osm':meta.tileUrl===providers.detailed.url?'detailed':'custom';if(initialMap==='custom'){providers.custom={url:meta.tileUrl,label:'Configured map',credit:osmCredit};basemapSelect.add(new Option('Configured map','custom'))}let provider=providers[initialMap];basemapSelect.value=initialMap;
+function mapCredit(){document.querySelector('#attribution').innerHTML=provider.credit+(provider.credit!==osmCredit?' · '+osmCredit:'')}
+mapCredit();basemapSelect.onchange=()=>{for(const tile of tileCache.values())tile.image?.close?.();tileCache.clear();provider=providers[basemapSelect.value];mapCredit();draw()};
+let backgroundPending=false;function scheduleBackground(){if(backgroundPending)return;backgroundPending=true;requestAnimationFrame(()=>{backgroundPending=false;background()})}
 function reset(){center=[(b[0]+b[2])/2,(b[1]+b[3])/2];scale=Math.min(innerWidth/Math.max(b[2]-b[0],1e-9),innerHeight/Math.max(b[3]-b[1],1e-9))*.9;initialScale=scale;draw()}
 function resize(){const dpr=Math.min(devicePixelRatio||1,2);for(const c of [canvas,map]){c.width=Math.round(innerWidth*dpr);c.height=Math.round(innerHeight*dpr);c.style.width=innerWidth+'px';c.style.height=innerHeight+'px'}gl.viewport(0,0,canvas.width,canvas.height);reset()}
 function screen(p){return [(p[0]-center[0])*scale+innerWidth/2,(p[1]-center[1])*scale+innerHeight/2]}
-function getTile(z,x,y){const n=2**z,wrapped=((x%n)+n)%n,key=z+'/'+wrapped+'/'+y;if(tileCache.has(key))return tileCache.get(key);const item={image:new Image(),ready:false,failed:false};item.image.onload=()=>{item.ready=true;background()};item.image.onerror=()=>item.failed=true;item.image.src=meta.tileUrl.replace('{z}',z).replace('{x}',wrapped).replace('{y}',y);tileCache.set(key,item);return item}
-function background(){ctx.clearRect(0,0,map.width,map.height);const dpr=map.width/innerWidth;ctx.save();ctx.scale(dpr,dpr);ctx.fillStyle='#d9d6ce';ctx.fillRect(0,0,innerWidth,innerHeight);const z=Math.max(0,Math.min(19,Math.round(Math.log2(scale/256)))),n=2**z,tileWorld=1/n,left=center[0]-innerWidth/(2*scale),right=center[0]+innerWidth/(2*scale),top=center[1]-innerHeight/(2*scale),bottom=center[1]+innerHeight/(2*scale),x0=Math.floor(left/tileWorld),x1=Math.floor(right/tileWorld),y0=Math.max(0,Math.floor(top/tileWorld)),y1=Math.min(n-1,Math.floor(bottom/tileWorld));for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++){const tile=getTile(z,x,y),q=screen([x*tileWorld,y*tileWorld]),tileSize=tileWorld*scale;if(tile.ready)ctx.drawImage(tile.image,q[0],q[1],tileSize+1,tileSize+1)}const outline=()=>{for(const ring of meta.boundary){ctx.beginPath();ring.forEach((p,i)=>{const q=screen(p);i?ctx.lineTo(...q):ctx.moveTo(...q)});ctx.stroke()}};ctx.lineJoin='round';ctx.lineCap='round';ctx.strokeStyle='rgba(255,255,255,.88)';ctx.lineWidth=6;outline();ctx.strokeStyle='#000';ctx.lineWidth=3;outline();ctx.restore()}
+function getTile(z,x,y){const n=2**z,wrapped=((x%n)+n)%n,url=provider.url.replace('{z}',z).replace('{x}',wrapped).replace('{y}',y),key=url;if(tileCache.has(key))return tileCache.get(key);const item={image:null,ready:false,failed:false};tileCache.set(key,item);fetch(url,{referrerPolicy:'strict-origin-when-cross-origin',signal:AbortSignal.timeout(6000)}).then(response=>{if(!response.ok)throw Error('Map background unavailable');return response.blob()}).then(blob=>createImageBitmap(blob)).then(bitmap=>{if(tileCache.get(key)!==item){bitmap.close();return}item.image=bitmap;item.ready=true;scheduleBackground()}).catch(()=>{item.failed=true;scheduleBackground()});if(tileCache.size>256){const oldest=tileCache.keys().next().value;tileCache.get(oldest).image?.close?.();tileCache.delete(oldest)}return item}
+function background(){ctx.clearRect(0,0,map.width,map.height);const dpr=map.width/innerWidth;ctx.save();ctx.scale(dpr,dpr);ctx.fillStyle='#d9d6ce';ctx.fillRect(0,0,innerWidth,innerHeight);const z=Math.max(0,Math.min(19,Math.round(Math.log2(scale/256)))),n=2**z,tileWorld=1/n,left=center[0]-innerWidth/(2*scale),right=center[0]+innerWidth/(2*scale),top=center[1]-innerHeight/(2*scale),bottom=center[1]+innerHeight/(2*scale),x0=Math.floor(left/tileWorld),x1=Math.floor(right/tileWorld),y0=Math.max(0,Math.floor(top/tileWorld)),y1=Math.min(n-1,Math.floor(bottom/tileWorld));if(provider.url)for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++){const tile=getTile(z,x,y),q=screen([x*tileWorld,y*tileWorld]),tileSize=tileWorld*scale;if(tile.ready)ctx.drawImage(tile.image,q[0],q[1],tileSize+1,tileSize+1)}const loaded=[...tileCache.values()].some(tile=>tile.ready),failed=[...tileCache.values()].some(tile=>tile.failed);basemapStatus.textContent=loaded?provider.label:failed?'Map background unavailable':'Loading '+provider.label.toLowerCase()+'…';const outline=()=>{for(const ring of meta.boundary){ctx.beginPath();ring.forEach((p,i)=>{const q=screen(p);i?ctx.lineTo(...q):ctx.moveTo(...q)});ctx.stroke()}};ctx.lineJoin='round';ctx.lineCap='round';ctx.strokeStyle='rgba(255,255,255,.88)';ctx.lineWidth=6;outline();ctx.strokeStyle='#000';ctx.lineWidth=3;outline();ctx.restore()}
 function draw(){background();gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);const dpr=canvas.width/innerWidth;gl.uniform2f(uniforms.center,...center);gl.uniform2f(uniforms.viewport,canvas.width,canvas.height);gl.uniform1f(uniforms.scale,scale*dpr);gl.uniform1f(uniforms.size,+sizeInput.value*dpr);gl.uniform1f(uniforms.alpha,+alphaInput.value);gl.drawArrays(gl.POINTS,0,meta.people)}
 function unmercator(x,y){return [Math.atan(Math.sinh(Math.PI*(1-2*y)))*180/Math.PI,x*360-180]}
 function details(index){const base=index*meta.attributeStride,roleName=meta.roles[Math.round(data[index*3+2])].replaceAll('_',' '),entry=(label,value)=>`<dt>${label}</dt><dd>${value}</dd>`,value=name=>meta.attributeCategories[name][attributes[base+meta.attributeNames.indexOf(name)]]||'unknown',[lat,lon]=unmercator(data[index*3],data[index*3+1]),healthIndex=base+meta.attributeNames.length,vaccineIndex=healthIndex+1;agentInfo.innerHTML=entry('Agent',agentIds[index])+entry('Activity',roleName)+entry('Home Lat',lat.toFixed(8))+entry('Home Lon',lon.toFixed(8))+entry('Home source',value('home_source').replaceAll('_',' '))+entry('Vaccine',attributes[vaccineIndex]?'Yes':'No')+entry('Sex',value('sex'))+entry('Race',value('race_ethnicity'))+entry('Age bracket',value('age_group'))+entry("Bachelor's",value('education')==='bachelors_or_higher'?'Yes':'No')+entry('Income',value('household_income').replaceAll('_',' '))+entry('Health insured',attributes[healthIndex]?'Yes':'No');agentPanel.classList.remove('hidden')}

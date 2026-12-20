@@ -99,6 +99,15 @@ button { -webkit-tap-highlight-color: transparent; }
 .message.assistant strong { font-weight: 760; }
 .message.assistant code { padding: 2px 5px; border-radius: 5px; background: rgba(255,255,255,.09); font: .9em ui-monospace, SFMono-Regular, Consolas, monospace; }
 .message.assistant a { color: #c5a7e0; }
+.message.assistant pre { max-width: 100%; margin: 0 0 14px; padding: 12px; overflow-x: auto; border-radius: 8px; background: rgba(255,255,255,.06); }
+.message.assistant pre code { padding: 0; background: transparent; }
+.markdown-table { max-width: 100%; margin: 12px 0 16px; overflow-x: auto; border: 1px solid var(--faint); border-radius: 9px; scrollbar-color: var(--purple) transparent; }
+.markdown-table:focus-visible { outline: 2px solid var(--purple-bright); outline-offset: 2px; }
+.markdown-table table { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 1.5; }
+.markdown-table th, .markdown-table td { min-width: 110px; max-width: 280px; padding: 10px 12px; border-bottom: 1px solid var(--faint); vertical-align: top; overflow-wrap: anywhere; }
+.markdown-table th { background: rgba(134,96,169,.18); font-weight: 760; }
+.markdown-table tbody tr:nth-child(even) { background: rgba(255,255,255,.025); }
+.markdown-table tbody tr:last-child td { border-bottom: 0; }
 
 .work-details { margin: 0 0 14px; border-bottom: 1px solid rgba(255,255,255,.12); color: rgba(255,255,255,.52); font-size: 13px; }
 .work-details summary { display: flex; align-items: center; gap: 7px; padding: 0 1px 11px; cursor: pointer; list-style: none; user-select: none; }

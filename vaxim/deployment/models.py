@@ -12,6 +12,7 @@ class DeploymentRequest(BaseModel):
     """Inputs collected from the user before any expensive work begins."""
 
     city: str | None = None
+    geography_scope: Literal["city", "county"] | None = None
     state: str | None = Field(default=None, description="Two-letter US state code")
     outbreak: str | None = None
     mobile_units: int | None = Field(

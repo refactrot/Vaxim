@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+from .basemaps import local_leaflet_basemap
 
 
 def generate_abm_uptake_map(
@@ -62,21 +63,81 @@ def generate_abm_uptake_map(
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
 :root{color-scheme:dark;font:14px/1.35 system-ui,sans-serif;background:#07111d;color:#e9f2ff}*{box-sizing:border-box}body{margin:0}#map{height:100vh}
-#animation-controls{position:fixed;z-index:1000;left:16px;bottom:76px;width:340px;padding:12px;border:1px solid #ffffff20;border-radius:10px;background:#0a1725e8;box-shadow:0 8px 30px #0008;backdrop-filter:blur(8px)}.timeline-top{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;font-weight:650}.timeline-buttons{display:flex;align-items:center;gap:5px;margin-top:9px}.timeline-buttons button,.timeline-buttons select{border:1px solid #ffffff20;border-radius:6px;background:#a855f7;color:#e9f2ff;padding:6px 9px;font:inherit;cursor:pointer}.stop-marker{background:transparent;border:0}.legend{background:#0a1725e8;color:#e9f2ff;padding:8px;border:1px solid #ffffff20;border-radius:10px;box-shadow:0 8px 30px #0008;backdrop-filter:blur(8px);line-height:1.35}
+#animation-controls{position:fixed;z-index:1000;left:16px;bottom:76px;width:340px;padding:12px;border:1px solid #ffffff20;border-radius:10px;background:#0a1725e8;box-shadow:0 8px 30px #0008;backdrop-filter:blur(8px)}.timeline-top{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;font-weight:650}.timeline-buttons{display:flex;align-items:center;gap:5px;margin-top:9px}.timeline-buttons button,.timeline-buttons select{border:1px solid #ffffff20;border-radius:6px;background:#a855f7;color:#e9f2ff;padding:6px 9px;font:inherit;cursor:pointer}.opacity-control{display:flex;align-items:center;gap:6px;flex:1;min-width:0;margin-left:8px;font-size:12px;white-space:nowrap}.opacity-control input{flex:1;min-width:0;width:100%;margin:0;accent-color:#a855f7;cursor:pointer}.stop-marker{background:transparent;border:0}.legend{background:#0a1725e8;color:#e9f2ff;padding:8px;border:1px solid #ffffff20;border-radius:10px;box-shadow:0 8px 30px #0008;backdrop-filter:blur(8px);line-height:1.35}
 </style></head><body>
 <div id="map" aria-label="Synthetic ABM home-to-site uptake flows"></div>
-<section id="animation-controls" aria-label="Uptake controls"><div class="timeline-top"><span>Simulated home-to-site uptake</span><strong id="flow-count">All runs</strong></div><div class="timeline-buttons"><select id="seed" aria-label="Simulation seed"><option value="all">All runs</option></select></div></section>
+<section id="animation-controls" aria-label="Uptake controls"><div class="timeline-top"><span>Simulated home-to-site uptake</span><strong id="flow-count">All runs</strong></div><div class="timeline-buttons"><select id="seed" aria-label="Simulation seed"><option value="all">All runs</option></select><label class="opacity-control" for="flow-opacity">Opacity<input id="flow-opacity" type="range" min="0" max="1" step="0.01" value="1" aria-label="Uptake line opacity" aria-valuetext="100%"></label></div></section>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script src="https://unpkg.com/@turf/turf@6.5.0/turf.min.js"></script><script>
 const data=__PAYLOAD__,map=L.map('map').setView([__LAT__,__LON__],10),colors=['#175cd3','#c4320a','#7a3e9d','#087443','#b42318','#026aa2'];
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
 const muaLayer=L.geoJSON(null,{style:{color:'#7a3e9d',weight:2,fillColor:'#b65fcf',fillOpacity:.16}}).addTo(map);if(data.boundary){const county={type:'Feature',properties:{},geometry:data.boundary};data.mua.features.forEach(feature=>{try{const clipped=turf.intersect(feature,county);if(clipped)muaLayer.addData(clipped)}catch(error){console.warn('Unable to clip MUA feature',error)}});L.geoJSON(data.boundary,{style:{color:'#000',weight:3,fillOpacity:0}}).addTo(map)}else muaLayer.addData(data.mua);
 const select=document.querySelector('#seed'),flowCount=document.querySelector('#flow-count'),seeds=[...new Set(data.flows.map(flow=>flow[4]))].sort((a,b)=>a-b);seeds.forEach(seed=>{const option=document.createElement('option');option.value=seed;option.textContent='Run '+seed;select.appendChild(option)});
-const FlowLayer=L.Layer.extend({onAdd(map){this.map=map;this.canvas=L.DomUtil.create('canvas','leaflet-zoom-animated');map.getPanes().overlayPane.appendChild(this.canvas);map.on('moveend zoomend resize',this.redraw,this);this.redraw()},onRemove(map){map.getPanes().overlayPane.removeChild(this.canvas);map.off('moveend zoomend resize',this.redraw,this)},redraw(){const size=this.map.getSize(),top=this.map.containerPointToLayerPoint([0,0]),wanted=select.value,visible=data.flows.filter(flow=>wanted==='all'||String(flow[4])===wanted);this.canvas.width=size.x;this.canvas.height=size.y;L.DomUtil.setPosition(this.canvas,top);const ctx=this.canvas.getContext('2d');ctx.clearRect(0,0,size.x,size.y);colors.forEach((color,index)=>{ctx.strokeStyle=color;ctx.globalAlpha=.035;ctx.lineWidth=1;ctx.beginPath();visible.forEach(flow=>{if(flow[5]%colors.length!==index) return;const home=this.map.latLngToContainerPoint([flow[0],flow[1]]),site=this.map.latLngToContainerPoint([flow[2],flow[3]]);ctx.moveTo(home.x,home.y);ctx.lineTo(site.x,site.y)});ctx.stroke()});ctx.globalAlpha=1;flowCount.textContent=wanted==='all'?'All runs':'Run '+wanted}});const layer=new FlowLayer().addTo(map);select.onchange=()=>layer.redraw();
+// Keep trips above the geographic shading and below the site markers.
+map.createPane('uptakeFlows').style.zIndex=450;
+map.getPane('uptakeFlows').style.pointerEvents='none';
+map.fitBounds(L.latLngBounds(data.flows.map(flow=>[flow[0],flow[1]])
+  .concat(data.outlets.map(site=>[site.lat,site.lon]))),{padding:[24,24],animate:false});
+const FlowLayer=L.Layer.extend({
+  onAdd(map){
+    this.map=map;
+    this.canvas=L.DomUtil.create('canvas','leaflet-layer leaflet-zoom-hide');
+    this.canvas.style.pointerEvents='none';
+    map.getPane('uptakeFlows').appendChild(this.canvas);
+    map.on('moveend zoomend resize',this.redraw,this);
+    this.redraw();
+  },
+  onRemove(map){
+    this.canvas.remove();
+    map.off('moveend zoomend resize',this.redraw,this);
+  },
+  redraw(){
+    const size=this.map.getSize(),top=this.map.containerPointToLayerPoint([0,0]),wanted=select.value;
+    const visible=data.flows.filter(flow=>wanted==='all'||String(flow[4])===wanted);
+    this.canvas.width=size.x;
+    this.canvas.height=size.y;
+    L.DomUtil.setPosition(this.canvas,top);
+    const ctx=this.canvas.getContext('2d');
+    ctx.clearRect(0,0,size.x,size.y);
+    // Composite small groups explicitly. One giant translucent path can
+    // flatten overlapping trips into a faint tint in Chrome's canvas renderer.
+    colors.forEach((color,index)=>{
+      ctx.strokeStyle=color;
+      ctx.globalAlpha=.12;
+      ctx.lineWidth=1;
+      ctx.beginPath();
+      let pending=0;
+      visible.forEach(flow=>{
+        if(flow[5]%colors.length!==index)return;
+        const home=this.map.latLngToContainerPoint([flow[0],flow[1]]);
+        const site=this.map.latLngToContainerPoint([flow[2],flow[3]]);
+        ctx.moveTo(home.x,home.y);
+        ctx.lineTo(site.x,site.y);
+        if(++pending===128){
+          ctx.stroke();
+          ctx.beginPath();
+          pending=0;
+        }
+      });
+      if(pending)ctx.stroke();
+    });
+    ctx.globalAlpha=1;
+    flowCount.textContent=visible.length.toLocaleString()+' trips';
+  }
+});
+const layer=new FlowLayer().addTo(map);
+select.onchange=()=>layer.redraw();
+const opacity=document.querySelector('#flow-opacity');
+opacity.oninput=()=>{
+  layer.canvas.style.opacity=opacity.value;
+  opacity.setAttribute('aria-valuetext',Math.round(Number(opacity.value)*100)+'%');
+};
 function numberedPin(number,color){return L.divIcon({className:'stop-marker',iconSize:[30,42],iconAnchor:[15,42],html:`<svg width="30" height="42" viewBox="0 0 24 34" xmlns="http://www.w3.org/2000/svg"><path d="M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z" fill="${color}" stroke="#fff" stroke-width="1.4"/><circle cx="12" cy="12" r="6" fill="#fff"/><text x="12" y="15" text-anchor="middle" font-family="system-ui" font-size="7" font-weight="700">${number}</text></svg>`})}
 data.outlets.forEach(site=>L.marker([site.lat,site.lon],{icon:numberedPin(site.location_id,colors[site.index%colors.length])}).addTo(map).bindPopup('Mobile vaccination site: '+site.label));
 const legend=L.control({position:'bottomleft'});legend.onAdd=()=>{const box=L.DomUtil.create('div','legend');box.innerHTML='Straight-line simulated home-to-site trips<br>Markers use the route-map site palette<br>Purple: MUA/P within county<br>Black: county boundary';L.DomEvent.disableClickPropagation(box);L.DomEvent.disableScrollPropagation(box);return box};legend.addTo(map);
 </script></body></html>'''
     output.write_text(document.replace("__PAYLOAD__", payload).replace("__LAT__", f"{center[0]:.6f}").replace("__LON__", f"{center[1]:.6f}"), encoding="utf-8")
+    roads = Path(county_boundary_json).with_name(Path(county_boundary_json).name.replace("_boundary.json", "_road_edges.csv")) if county_boundary_json else None
+    output.write_text(local_leaflet_basemap(output.read_text(encoding="utf-8"), roads), encoding="utf-8")
     return output
 
 def generate_straight_line_mobility_webgl_map(

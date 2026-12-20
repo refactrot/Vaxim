@@ -15,6 +15,7 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, Field
 
 from .candidates import candidate_table, import_frontier_csv
+from .demo_cache import enabled as demo_cache_enabled, reuse_population, reuse_local_population, reuse_route, reuse_triangle, reuse_simulation
 from .jobs import ManagedJobRunner
 from .operations import (
     MasterOperations,
@@ -33,7 +34,7 @@ SpecialistName = Literal[
 ]
 ActionName = Literal[
     "validate", "research", "prepare_population", "prepare_mobility", "optimize", "import_frontier",
-    "select_candidate", "route", "train_behavior", "link_abm", "simulate_uptake", "inspect", "cancel",
+    "select_candidate", "route", "train_behavior", "link_abm", "simulate_uptake", "compare_infection", "inspect", "cancel",
 ]
 
 
@@ -101,7 +102,7 @@ class ScenarioToolRegistry:
         "data": frozenset({"prepare_population", "prepare_mobility"}),
         "optimization": frozenset({"optimize", "import_frontier"}),
         "routing": frozenset({"select_candidate", "route"}),
-        "abm": frozenset({"train_behavior", "link_abm", "simulate_uptake"}),
+        "abm": frozenset({"train_behavior", "link_abm", "simulate_uptake", "compare_infection"}),
         "results_context": frozenset({"inspect", "select_candidate", "cancel"}),
     }
 
@@ -142,7 +143,7 @@ class ScenarioToolRegistry:
             and (artifact.summary.get("disease", {}).get("disease") or "") == (scenario.request.outbreak or "").casefold()
         ), None)
 
-    def validate(self, context: AgentContext) -> SpecialistResult:
+    def validate(self, context: AgentContext, *, vaccine_required: bool = True) -> SpecialistResult:
         self._guard("intake_validation", "validate", context)
         scenario = context.scenario
         city, state, disease = scenario.request.city, scenario.request.state, scenario.request.outbreak
@@ -150,14 +151,14 @@ class ScenarioToolRegistry:
             return SpecialistResult(
                 summary="Study validation is waiting for a county/city and two-letter state code.",
                 blockers=["A valid U.S. study location is required before dependent work can start."],
-                requested_follow_up="Provide a U.S. county or city and state.",
+                requested_follow_up="Which U.S. county or city and state should I use?",
             )
         existing = self._validated_artifact(scenario)
         if existing is not None:
             valid = existing.summary.get("location", {}).get("valid") is True
             has_vaccine = existing.summary.get("disease", {}).get("has_vaccine", True)
-            blockers = [] if valid and has_vaccine else ["The current study failed location or vaccine eligibility validation."]
-            return SpecialistResult(summary="Reused the saved study validation.", artifact_ids=[existing.id], blockers=blockers)
+            if valid and (not vaccine_required or has_vaccine):
+                return SpecialistResult(summary="Reused the saved study validation.", artifact_ids=[existing.id])
 
         location_valid = self.checker.validate_location(city, state)
         fact = self.checker.vaccine_fact(disease) if disease else None
@@ -176,27 +177,27 @@ class ScenarioToolRegistry:
             return SpecialistResult(
                 summary=f"I could not validate {city}, {state} as a U.S. county/city.", artifact_ids=[artifact.id],
                 blockers=["Dependent research, data, optimization, routing, and ABM work is stopped."],
-                requested_follow_up="Provide a valid U.S. county or city and two-letter state code.", provenance=provenance,
+                requested_follow_up="Can you confirm the U.S. county or city and its two-letter state code?", provenance=provenance,
             )
-        if disease and fact is None:
+        if disease and fact is None and vaccine_required:
             return SpecialistResult(
                 summary=f"I could not verify {disease!r} in Vaxim's infectious-disease vaccine registry.",
                 artifact_ids=[artifact.id], blockers=["No vaccination work can start until the disease is validated."],
-                requested_follow_up="Confirm the disease name.", provenance=provenance,
+                requested_follow_up="Which disease should I use?", provenance=provenance,
             )
-        if fact is not None and not fact["has_vaccine"]:
+        if fact is not None and not fact["has_vaccine"] and vaccine_required:
             return SpecialistResult(
                 summary=f"{city}, {state} is valid and {fact['disease'].upper()} is infectious, but no preventive vaccine is currently available.",
                 artifact_ids=[artifact.id], blockers=["Vaxim cannot create a vaccination deployment plan for this disease."],
                 provenance=provenance,
             )
-        detail = f"; {fact['disease']} is infectious and has a preventive vaccine" if fact else ""
+        detail = f"; {fact['disease']} is infectious and has a preventive vaccine" if fact and fact["has_vaccine"] else ""
         return SpecialistResult(summary=f"Validated {city}, {state}{detail}.", artifact_ids=[artifact.id], provenance=provenance)
 
     def require_valid_study(self, context: AgentContext, *, vaccine_required: bool = True) -> Artifact:
         artifact = self._validated_artifact(context.scenario)
         if artifact is None:
-            raise SpecialistToolError(ToolFailure(code="validation_required", message="Validate the study location and disease first."))
+            raise SpecialistToolError(ToolFailure(code="validation_required", message="Validate the study location first."))
         if artifact.summary.get("location", {}).get("valid") is not True:
             raise SpecialistToolError(ToolFailure(code="invalid_location", message="The study location did not pass validation."))
         disease = artifact.summary.get("disease", {})
@@ -236,8 +237,22 @@ class ScenarioToolRegistry:
 
     def prepare_population(self, context: AgentContext, request: PopulationRequest | None = None) -> SpecialistResult:
         self._guard("data", "prepare_population", context, write=True)
-        self.require_valid_study(context)
+        self.require_valid_study(context, vaccine_required=False)
         scenario = context.scenario
+        cache_matches_request = request is None or (
+            request.population_size is None
+            and (not request.city or request.city.casefold() == (scenario.request.city or "").casefold())
+            and (not request.state or request.state.casefold() == (scenario.request.state or "").casefold())
+        )
+        if cache_matches_request and demo_cache_enabled():
+            cached = reuse_population(scenario, context.store) or reuse_local_population(scenario, request.data_dir if request else "data")
+            if cached is not None:
+                context.store.save(scenario)
+                source = "the current scenario" if cached.producer != "DemoCache" else "a saved scenario"
+                return SpecialistResult(
+                    summary=f"Reused the synthetic population from {source} and rendered the map from cached point data; no population job was run.",
+                    artifact_ids=[cached.id], next_state={"demo_cache": True, "source": source},
+                )
         if request is None:
             job = context.operations.queue_data_preparation(
                 scenario, county=scenario.request.city or "", state=scenario.request.state or "",
@@ -258,7 +273,7 @@ class ScenarioToolRegistry:
 
     def prepare_mobility(self, context: AgentContext, request: MobilityRequest) -> SpecialistResult:
         self._guard("data", "prepare_mobility", context, write=True)
-        self.require_valid_study(context)
+        self.require_valid_study(context, vaccine_required=False)
         if not Path(request.population_csv).is_file():
             raise SpecialistToolError(ToolFailure(code="missing_population", message="Weekly mobility requires a prepared population CSV."))
         job = context.operations.queue_mobility(context.scenario, request)
@@ -270,6 +285,15 @@ class ScenarioToolRegistry:
         self.require_valid_study(context)
         if not Path(request.population_csv).is_file():
             raise SpecialistToolError(ToolFailure(code="missing_population", message="Optimization requires a prepared population artifact."))
+        if demo_cache_enabled():
+            cached = reuse_triangle(context.scenario, context.store, request)
+            if cached is not None:
+                context.store.save(context.scenario)
+                return SpecialistResult(
+                    summary=f"Reused {len(cached)} saved plan-triangle profiles for this live demonstration; no optimizer job was run.",
+                    artifact_ids=sorted({candidate.artifact_id for candidate in cached if candidate.artifact_id}),
+                    next_state={"demo_cache": True, "candidate_ids": [candidate.id for candidate in cached]},
+                )
         mobility = next((artifact for artifact in reversed(list(context.scenario.artifacts.values()))
                          if artifact.kind == "weekly_mobility" and artifact.paths.get("legs") and artifact.paths.get("poi_csv")), None)
         explicit_mobility = bool(
@@ -315,6 +339,15 @@ class ScenarioToolRegistry:
         self.require_valid_study(context)
         if context.scenario.selected_candidate_id is None:
             raise SpecialistToolError(ToolFailure(code="candidate_required", message="Select a candidate explicitly before routing."))
+        if request is None and demo_cache_enabled():
+            cached = reuse_route(context.scenario, context.store, context.scenario.selected_candidate_id,
+                                 van_count=van_count, horizon_days=context.scenario.request.planning_horizon_days)
+            if cached is not None:
+                context.store.save(context.scenario)
+                return SpecialistResult(
+                    summary=f"Reused the saved route plan for {context.scenario.selected_candidate_id}; status {cached.summary.get('solver_status', 'unknown')}, {cached.summary.get('fleet')} vans, {cached.summary.get('horizon_days')} days. Original schedule dates are retained; no routing job was run.",
+                    artifact_ids=[cached.id], next_state={"demo_cache": True},
+                )
         if request is not None:
             job = context.operations.queue_route(context.scenario, request)
         elif van_count is None:
@@ -358,12 +391,29 @@ class ScenarioToolRegistry:
             raise SpecialistToolError(ToolFailure(code="candidate_required", message="Select a candidate before uptake simulation."))
         if not Path(request.behavior_model_path).is_file():
             raise SpecialistToolError(ToolFailure(code="behavior_model_required", message="A saved behavior model is required before uptake simulation."))
+        cached = reuse_simulation(context.scenario, context.store, request, "uptake_simulation")
+        if cached is not None:
+            context.store.save(context.scenario)
+            return SpecialistResult(summary="Reused the matching saved synthetic uptake simulation, site rankings, demographic results and animation; no simulation job was run.",
+                                    artifact_ids=[cached.id], next_state={"demo_cache": True})
         job = context.operations.queue_uptake(context.scenario, request)
         context.store.save(context.scenario)
         return SpecialistResult(
             summary="Queued the synthetic uptake simulation; results remain relative modeled scenarios, not observed forecasts.",
             job_ids=[job.id] if hasattr(job, "id") else [], next_state={"job_status": getattr(job, "status", "queued")},
         )
+
+    def compare_infection(self, context: AgentContext, request: UptakeRequest) -> SpecialistResult:
+        self._guard("abm", "compare_infection", context, write=True)
+        self.require_valid_study(context)
+        cached = reuse_simulation(context.scenario, context.store, request, "infection_comparison")
+        if cached is not None:
+            context.store.save(context.scenario)
+            return SpecialistResult(summary="Reused the matching saved five-seed paired with-plan/without-plan infection comparison; no simulation job was run.",
+                                    artifact_ids=[cached.id], next_state={"demo_cache": True})
+        job = context.operations.queue_infection_comparison(context.scenario, request)
+        context.store.save(context.scenario)
+        return SpecialistResult(summary="Queued matched with-plan and without-plan SEIRD simulations.", job_ids=[job.id])
 
     def inspect(self, context: AgentContext, view: str = "status") -> SpecialistResult:
         self._guard("results_context", "inspect", context)

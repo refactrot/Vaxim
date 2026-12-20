@@ -6,7 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from vaxim.deployment.agents import MasterAgent, TurnIntent, _action_is_explicit, _authorized_actions, _fallback_intake
+
+@pytest.fixture(autouse=True)
+def disable_user_demo_cache(monkeypatch):
+    """Operation tests must not consume artifacts from the developer's checkout."""
+    monkeypatch.setenv("VAXIM_DEMO_CACHE", "0")
+
+from vaxim.deployment.agents import MasterAgent, TurnIntent, _fallback_intake
+from vaxim.deployment.agent_intent import _action_is_explicit, _authorized_actions
 from vaxim.deployment.commands import CommandAdapter
 from vaxim.deployment.jobs import ManagedJobRunner
 from vaxim.deployment.models import EpidemiologyBrief
@@ -77,7 +84,25 @@ def validated_scenario() -> Scenario:
     return scenario
 
 
-def test_structured_dispatch_runs_only_explicit_specialist(tmp_path: Path) -> None:
+def test_failed_location_validation_can_be_retried_for_same_county(tmp_path: Path) -> None:
+    scenario = Scenario()
+    scenario.update_request(city="Hinds County", state="MS")
+    scenario.add_artifact(Artifact(
+        kind="study_validation", producer="test",
+        summary={"location": {"name": "Hinds County, MS", "valid": False}, "disease": {"disease": ""}},
+    ))
+    operations = FakeOperations()
+    registry = ScenarioToolRegistry(checker=Checker())
+    ctx = context(tmp_path, scenario, operations, registry)
+
+    validated = registry.validate(ctx)
+    assert scenario.artifacts[validated.artifact_ids[0]].summary["location"]["valid"] is True
+    ctx.authorizations.add("prepare_population")
+    registry.prepare_population(ctx)
+    assert operations.calls == [("population", ("Hinds County", "MS", "data"))]
+
+
+def test_structured_dispatch_uses_model_declared_specialists(tmp_path: Path) -> None:
     class LLM:
         def structured(self, _prompt: str, schema: type):
             return schema(tasks=[
@@ -100,8 +125,8 @@ def test_structured_dispatch_runs_only_explicit_specialist(tmp_path: Path) -> No
     results = agent.dispatch("please optimize this plan", scenario, intent=intent, context=ctx)
 
     assert [name for name, _ in operations.calls] == ["triangle"]
-    assert all("ABM" not in result.summary for result in results)
-    assert "simulate_uptake" not in ctx.authorizations
+    assert any("ABM" in result.summary for result in results)
+    assert "simulate_uptake" in ctx.authorizations
 
 
 def test_model_failure_uses_narrow_operational_fallback(tmp_path: Path) -> None:
@@ -135,6 +160,19 @@ def test_simulate_uptake_reuses_saved_behavior_model_without_separate_link_autho
     assert {"simulate_uptake", "link_abm"} <= actions
 
 
+def test_offline_parser_keeps_bare_simulate_in_combined_route_request() -> None:
+    scenario = validated_scenario()
+    scenario.add_candidate(PlacementCandidate(id="triangle_05", source="triangle", title="triangle_05"))
+    message = (
+        "I choose triangle 5. Go ahead and route for 30 days and 2 vans, "
+        "and simulate, then rank the popularity of each site."
+    )
+
+    actions = _authorized_actions(TurnIntent(), message, scenario)
+
+    assert {"select_candidate", "route", "simulate_uptake", "link_abm", "inspect"} <= actions
+
+
 def test_combined_triangle_route_and_uptake_request_keeps_every_explicit_action() -> None:
     scenario = validated_scenario()
     scenario.add_candidate(PlacementCandidate(id="triangle_04", source="triangle", title="triangle_04"))
@@ -145,14 +183,15 @@ def test_combined_triangle_route_and_uptake_request_keeps_every_explicit_action(
     assert {"select_candidate", "route", "simulate_uptake", "link_abm"} <= actions
 
 
-def test_complete_planning_answer_queues_optimizer_when_model_omits_action(tmp_path: Path) -> None:
-    """The three answers in the population handoff are optimizer authorization."""
+def test_model_declared_planning_action_queues_optimizer_without_phrase_gate(tmp_path: Path) -> None:
+    """The model, rather than keyword checks, owns specialist/action dispatch."""
 
     class LLM:
         def structured(self, _prompt: str, schema: type):
             return schema(tasks=[
-                {"specialist": "optimize", "intent": "record the choices", "actions": []},
-            ])
+                {"specialist": "optimize", "intent": "run the requested placement plan", "actions": ["optimize"]},
+            ], minimum_mobile_units=1, mobile_units=6,
+               site_flexibility="fixed_default_depots", planning_emphasis="coverage")
 
     scenario = validated_scenario()
     population = tmp_path / "population.csv"
@@ -162,29 +201,28 @@ def test_complete_planning_answer_queues_optimizer_when_model_omits_action(tmp_p
     registry = ScenarioToolRegistry(checker=Checker())
     agent = MasterAgent(llm=LLM(), registry=registry)
     ctx = context(tmp_path, scenario, operations, registry)
-    message = "I want to compare 1-6 locations, use all the default depots, and prioritize healthcare deserts."
+    message = "Please go ahead."
 
     intent = agent.extract_turn_intent(message, scenario)
     agent.dispatch(message, scenario, intent=intent, context=ctx)
 
-    assert ctx.authorizations >= {"optimize"}
+    assert ctx.authorizations == {"optimize"}
     assert [name for name, _ in operations.calls] == ["mobility_triangle"]
     request, population_limit = operations.calls[0][1]
     assert population_limit == 10_000
     assert (request.k_min, request.k_max) == (1, 6)
     assert request.depot_policy == "fixed_default_depots"
-    assert request.recommended_profile_id == "triangle_07"
+    assert request.recommended_profile_id == "triangle_01"
 
 
-def test_plain_vax_plan_for_new_county_queues_population_even_when_model_omits_data_task(tmp_path: Path) -> None:
-    """A location plus "vax plan" starts data preparation, not disease intake."""
+def test_model_declared_population_action_for_new_county_is_dispatched(tmp_path: Path) -> None:
+    """A structured data task, not phrase matching, starts population preparation."""
 
     class LLM:
         def structured(self, _prompt: str, schema: type):
-            # Model parsing remains primary for Arizona, while deliberately
-            # omitting the data action that the deterministic authorization
-            # must preserve.
-            return schema(city="Apache County", state="Arizona", agents=["optimize"])
+            return schema(city="Apache County", state="Arizona", tasks=[
+                {"specialist": "data", "intent": "prepare the county population", "actions": ["prepare_population"]},
+            ])
 
     message = "Can you help me create a vax plan for apache county in arizona"
     assert _fallback_intake(message).model_dump(include={"city", "state"}) == {
@@ -209,22 +247,52 @@ def test_plain_vax_plan_for_new_county_queues_population_even_when_model_omits_d
     assert "prepare_population" in ctx.authorizations
 
 
-def test_structured_intake_cannot_drop_a_user_stated_county_suffix() -> None:
+def test_structured_intake_uses_the_model_selected_county_scope() -> None:
     class LLM:
         def structured(self, _prompt: str, schema: type):
-            # This reproduces the model response behind the Hinds failure:
-            # correct county name, but an incomplete geographic type.
-            return schema(city="Hinds", state="Mississippi", agents=["data"])
+            return schema(turn_kind="work", city="Hinds", state="Mississippi", geography_scope="county", agents=["data"])
 
     agent = MasterAgent(llm=LLM())
-    intent = agent.extract_turn_intent(
+    scenario = Scenario()
+    intent = agent.record_user_facts(
         "Can you help me create a synthetic population for Hinds county in misisipi?",
-        Scenario(),
+        scenario,
     )
 
     assert intent.model_parsed is True
-    assert intent.city == "Hinds County"
+    assert scenario.request.city == "Hinds County"
     assert intent.state == "MS"
+
+
+def test_structured_intake_preserves_the_model_unresolved_geography() -> None:
+    class LLM:
+        def structured(self, _prompt: str, schema: type):
+            return schema(city="Riverside", state="CA", geography_scope=None, tasks=[
+                {"specialist": "data", "intent": "create a plan", "actions": ["prepare_population"]},
+            ])
+
+    intent = MasterAgent(llm=LLM()).extract_turn_intent(
+        "create a vax plan for riverside, ca", Scenario(),
+    )
+
+    assert intent.city == "Riverside"
+    assert intent.state == "CA"
+    assert intent.geography_scope is None
+
+
+def test_successful_model_actions_are_not_overridden_by_plan_keywords() -> None:
+    class LLM:
+        def structured(self, _prompt: str, schema: type):
+            return schema(city="Hinds County", state="MS", tasks=[
+                {"specialist": "research", "intent": "research", "actions": ["research"]},
+                {"specialist": "optimize", "intent": "optimize", "actions": ["optimize"]},
+            ])
+
+    scenario = Scenario()
+    message = "create a vax plan for Hinds County, MS"
+    intent = MasterAgent(llm=LLM()).extract_turn_intent(message, scenario)
+
+    assert _authorized_actions(intent, message, scenario) == {"research", "optimize"}
 
 
 def test_retry_repairs_a_previously_truncated_county_in_the_active_scenario() -> None:
@@ -239,6 +307,17 @@ def test_retry_repairs_a_previously_truncated_county_in_the_active_scenario() ->
 
     assert scenario.request.city == "Hinds County"
     assert scenario.request.state == "MS"
+
+
+def test_explicit_plan_location_replaces_previous_scenario_geography() -> None:
+    scenario = Scenario()
+    scenario.update_request(city="Hinds County", state="MS")
+    scenario.add_artifact(Artifact(kind="synthetic_population", producer="test"))
+
+    MasterAgent().record_user_facts("create a vax plan for King County, WA", scenario)
+
+    assert (scenario.request.city, scenario.request.state) == ("King County", "WA")
+    assert not scenario.artifacts
 
 
 def test_structured_plan_intent_authorizes_population_without_population_words(tmp_path: Path) -> None:
@@ -266,7 +345,7 @@ def test_structured_plan_intent_authorizes_population_without_population_words(t
     assert operations.calls == [("population", ("Apache County", "AZ", "data"))]
 
 
-def test_overeager_model_cannot_introduce_unstated_work(tmp_path: Path) -> None:
+def test_model_declared_work_is_dispatched_without_keyword_authorization(tmp_path: Path) -> None:
     class OvereagerLLM:
         def structured(self, _prompt: str, schema: type):
             return schema(tasks=[{"specialist": "data", "intent": "hello", "actions": ["prepare_population"]}])
@@ -280,8 +359,8 @@ def test_overeager_model_cannot_introduce_unstated_work(tmp_path: Path) -> None:
     intent = agent.extract_turn_intent("hello", scenario)
     agent.dispatch("hello", scenario, intent=intent, context=ctx)
 
-    assert operations.calls == []
-    assert ctx.authorizations == set()
+    assert operations.calls == [("population", ("Hinds County", "MS", "data"))]
+    assert ctx.authorizations == {"prepare_population"}
 
 
 def test_user_facing_llm_prompt_declines_unrelated_requests() -> None:
@@ -348,9 +427,17 @@ def test_validation_stops_dependent_work(tmp_path: Path, checker: Checker, expec
 
     assert result.blockers
     assert expected in (result.summary + " " + " ".join(result.blockers)).casefold()
-    with pytest.raises(SpecialistToolError):
+    if expected == "could not validate":
+        with pytest.raises(SpecialistToolError):
+            registry.prepare_population(ctx)
+        assert operations.calls == []
+    else:
+        # Vaccine eligibility blocks vaccination planning, not the independent
+        # population stage when the study location itself is valid.
         registry.prepare_population(ctx)
-    assert operations.calls == []
+        assert operations.calls == [("population", ("Hinds County", "MS", "data"))]
+        with pytest.raises(SpecialistToolError, match="not eligible"):
+            registry.require_valid_study(ctx)
 
 
 def test_registry_enforces_population_candidate_and_active_job_prerequisites(tmp_path: Path) -> None:

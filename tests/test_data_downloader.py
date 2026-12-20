@@ -32,7 +32,7 @@ class RoadEdgeDownloadTests(unittest.TestCase):
 
         self.assertEqual(calls, list(DatasetDownloader.OVERPASS_URLS[:2]))
 
-    def test_rate_limited_request_waits_before_retrying(self) -> None:
+    def test_rate_limited_request_does_not_repeat_the_same_endpoint(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             downloader = DatasetDownloader(temporary, retries=2)
             rate_limited = HTTPError("https://example.test", 429, "Too Many Requests", None, None)
@@ -41,7 +41,7 @@ class RoadEdgeDownloadTests(unittest.TestCase):
                 with self.assertRaises(DownloadError):
                     downloader._request_json("https://example.test")
 
-        sleep.assert_called_once_with(DatasetDownloader.OVERPASS_RATE_LIMIT_COOLDOWN_SECONDS)
+        sleep.assert_not_called()
 
     def test_mobility_catalog_repair_reuses_activity_download_without_nhts(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

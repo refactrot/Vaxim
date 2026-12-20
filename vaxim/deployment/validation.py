@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import requests
+from vaxim.network import ExternalServiceUnavailable, resilient_call
 
 
 # Compact, source-linked facts for diseases Vaxim can safely classify without
@@ -38,16 +39,22 @@ def _us_place_exists(place: str, state: str) -> bool:
     """Validate a county/city through the public OpenStreetMap geocoder."""
 
     state_name = STATE_NAMES.get(state.upper(), state)
-    response = requests.get(
-        "https://nominatim.openstreetmap.org/search",
-        params={"q": f"{place}, {state_name}, United States", "format": "jsonv2", "limit": 5},
-        headers={"User-Agent": "Vaxim-study-validation/1.0"}, timeout=5,
-    )
-    response.raise_for_status()
+    params = {"q": f"{place}, {state_name}, United States", "format": "jsonv2", "limit": 5}
+    def invoke() -> list[dict[str, Any]]:
+        response = requests.get("https://nominatim.openstreetmap.org/search", params=params, headers={"User-Agent": "Vaxim-study-validation/1.0"}, timeout=5)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, list):
+            raise ValueError("Nominatim returned a non-list payload")
+        return payload
+    response = resilient_call(
+        service="nominatim", operation="place-search", fingerprint={"place": place, "state": state_name},
+        providers=(("nominatim", invoke),), on_notice=lambda _message: None, cache=False,
+    ).value
     return any(
         item.get("name", "").casefold() == place.casefold()
         and state_name.casefold() in item.get("display_name", "").casefold()
-        for item in response.json()
+        for item in response
     )
 
 
@@ -76,6 +83,26 @@ def _cached_county_exists(place: str, state: str) -> bool:
     return any(path.name.casefold() in wanted and path.is_file() for path in data_root.rglob("*"))
 
 
+def _cached_boundary_exists(place: str, state: str) -> bool:
+    """Use exact OSM boundary records in the opt-in cached demonstration."""
+    from .demo_cache import enabled
+    if not enabled() or state.upper() not in STATE_NAMES:
+        return False
+    key = re.sub(r"[^\w]+", "_", f"{place}_{state.upper()}").strip("_")
+    path = Path("data/web/osm") / f"{key}_boundary.json"
+    if not path.is_file():
+        return False
+    try:
+        import json
+        records = json.loads(path.read_text(encoding="utf-8"))
+        return any(item.get("name", "").casefold() == place.casefold()
+                   and item.get("addresstype") in {"city", "county"}
+                   and STATE_NAMES[state.upper()].casefold() in item.get("display_name", "").casefold()
+                   and item.get("geojson") for item in records)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 class VaccineEligibilityChecker:
     """Validate infectious diseases and check whether preventive vaccine exists."""
 
@@ -92,18 +119,12 @@ class VaccineEligibilityChecker:
                     "ICD_CLIENT_ID and ICD_CLIENT_SECRET are required to validate "
                     "an infectious disease with WHO ICD-11."
                 )
-            response = requests.post(
-                "https://icdaccessmanagement.who.int/connect/token",
-                data={
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "scope": "icdapi_access",
-                    "grant_type": "client_credentials",
-                },
-                timeout=15,
-            )
-            response.raise_for_status()
-            self._token = response.json()["access_token"]
+            def token_request() -> str:
+                response = requests.post("https://icdaccessmanagement.who.int/connect/token", data={"client_id": client_id, "client_secret": client_secret, "scope": "icdapi_access", "grant_type": "client_credentials"}, timeout=15)
+                response.raise_for_status()
+                return str(response.json()["access_token"])
+            # OAuth credentials and token responses are deliberately never cached.
+            self._token = resilient_call(service="who-icd", operation="token", fingerprint={"client_id_present": True}, providers=(("who", token_request),), cache=False).value
         return {
             "Authorization": f"Bearer {self._token}",
             "API-Version": "v2",
@@ -113,13 +134,11 @@ class VaccineEligibilityChecker:
 
     def _latest_release(self) -> str:
         if self._release is None:
-            response = requests.get(
-                "https://id.who.int/icd/release/11/mms",
-                headers=self._headers(),
-                timeout=15,
-            )
-            response.raise_for_status()
-            self._release = response.json()["latestRelease"].rstrip("/").rsplit("/", 2)[-2]
+            def invoke() -> str:
+                response = requests.get("https://id.who.int/icd/release/11/mms", headers=self._headers(), timeout=15)
+                response.raise_for_status()
+                return response.json()["latestRelease"].rstrip("/").rsplit("/", 2)[-2]
+            self._release = resilient_call(service="who-icd", operation="latest-release", fingerprint={"release": "11/mms"}, providers=(("who", invoke),), cache=False).value
         return self._release
 
     def is_infectious_disease(self, disease: str) -> bool:
@@ -128,26 +147,27 @@ class VaccineEligibilityChecker:
         # Preserve the prior useful fast path for an already supplied ICD code.
         if len(disease) >= 2 and disease[0] == "1" and disease[1].isalpha():
             return True
-        response = requests.get(
-            f"https://id.who.int/icd/release/11/{self._latest_release()}/mms/search",
-            headers=self._headers(),
-            params={
-                "q": disease,
-                "flatResults": "true",
-                "medicalCodingMode": "true",
-                "useFlexisearch": "true",
-            },
-            timeout=15,
-        )
-        response.raise_for_status()
-        matches: list[dict[str, Any]] = response.json().get("destinationEntities", [])
+        release = self._latest_release()
+        def invoke() -> list[dict[str, Any]]:
+            response = requests.get(f"https://id.who.int/icd/release/11/{release}/mms/search", headers=self._headers(), params={"q": disease, "flatResults": "true", "medicalCodingMode": "true", "useFlexisearch": "true"}, timeout=15)
+            response.raise_for_status()
+            payload = response.json().get("destinationEntities", [])
+            if not isinstance(payload, list):
+                raise ValueError("WHO ICD search returned an invalid payload")
+            return payload
+        matches = resilient_call(service="who-icd", operation="disease-search", fingerprint={"release": release, "disease": disease}, providers=(("who", invoke),), cache=False).value
         return any(match.get("chapter") == "01" for match in matches)
 
     def validate_location(self, city: str, state: str) -> bool:
         """Validate a US city/state pair without creating an import-time dependency."""
+        # City is a user-facing disambiguation suffix; geocoders normally call
+        # Riverside City simply Riverside. Keep the canonical scenario/cache key.
+        city = re.sub(r"\s+City$", "", city, flags=re.I)
+        if _cached_boundary_exists(city, state):
+            return True
         try:
             return _us_place_exists(city, state)
-        except requests.RequestException:
+        except (requests.RequestException, ExternalServiceUnavailable):
             # County records are not represented by uszipcode's city search.
             # Use Vaxim's existing Census/OSM-derived inputs before trying that
             # city-only fallback.
@@ -160,6 +180,21 @@ class VaccineEligibilityChecker:
 
             return bool(SearchEngine().by_city_and_state(city=city, state=state))
         except ValueError:
+            return False
+
+    def ambiguous_location(self, place: str, state: str) -> bool:
+        """Whether an unqualified place names both a city and a county."""
+
+        if re.search(r"\b(?:County|City)$", place.strip(), re.I):
+            return False
+        county = f"{place} County"
+        if _cached_county_exists(county, state):
+            # An explicit county cache plus a valid city is enough to avoid
+            # silently choosing the city when the geocoder is unavailable.
+            return self.validate_location(place, state)
+        try:
+            return _us_place_exists(place, state) and _us_place_exists(county, state)
+        except (requests.RequestException, ExternalServiceUnavailable):
             return False
 
     def vaccine_fact(self, disease: str) -> dict[str, Any] | None:

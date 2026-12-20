@@ -58,8 +58,10 @@ you substitute its Python executable). Multiline examples using `\` are POSIX
 shell syntax; on Windows, run them as a single line.
 
 Before launching, replace the placeholder values in `.env`. `GROQ_API_KEY` is
-the normal chat-model key. `GEMINI_API_KEY` provides chat fallback and powers
-opt-in grounded outbreak research. A `CENSUS_API_KEY` is required to download
+the normal chat-model key. `GEMINI_API_KEY` is the second chat fallback and powers
+opt-in grounded outbreak research. Set `OPENAI_API_KEY` to enable the optional
+third chat fallback, which uses `gpt-5-nano` unless `OPENAI_MODEL` overrides it.
+A `CENSUS_API_KEY` is required to download
 and generate fresh county populations. The WHO ICD credentials are required
 only for live ICD-11 disease validation. Tavily, Brave, and Serper keys are
 optional search alternatives; when none is configured, Vaxim uses the `ddgs`
@@ -81,6 +83,59 @@ are saved with the active scenario under `.vaxim/scenarios`. Refreshing or
 restarting restores the most recently active scenario. This is a local tool:
 it has no hosted deployment, user accounts, or network authentication, so do
 not expose its port beyond the local machine.
+
+### Fast live demonstrations
+
+Set `VAXIM_DEMO_CACHE=1` in `.env` before launching Vaxim to reuse complete,
+same-geography population, plan-triangle, route, uptake, and paired infection
+comparison artifacts from prior saved
+scenarios. Reused outputs are explicitly identified as cached in the chat and
+retain their original files; Vaxim does not present them as newly calculated.
+Set it back to `0` (or remove it) to run every stage fresh.
+
+Simulation reuse checks the population, behavior model, POIs, selected sites,
+route schedule, daily capacities, duration, seeds, and simulator/configuration
+versions. Missing or incompatible outputs run normally and become reusable
+after they complete. Chat responses are generated live and are never cached.
+Cached routes retain their original dates and any partial-routing status.
+Reusable artifact metadata is retained separately from saved chats, so deleting
+a chat does not discard matching cached results. This metadata excludes chat
+history and AI replies.
+In demo mode AI calls have a 24-second budget, short provider timeouts, and
+bounded handling of token-quota resets; unavailable AI services still report
+an unavailable response instead of claiming that work completed.
+
+To index compatible legacy Riverside city outputs and verify the six-prompt
+demonstration with real AI calls, run:
+
+```console
+python -m scripts.benchmark_riverside_demo --prepare --require-cached
+```
+
+The report is saved to `output/riverside_demo_benchmark.json` and fails if
+the full sequence takes 300 seconds or more, starts a compute job, lacks the
+requested outputs, or cannot obtain live AI responses. If required outputs
+do not exist yet, omit `--require-cached` for a preparation run (which can
+take longer), then repeat the timed cached check. The local `.env` must
+contain `VAXIM_DEMO_CACHE=1` when launching the browser UI as well.
+The default geography reply in this benchmark is the exact short answer `city`;
+the check requires a live AI interpretation of that reply. Pending geography
+answers use an explicit model schema rather than literal-answer matching. Use
+`python -m scripts.evaluate_geography_clarification` to test repeated short
+answers, paraphrases, negation and an unresolved question against the live model.
+
+Population map reuse caches the population CSV and packed coordinates, agent
+IDs and attributes under `data/.map_data`; it renders fresh HTML from the
+current design instead of reusing saved map HTML. Missing map HTML never
+invalidates a usable population dataset. The default street background loads
+only visible tiles, and the viewer also offers terrain and local-street
+backgrounds. Failed online tile requests fall back to local OSM roads without
+displaying server-error images. Set `VAXIM_MAP_TILE_URL` to an empty value for
+local-only population maps.
+
+The candidate, route and uptake maps also embed these streets, so their
+backgrounds do not depend on external raster-tile access. To repair older saved
+maps without recomputing their results, run `python -m scripts.repair_map_basemaps`.
 
 ## Master-agent terminal
 
@@ -659,3 +714,44 @@ run_vaccination_scheduler.bat "County Name" ST SITE_PLAN_K VAN_COUNT START_DATE 
 
 See [architecture](docs/architecture.md) for module ownership and supported
 compatibility imports.
+
+## Conversational planning and infection comparisons
+
+The web planner uses the configured AI provider to distinguish questions from
+requests to do work, interpret follow-up choices, and explain completed results.
+A conversational turn does not create a failed workflow. Planning requests can
+prepare available data immediately, pause for missing placement choices, and
+resume routing and simulation after the user selects a candidate and fleet.
+Geography changes invalidate dependent outputs, including their visible maps.
+Provider failures are reported explicitly; they do not silently trigger a
+keyword-based substitute workflow.
+
+After routing a selected plan, ask about infection with and without that plan.
+The comparison runs the real SEIRD engine over the same representative sample
+of up to 1,000 people, the campaign duration, and five paired random seeds.
+The no-plan arm retains existing vaccination status and removes the additional
+campaign. The plan arm follows the route's scheduled daily doses, scaled to the
+sample fraction with cumulative rounding. Reports include
+final S/E/I/R/D counts, incident infection events, peak infectious counts and
+infectious person-days, along with means, sample standard deviations and paired
+differences. Explicit restart requests create a fresh experiment directory.
+Each experiment saves input hashes, sampled IDs, seeds, resolved configuration,
+replicate results, aggregate counts and an HTML comparison. These are synthetic
+sample outcomes under the configured disease assumptions, not calibrated
+population forecasts; vaccination protection is immediate in this model.
+
+Run the offline conversation and experiment contracts with:
+
+```console
+python -m pytest tests/test_conversation_workflow.py tests/test_infection_comparison.py tests/test_autonomous_supervisor.py
+```
+
+For a separate live-provider intent check (requires configured credentials):
+
+```console
+python -m scripts.evaluate_conversation --live --delay 10 --output output/conversation_eval.json
+```
+
+The live report records provider calls and counts provider failures or offline
+fallbacks as failures. It checks interpretation; browser execution is a separate
+end-to-end check.

@@ -92,6 +92,30 @@ function inlineMarkdown(value) {
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
 }
 
+function markdownTableCells(raw) {
+  const line = raw.trim();
+  const cells = [];
+  let cell = '';
+  let lastSeparator = -1;
+  for (let position = 0; position < line.length; position++) {
+    const character = line[position];
+    if (character === '\\' && /[\\|]/.test(line[position + 1] || '')) {
+      cell += line[++position];
+    } else if (character === '|') {
+      cells.push(cell.trim());
+      cell = '';
+      lastSeparator = position;
+    } else {
+      cell += character;
+    }
+  }
+  if (lastSeparator < 0) return null;
+  cells.push(cell.trim());
+  if (line.startsWith('|')) cells.shift();
+  if (lastSeparator === line.length - 1) cells.pop();
+  return cells.length ? cells : null;
+}
+
 function markdownBlocks(text, animate = false) {
   const lines = String(text).split(/\r?\n/);
   const output = [];
@@ -101,9 +125,45 @@ function markdownBlocks(text, animate = false) {
     if (list) output.push(`</${list}>`);
     list = null;
   };
-  for (const raw of lines) {
-    const line = raw.trim();
+  const nextContent = start => {
+    while (start < lines.length && !lines[start].trim()) start++;
+    return start;
+  };
+  const reveal = () => animate ? ` class="reveal-line" style="--line-index:${index++}"` : '';
+  for (let position = 0; position < lines.length; position++) {
+    const line = lines[position].trim();
     if (!line) { closeList(); continue; }
+    const fence = line.match(/^(`{3,}|~{3,})/);
+    if (fence) {
+      closeList();
+      const code = [];
+      const closingFence = new RegExp(`^${fence[1][0]}{${fence[1].length},}\\s*$`);
+      while (++position < lines.length && !closingFence.test(lines[position].trim())) code.push(lines[position]);
+      output.push(`<pre${reveal()}><code>${escapeHtml(code.join('\n'))}</code></pre>`);
+      continue;
+    }
+    const headers = markdownTableCells(line);
+    const separatorPosition = nextContent(position + 1);
+    const separators = markdownTableCells(lines[separatorPosition] || '');
+    if (headers && separators && headers.length === separators.length && separators.every(cell => /^:?-{3,}:?$/.test(cell))) {
+      closeList();
+      const alignments = separators.map(cell => cell.startsWith(':') && cell.endsWith(':') ? 'center' : cell.endsWith(':') ? 'right' : 'left');
+      const row = (cells, header = false) => '<tr>' + headers.map((_, column) => {
+        const tag = header ? 'th' : 'td';
+        return `<${tag}${header ? ' scope="col"' : ''} style="text-align:${alignments[column]}">${inlineMarkdown(cells[column] || '')}</${tag}>`;
+      }).join('') + '</tr>';
+      const rows = [];
+      position = separatorPosition;
+      while (true) {
+        const rowPosition = nextContent(position + 1);
+        const cells = markdownTableCells(lines[rowPosition] || '');
+        if (!cells || /^(`{3,}|~{3,})/.test(lines[rowPosition].trim())) break;
+        rows.push(row(cells));
+        position = rowPosition;
+      }
+      output.push(`<div class="markdown-table${animate ? ' reveal-line' : ''}"${animate ? ` style="--line-index:${index++}"` : ''} role="region" aria-label="Table" tabindex="0"><table><thead>${row(headers, true)}</thead><tbody>${rows.join('')}</tbody></table></div>`);
+      continue;
+    }
     const bullet = line.match(/^--?\s+(.+)/) || line.match(/^\*\s+(.+)/);
     const numbered = line.match(/^\d+[.)]\s+(.+)/);
     if (bullet || numbered) {
@@ -133,15 +193,15 @@ function messageElement(message, animate = false) {
   const article = document.createElement('article');
   article.className = `message ${message.role}`;
   article.dataset.messageId = message.id || '';
-  if (message.role === 'assistant') {
+  if (message.role === 'assistant' && message.presentation !== 'progress') {
     const details = document.createElement('details');
     details.className = 'work-details';
     const summary = document.createElement('summary');
     summary.textContent = elapsedLabel(message.elapsed_seconds);
     details.append(summary);
-    if (message.processes?.length) {
+    if (message.processes?.length || message.progress_checks?.length) {
       const list = document.createElement('ul');
-      message.processes.forEach(process => {
+      [...(message.processes || []), ...(message.progress_checks || [])].forEach(process => {
         const item = document.createElement('li');
         item.textContent = process;
         list.append(item);
@@ -243,7 +303,12 @@ function selectVisualization(key) {
   welcome.hidden = true;
 }
 
+let lastServerVisualization = null;
 function renderVisualizations(visualizations, activeKey, animateNew = false) {
+  const active = visualizations.find(item => item.key === activeKey);
+  const serverVisualization = active ? `${state?.scenario_id}:${active.key}:${active.artifact_id}:${active.path}` : null;
+  const newOutput = serverVisualization !== lastServerVisualization;
+  lastServerVisualization = serverVisualization;
   const newKeys = new Set(visualizations.map(item => item.key));
   rail.hidden = visualizations.length === 0;
   rail.replaceChildren(...visualizations.map(visualization => {
@@ -260,7 +325,7 @@ function renderVisualizations(visualizations, activeKey, animateNew = false) {
   const retainedKey = visualizations.some(item => item.key === selectedVisualizationKey)
     ? selectedVisualizationKey
     : null;
-  if (visualizations.length) selectVisualization(retainedKey || activeKey || visualizations.at(-1).key);
+  if (visualizations.length) selectVisualization((newOutput && activeKey) || retainedKey || activeKey || visualizations.at(-1).key);
   else { frame.hidden = true; welcome.hidden = false; }
 }
 
@@ -454,6 +519,7 @@ function connectEvents() {
     if (item.kind === 'status') showStatus(item.label);
     if (item.kind === 'progress') showProgress(item.label, item.percent);
     if (item.kind === 'fallback') showNotice('fallback', item.text);
+    if (item.kind === 'chat') await refreshState({animateLast: true});
     if (item.kind === 'job') { showNotice('job', item.label); cancelButton.hidden = false; }
     if (item.kind === 'visualization') await refreshState({animateTabs: true});
     if (item.kind === 'response') await refreshState({animateLast: true, animateTabs: true});

@@ -26,6 +26,7 @@ from vaxim.routing import load_road_graph
 from vaxim.visualization.population_map import render_population_map
 
 from .candidates import import_frontier_csv
+from .demo_cache import record_triangle_cache_key, simulation_cache_key
 from .jobs import ManagedJobRunner
 from .scenario import Artifact, BehaviorModelArtifact, RouteArtifact, Scenario, SimulationArtifact
 
@@ -210,6 +211,7 @@ class MasterOperations:
                 # candidate-selection loop.
                 self._open_visualization(map_path)
             candidates = import_frontier_csv(scenario, frontier, source="triangle", map_path=map_path if map_path.is_file() else None)
+            record_triangle_cache_key(scenario, candidates, request)
             for candidate in candidates:
                 demand = output_dir / candidate.id / "site_demand_estimates.csv"
                 if demand.is_file():
@@ -229,7 +231,7 @@ class MasterOperations:
             inputs = DatasetDownloader(data_dir=root).download_weekly_mobility_inputs(county=request.county, state=request.state)
             cbsa = resolve_cbsa(request.county, request.state, cache_dir=root)
             output_dir = _scenario_triangle_output_dir(scenario, request)
-            weekly_dir = output_dir.parent / "weekly_mobility_10000"
+            weekly_dir = output_dir / "weekly_mobility_10000"
             progress("Generating seven-day trip chains")
             paths = assign_weekly_trip_chains(
                 request.population_csv, inputs["mobility_pois"], inputs["nhts_persons"], inputs["nhts_trips"],
@@ -238,7 +240,7 @@ class MasterOperations:
             mobility = scenario.add_artifact(Artifact(
                 kind="weekly_mobility", producer="DataAgent",
                 paths={**{name: str(path.resolve()) for name, path in paths.items()}, "poi_csv": str(inputs["mobility_pois"].resolve())},
-                summary={"cbsa": cbsa, "population_limit": population_limit},
+                summary={"county": request.county, "state": request.state, "cbsa": cbsa, "population_limit": population_limit},
             ))
             progress("Running the ten-profile placement triangle")
             frontier = optimize_split_fleet_triangle(
@@ -260,6 +262,7 @@ class MasterOperations:
             if map_path.is_file():
                 self._open_visualization(map_path)
             candidates = import_frontier_csv(scenario, frontier, source="triangle", map_path=map_path if map_path.is_file() else None)
+            record_triangle_cache_key(scenario, candidates, request)
             for candidate in candidates:
                 demand = output_dir / candidate.id / "site_demand_estimates.csv"
                 if demand.is_file():
@@ -315,7 +318,7 @@ class MasterOperations:
             progress("Calculating road travel times and scheduling vans")
             travel = _road_travel_minutes(depots, stops, load_road_graph(roads), 40.0)
             plan = plan_routes(
-                scenario.request.campaign_start_date or date.today().isoformat(), 30, fleet, depots, stops,
+                scenario.request.campaign_start_date or date.today().isoformat(), scenario.request.planning_horizon_days, fleet, depots, stops,
                 RoutingOptions(1000, 480, solver_time_limit_seconds=.02), travel_minutes=travel,
             )
             output = demand_csv.parent / "vaccination_route_schedule.json"
@@ -330,11 +333,11 @@ class MasterOperations:
                 location_ids={site_id: index for index, site_id in enumerate(sorted(selected.site_ids), start=1)},
             )
             self._open_visualization(map_path)
-            feasibility = "feasible" if plan.solver_status == "COMPLETE" else "partial"
-            artifact = scenario.add_artifact(Artifact(kind="route_plan", producer="RoutingAgent", paths={"json": str(output.resolve()), "map": str(map_path.resolve())}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"solver_status": plan.solver_status, "scheduled_stops": len(plan.scheduled_stop_ids), "fleet": fleet, "depot_policy": "default healthcare depots"}))
+            feasibility = "partial" if plan.unscheduled_stops else "feasible"
+            artifact = scenario.add_artifact(Artifact(kind="route_plan", producer="RoutingAgent", paths={"json": str(output.resolve()), "map": str(map_path.resolve())}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"county": county, "state": state, "solver_status": plan.solver_status, "ordering_method": plan.ordering_method, "scheduled_stops": len(plan.scheduled_stop_ids), "fleet": fleet, "horizon_days": scenario.request.planning_horizon_days, "depot_policy": "default healthcare depots"}))
             route = RouteArtifact(candidate_id=selected.id, artifact_id=artifact.id, feasibility=feasibility)
             scenario.routes[route.id] = route; scenario.touch()
-            return [artifact.id], f"Generated and opened the route plan for {selected.id} using {fleet} vans; status {plan.solver_status}."
+            return [artifact.id], f"Generated and opened the route plan for {selected.id} using {fleet} vans; status {plan.solver_status}; stop ordering {plan.ordering_method}."
 
         return self.jobs.submit(scenario, "route_selected_triangle", work)
 
@@ -357,8 +360,8 @@ class MasterOperations:
             )
             output = Path(request.output_path); output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(json.dumps(asdict(plan), default=str, indent=2), encoding="utf-8")
-            feasibility = "feasible" if plan.solver_status == "COMPLETE" else "partial"
-            artifact = scenario.add_artifact(Artifact(kind="route_plan", producer="RoutingAgent", paths={"json": str(output.resolve())}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"solver_status": plan.solver_status, "scheduled_stops": len(plan.scheduled_stop_ids)}))
+            feasibility = "partial" if plan.unscheduled_stops else "feasible"
+            artifact = scenario.add_artifact(Artifact(kind="route_plan", producer="RoutingAgent", paths={"json": str(output.resolve())}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"solver_status": plan.solver_status, "ordering_method": plan.ordering_method, "scheduled_stops": len(plan.scheduled_stop_ids)}))
             route = RouteArtifact(candidate_id=selected.id, artifact_id=artifact.id, feasibility=feasibility)
             scenario.routes[route.id] = route
             scenario.touch()
@@ -439,22 +442,57 @@ class MasterOperations:
             ))
             behavior = BehaviorModelArtifact(artifact_id=existing.id, calibration_label="synthetic behavioral scenario")
             scenario.behavior_models[behavior.id] = behavior
-        request_path = demand_path.parent / "abm_uptake_request.json"
+        request_dir = Path("data/deployment/abm") / scenario.scenario_id / selected.id
+        request_dir.mkdir(parents=True, exist_ok=True)
+        request_path = request_dir / "abm_uptake_request.json"
         request_path.write_text(json.dumps({
             "population_csv": str(Path(population).resolve()), "behavior_model_path": str(model_path),
-            "outlets": list(sites.values()), "output_dir": str((demand_path.parent / "abm_uptake").resolve()),
-            "days": 30, "seeds": list(range(10)),
+            "outlets": list(sites.values()), "output_dir": str((request_dir / "abm_uptake").resolve()),
+            "days": scenario.request.planning_horizon_days, "seeds": list(range(10)),
             "notes": "Review each outlet's daily_capacity and open_days before simulation. The ABM runs nine uptake-only seeds plus one integrated visualization seed; defaults are 1,000 doses/day and every day.",
         }, indent=2), encoding="utf-8")
         scenario.add_artifact(Artifact(kind="abm_uptake_request", producer="ABMAgent", paths={"json": str(request_path.resolve())}, input_artifact_ids=[existing.id, selected.artifact_id] if selected.artifact_id else [existing.id], summary={"candidate_id": selected.id, "site_count": len(sites), "default_daily_capacity": 1000, "seeds": 10}))
         scenario.touch()
         return request_path
 
+    def queue_infection_comparison(self, scenario: Scenario, request: UptakeRequest):
+        from uuid import uuid4
+        from vaxim.abm.comparison import compare_infection, scheduled_outlets
+        if scenario.selected_candidate_id is None:
+            raise ValueError("Select a candidate before comparing infection outcomes.")
+        candidate_id = scenario.selected_candidate_id
+        route = next((item for item in reversed(list(scenario.routes.values())) if item.candidate_id == candidate_id), None)
+        if route is None:
+            raise ValueError("Route the selected plan before comparing its infection impact.")
+        route_artifact = scenario.artifacts[route.artifact_id]
+        mobility = next((artifact for artifact in reversed(list(scenario.artifacts.values())) if artifact.kind == "weekly_mobility"), None)
+        if mobility is None:
+            raise ValueError("Prepare mobility before comparing infection outcomes.")
+        days = request.days or scenario.request.planning_horizon_days
+        outlets = scheduled_outlets([VaccinationOutlet(**item) for item in request.outlets], Path(route_artifact.paths["json"]), days)
+        output = Path(request.output_dir).parent / "infection_comparisons" / uuid4().hex
+
+        def work(progress):
+            paths = compare_infection(request.population_csv, request.behavior_model_path, mobility.paths["poi_csv"],
+                                      outlets, output, days=days, progress=progress)
+            summary = json.loads(paths["summary"].read_text(encoding="utf-8"))
+            cache_key = simulation_cache_key(scenario, request, "infection_comparison")
+            artifact = scenario.add_artifact(Artifact(kind="infection_comparison", producer="ABMAgent",
+                paths={name: str(path.resolve()) for name, path in paths.items()},
+                summary={"candidate_id": candidate_id, **summary, "demo_cache_key": cache_key}, input_artifact_ids=[route_artifact.id, mobility.id]))
+            return [artifact.id], f"Compared with-plan and without-plan infection outcomes over {days} days using five paired seeds and {summary['agents_per_arm']} simulated agents per arm."
+
+        return self.jobs.submit(scenario, "compare_infection", work)
+
     def queue_uptake(self, scenario: Scenario, request: UptakeRequest):
         if scenario.selected_candidate_id is None:
             raise ValueError("No candidate is selected. Use /select <candidate-id> before uptake simulation.")
         selected = scenario.candidates[scenario.selected_candidate_id]
         outlets = [VaccinationOutlet(**item) for item in request.outlets]
+        route = next((item for item in reversed(list(scenario.routes.values())) if item.candidate_id == selected.id), None)
+        if route is not None:
+            from vaxim.abm.comparison import scheduled_outlets
+            outlets = scheduled_outlets(outlets, Path(scenario.artifacts[route.artifact_id].paths["json"]), request.days or 30)
         for outlet in outlets:
             if outlet.kind == "van" and outlet.outlet_id not in selected.site_ids:
                 raise ValueError(f"Van outlet {outlet.outlet_id!r} is not in selected candidate {selected.id!r}")
@@ -498,7 +536,8 @@ class MasterOperations:
             progress("Opening the uptake and integrated SEIRD maps")
             self._open_visualization(map_path)
             self._open_visualization(mobility_map_path)
-            artifact = scenario.add_artifact(Artifact(kind="uptake_simulation", producer="ABMAgent", paths={**{name: str(path.resolve()) for name, path in paths.items()}, "map": str(map_path.resolve()), "mobility_map": str(mobility_map_path.resolve())}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"candidate_id": selected.id, "label": "synthetic behavioral scenario", "integrated_seed": request.seeds[-1], "uptake_only_seeds": request.seeds[:-1]}))
+            cache_key = simulation_cache_key(scenario, request, "uptake_simulation")
+            artifact = scenario.add_artifact(Artifact(kind="uptake_simulation", producer="ABMAgent", paths={**{name: str(path.resolve()) for name, path in paths.items()}, "map": str(map_path.resolve()), "mobility_map": str(mobility_map_path.resolve())}, input_artifact_ids=[selected.artifact_id] if selected.artifact_id else [], summary={"candidate_id": selected.id, "label": "synthetic behavioral scenario", "integrated_seed": request.seeds[-1], "uptake_only_seeds": request.seeds[:-1], "demo_cache_key": cache_key}))
             behavior_id = next((key for key, value in scenario.behavior_models.items() if scenario.artifacts[value.artifact_id].paths.get("model") == str(Path(request.behavior_model_path).resolve())), "external")
             simulation = SimulationArtifact(artifact_id=artifact.id, candidate_id=selected.id, behavior_model_id=behavior_id)
             scenario.simulations[simulation.id] = simulation

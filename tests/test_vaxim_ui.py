@@ -8,8 +8,9 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from vaxim.deployment.jobs import ManagedJobRunner
+from vaxim.deployment.runtime import SpecialistResult
 from vaxim.progress import report_progress, report_status, reporting_to
-from vaxim.deployment.scenario import Artifact, JobRecord, Scenario, ScenarioStore
+from vaxim.deployment.scenario import Artifact, JobRecord, Scenario, ScenarioStore, UIMessage
 from vaxim.deployment.web import UIController, create_app
 
 
@@ -32,6 +33,18 @@ def test_scenario_files_without_ui_state_remain_loadable(tmp_path: Path) -> None
     assert scenario.ui.messages == []
     assert scenario.ui.visualizations == {}
     assert scenario.ui.next_event_id == 1
+
+
+def test_listing_scenarios_does_not_interrupt_or_rewrite_running_jobs(tmp_path: Path) -> None:
+    controller = UIController(tmp_path / "scenarios", use_llm=False)
+    scenario = controller.scenario
+    job = JobRecord(kind="simulate_uptake", status="running")
+    scenario.jobs[job.id] = job
+    path = controller.store.save(scenario)
+    original = path.read_bytes()
+    assert controller.scenario_choices()
+    assert path.read_bytes() == original
+    assert scenario.jobs[job.id].status == "running"
 
 
 def test_structured_reporting_replaces_terminal_progress_when_active() -> None:
@@ -104,6 +117,48 @@ def test_local_api_runs_terminal_turn_and_restores_it(tmp_path: Path) -> None:
     restored = UIController(scenarios, use_llm=False)
     assert restored.scenario.scenario_id == state["scenario_id"]
     assert restored.scenario.ui.messages[-1].role == "assistant"
+
+
+def test_ambiguous_geography_question_is_visible_in_browser_chat(tmp_path: Path) -> None:
+    class Checker:
+        def ambiguous_location(self, city: str, state: str) -> bool:
+            return (city, state) == ("Riverside", "CA")
+
+        def validate_location(self, *_args) -> bool:
+            return True
+
+        def vaccine_fact(self, _disease: str):
+            raise AssertionError("Population work does not require a disease")
+
+    class Data:
+        name = "data"
+
+        def handle(self, _message: str, scenario: Scenario, **_kwargs):
+            artifact = scenario.add_artifact(Artifact(
+                kind="synthetic_population", producer="test",
+                summary={"county": scenario.request.city, "state": scenario.request.state},
+            ))
+            return SpecialistResult(summary="Population is ready.", artifact_ids=[artifact.id])
+
+    controller = UIController(tmp_path / "scenarios", use_llm=False)
+    controller.terminal.master.specialists[0].checker = Checker()
+    controller.terminal.master.specialists[2] = Data()
+    with TestClient(create_app(controller=controller)) as client:
+        assert client.post("/api/messages", json={"message": "create a vax plan for riverside, ca"}).status_code == 202
+        state = wait_until_idle(client)
+        assert "Riverside County, CA" in state["messages"][-1]["text"]
+        assert "city of Riverside, CA" in state["messages"][-1]["text"]
+        class ClarificationLLM:
+            def structured(self, _prompt, schema):
+                return schema(turn_kind="work", resume_pending=True, geography_scope="county",
+                              city="Riverside County", state="CA")
+        controller.terminal.master.llm = ClarificationLLM()
+        assert client.post("/api/messages", json={"message": "riverside county, california"}).status_code == 202
+        state = wait_until_idle(client)
+
+    assert "Population is ready" in state["messages"][-1]["text"]
+    assert controller.scenario.request.city == "Riverside County"
+    assert state["messages"][-1]["role"] == "assistant"
 
 
 def test_scenario_switch_preserves_event_cursor_and_does_not_leak_message(tmp_path: Path) -> None:
@@ -186,6 +241,47 @@ def test_progress_events_reset_by_label_and_metadata_is_suppressed(tmp_path: Pat
         ("Running batched Dijkstra", 50),
         ("Writing temporal paths", 25),
     ]
+
+
+def test_post_action_reason_is_plain_chat_without_work_details(tmp_path: Path) -> None:
+    controller = UIController(tmp_path / "scenarios", use_llm=False)
+    controller.active_turn_id = "turn"
+
+    controller._progress_reason("The route action finished with a partial schedule.")
+
+    message = controller.scenario.ui.messages[-1]
+    assert message.role == "assistant"
+    assert message.presentation == "progress"
+    assert controller.scenario.ui.events[-1].kind == "chat"
+
+
+def test_completed_turn_moves_progress_checks_under_its_final_response(tmp_path: Path) -> None:
+    controller = UIController(tmp_path / "scenarios", use_llm=False)
+    controller.active_turn_id = "turn"
+    controller._progress_reason("The route action finished.")
+    controller._progress_reason("The ABM action finished.")
+
+    controller._finish_response("Synthetic ranking ready.", "turn", 12.0)
+
+    assert [message.presentation for message in controller.scenario.ui.messages] == ["response"]
+    final = controller.scenario.ui.messages[-1]
+    assert final.text == "Synthetic ranking ready."
+    assert final.progress_checks == ["The route action finished.", "The ABM action finished."]
+
+
+def test_loading_completed_turn_compacts_legacy_progress_messages(tmp_path: Path) -> None:
+    controller = UIController(tmp_path / "scenarios", use_llm=False)
+    scenario = controller.scenario
+    scenario.ui.messages.extend([
+        UIMessage(role="user", text="Run it", turn_id="turn"),
+        UIMessage(role="assistant", text="The route action finished.", turn_id="turn", presentation="progress"),
+        UIMessage(role="assistant", text="Done.", turn_id="turn"),
+    ])
+
+    controller._collapse_completed_progress_messages()
+
+    assert [message.text for message in scenario.ui.messages] == ["Run it", "Done."]
+    assert scenario.ui.messages[-1].progress_checks == ["The route action finished."]
 
 
 def test_state_rehydrates_the_latest_live_stage_after_an_event_reconnect(tmp_path: Path) -> None:
@@ -286,6 +382,7 @@ def test_frontend_contains_requested_interaction_and_visual_contracts() -> None:
     assert "let selectedVisualizationKey = null;" in script
     assert "selectedVisualizationKey = key;" in script
     assert "const retainedKey = visualizations.some(item => item.key === selectedVisualizationKey)" in script
+    assert "message.progress_checks" in script
     assert "scenario-menu-button" in page
     assert "scenario-menu" in styles
     assert "/api/scenarios/select" in script
@@ -309,7 +406,7 @@ def test_frontend_contains_requested_interaction_and_visual_contracts() -> None:
     assert "messageHistory.append(messageElement(temporary));" in script
     assert "conversation.insertBefore(messageElement(temporary), liveWork);" not in script
     assert "conversation.replaceChildren" not in script
-    assert "/assets/app.js?v=20260831-message-dedupe" in page
+    assert "/assets/app.js?v=20261031-markdown-tables" in page
     assert "statusLine.textContent = label;" in script
     assert "progressCard.hidden = true;" in script
     assert "waiting-cursor" in page
@@ -318,11 +415,3 @@ def test_frontend_contains_requested_interaction_and_visual_contracts() -> None:
     assert "stopEvents();" in script
     assert "const scenarioChanged = next.scenario_id !== state?.scenario_id;" in script
     assert "scenarioId !== state?.scenario_id" in script
-
-
-def test_route_then_uptake_is_an_explicit_browser_workflow_only() -> None:
-    message = "Regenerate routes, animation, and uptake for triangle 4."
-
-    assert UIController._route_then_uptake_requested(message, "route_selected_triangle")
-    assert not UIController._route_then_uptake_requested("Regenerate routes for triangle 4.", "route_selected_triangle")
-    assert not UIController._route_then_uptake_requested(message, "simulate_uptake")

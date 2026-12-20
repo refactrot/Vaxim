@@ -25,7 +25,7 @@ class RoutingError(ValueError):
 
 
 class RoutingDependencyError(RuntimeError):
-    """Raised when OR-Tools is not installed in the active environment."""
+    """Reserved for routing backends that require an unavailable dependency."""
 
 
 class NoPathError(RoutingError):
@@ -112,6 +112,7 @@ class RoutingPlan:
     unscheduled_stops: tuple[UnscheduledStop, ...]
     travel_time_source: str
     solver_status: str
+    ordering_method: str = "OR_TOOLS"
 
     @property
     def scheduled_stop_ids(self) -> tuple[str, ...]:
@@ -296,8 +297,9 @@ def plan_routes(
     trips, overflow = _assign_trips(candidates, start, horizon_days, van_count, options.daily_route_minutes)
     unscheduled = [*impossible, *(UnscheduledStop(stop_id, "planning horizon has insufficient van time") for stop_id in overflow)]
     source = "provided matrix with Haversine fallback" if matrix.used_fallback and travel_minutes else ("provided matrix" if travel_minutes else "Haversine estimate")
-    status = "PARTIAL" if unscheduled else "FEASIBLE_OR_TOOLS"
-    return RoutingPlan(start, horizon_days, tuple(trips), tuple(sorted(unscheduled, key=lambda item: item.stop_id)), source, status)
+    status = "PARTIAL" if unscheduled else ("FEASIBLE_PYTHON" if matrix.used_python_fallback else "FEASIBLE_OR_TOOLS")
+    method = "PYTHON" if matrix.used_python_fallback else "OR_TOOLS"
+    return RoutingPlan(start, horizon_days, tuple(trips), tuple(sorted(unscheduled, key=lambda item: item.stop_id)), source, status, method)
 
 
 def _build_trip(
@@ -351,12 +353,26 @@ def _best_depot_route(
 
 
 def _order_stops(depot: Depot, stops: Sequence[VaccinationStop], matrix: "_TravelTimes", options: RoutingOptions) -> tuple[tuple[VaccinationStop, ...], int]:
+    """Use OR-Tools when allowed, otherwise order the trip in pure Python."""
+
+    if matrix.used_python_fallback:
+        return _order_stops_python(depot, stops, matrix)
+    try:
+        return _order_stops_ortools(depot, stops, matrix, options)
+    except ImportError:
+        matrix.used_python_fallback = True
+        return _order_stops_python(depot, stops, matrix)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 4551:
+            raise
+        matrix.used_python_fallback = True
+        return _order_stops_python(depot, stops, matrix)
+
+
+def _order_stops_ortools(depot: Depot, stops: Sequence[VaccinationStop], matrix: "_TravelTimes", options: RoutingOptions) -> tuple[tuple[VaccinationStop, ...], int]:
     """Use OR-Tools' routing search for a single depot-returning trip."""
 
-    try:
-        from ortools.constraint_solver import pywrapcp, routing_enums_pb2
-    except ImportError as exc:  # pragma: no cover - depends on the caller environment
-        raise RoutingDependencyError("OR-Tools is required; install the project's requirements.txt") from exc
+    from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
     nodes: list[Depot | VaccinationStop] = [depot, *stops]
     manager = pywrapcp.RoutingIndexManager(len(nodes), 1, 0)
@@ -383,6 +399,54 @@ def _order_stops(depot: Depot, stops: Sequence[VaccinationStop], matrix: "_Trave
             order.append(node)
         index = next_index
     return tuple(order), travel
+
+
+def _order_stops_python(depot: Depot, stops: Sequence[VaccinationStop], matrix: "_TravelTimes") -> tuple[tuple[VaccinationStop, ...], int]:
+    """Order a depot trip without native dependencies; solve small trips exactly."""
+
+    ordered = tuple(sorted(stops, key=lambda stop: stop.stop_id))
+    ids = [stop.stop_id for stop in ordered]
+    depot_id = depot.depot_id
+    if len(ordered) <= 10:
+        # Held-Karp: each state stores the cheapest directed path from the
+        # depot through a subset, ending at one stop. Ties use stop IDs.
+        states: dict[tuple[int, int], tuple[int, tuple[int, ...]]] = {}
+        for index, stop_id in enumerate(ids):
+            states[(1 << index, index)] = (matrix.minutes(depot_id, stop_id), (index,))
+        for mask in range(1, 1 << len(ordered)):
+            for last in range(len(ordered)):
+                current = states.get((mask, last))
+                if current is None:
+                    continue
+                cost, path = current
+                for next_index in range(len(ordered)):
+                    bit = 1 << next_index
+                    if mask & bit:
+                        continue
+                    key = (mask | bit, next_index)
+                    candidate = (cost + matrix.minutes(ids[last], ids[next_index]), (*path, next_index))
+                    if key not in states or candidate < states[key]:
+                        states[key] = candidate
+        full_mask = (1 << len(ordered)) - 1
+        travel, path = min(
+            (cost + matrix.minutes(ids[last], depot_id), path)
+            for last in range(len(ordered))
+            for cost, path in (states[(full_mask, last)],)
+        )
+        return tuple(ordered[index] for index in path), travel
+
+    # Bound work for unusually large trips. The normal 120-minute service
+    # time permits at most four stops in an eight-hour workday.
+    remaining = {stop.stop_id: stop for stop in ordered}
+    route: list[VaccinationStop] = []
+    current_id = depot_id
+    travel = 0
+    while remaining:
+        next_id = min(remaining, key=lambda stop_id: (matrix.minutes(current_id, stop_id), stop_id))
+        travel += matrix.minutes(current_id, next_id)
+        route.append(remaining.pop(next_id))
+        current_id = next_id
+    return tuple(route), travel + matrix.minutes(current_id, depot_id)
 
 
 def _assign_trips(candidates: Sequence[_TripCandidate], start: date, horizon_days: int, van_count: int, daily_limit: int) -> tuple[list[VanTrip], list[str]]:
@@ -425,6 +489,7 @@ class _TravelTimes:
         self._supplied = supplied or {}
         self._speed_kph = speed_kph
         self.used_fallback = False
+        self.used_python_fallback = False
 
     def minutes(self, origin: str, destination: str) -> int:
         if origin == destination:

@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from vaxim.deployment.optimizer import (
     Location,
@@ -21,8 +22,8 @@ from vaxim.deployment.optimizer import (
     write_frontier_csv,
     write_epsilon_triangle_csv,
 )
-from vaxim.deployment.mua_optimizer import MuaPlacementInfeasibility, _distance, _homes_outside_healthcare_service, _select_and_snap_mua_clusters
-from vaxim.deployment.dual_optimizer import split_fleet_budget, triangle_mua_fraction
+from vaxim.deployment.mua_optimizer import MuaPlacementInfeasibility, NoAdditionalMuaPlacementNeeded, _distance, _homes_outside_healthcare_service, _select_and_snap_mua_clusters
+from vaxim.deployment.dual_optimizer import optimize_split_fleet, split_fleet_budget, triangle_mua_fraction
 from vaxim.deployment.terminal import MasterTerminal
 from vaxim.deployment.scenario import Artifact, PlacementCandidate, Scenario
 from vaxim.deployment.visualizations import (
@@ -329,6 +330,38 @@ class MobileVanOptimizerTests(unittest.TestCase):
         self.assertEqual(triangle_mua_fraction(mixed), 0.5)
         self.assertEqual(triangle_mua_fraction(desert), 1)
         self.assertEqual(triangle_mua_fraction(resource), 0.5)
+
+    def test_split_fleet_reassigns_no_incremental_mua_vans_to_routine_access(self) -> None:
+        routine_budgets: list[int] = []
+
+        def fake_routine_optimizer(*, output_csv: str | Path, k_min: int, **_kwargs: object) -> tuple[Path, Path, Path]:
+            routine_budgets.append(k_min)
+            output = Path(output_csv)
+            with output.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=("solution_id", "budget", "radius_km", "mobile_van_count", "site_id", "longitude", "latitude"))
+                writer.writeheader()
+                writer.writerow({"solution_id": f"routine_k{k_min}", "budget": k_min, "radius_km": 1, "mobile_van_count": k_min, "site_id": "routine-site", "longitude": 0, "latitude": 0})
+            return output, output, output
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch("vaxim.deployment.dual_optimizer.run_optimizer", side_effect=fake_routine_optimizer), patch(
+                "vaxim.deployment.dual_optimizer.optimize_mua_frontier",
+                side_effect=NoAdditionalMuaPlacementNeeded(total_residents=37_930, service_km=5),
+            ):
+                paths = optimize_split_fleet(
+                    county="Example County", state="EX", trip_legs_csv="legs.csv", poi_csv="pois.csv",
+                    population_csv="population.csv", output_dir=temporary, total_van_budget=3,
+                    mua_van_fraction=1 / 3,
+                )
+            allocation = json.loads(paths["allocation"].read_text(encoding="utf-8"))
+            with paths["mua"].open(newline="", encoding="utf-8") as handle:
+                mua_row = next(csv.DictReader(handle))
+
+        self.assertEqual(routine_budgets, [2, 3])
+        self.assertEqual(allocation["routine_van_budget"], 3)
+        self.assertEqual(allocation["mua_vans_reassigned_to_routine"], 1)
+        self.assertEqual(allocation["mua_allocation_status"], "NO_INCREMENTAL_MUA_NEED")
+        self.assertEqual(mua_row["mobile_van_count"], "0")
 
     def test_split_triangle_tradeoff_plots(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

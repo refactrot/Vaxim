@@ -47,3 +47,29 @@ def test_hinds_county_request_parses_and_validates_offline(monkeypatch) -> None:
 
     assert (scenario.request.city, scenario.request.state) == ("Hinds County", "MS")
     assert result.summary == "Validated Hinds County, MS as the county-level study area."
+
+
+def test_riverside_city_county_ambiguity_uses_geocoder(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "vaxim.deployment.validation._us_place_exists",
+        lambda place, state: state == "CA" and place in {"Riverside", "Riverside County"},
+    )
+
+    checker = VaccineEligibilityChecker()
+    assert checker.ambiguous_location("Riverside", "CA") is True
+    assert checker.ambiguous_location("Riverside County", "CA") is False
+
+
+def test_riverside_ambiguity_uses_county_cache_during_geocoder_outage(tmp_path, monkeypatch) -> None:
+    cached = tmp_path / "data" / "web" / "osm"
+    cached.mkdir(parents=True, exist_ok=True)
+    (cached / "Riverside_County_CA_boundary.json").write_text("{}", encoding="utf-8")
+
+    def unavailable(*_args, **_kwargs):
+        raise requests.ConnectionError("offline")
+
+    monkeypatch.setattr("vaxim.deployment.validation._us_place_exists", unavailable)
+    checker = VaccineEligibilityChecker()
+    monkeypatch.setattr(checker, "validate_location", lambda place, state: (place, state) == ("Riverside", "CA"))
+
+    assert checker.ambiguous_location("Riverside", "CA") is True

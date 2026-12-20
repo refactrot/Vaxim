@@ -6,6 +6,11 @@ from pathlib import Path
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def disable_user_demo_cache(monkeypatch):
+    monkeypatch.setenv("VAXIM_DEMO_CACHE", "0")
+
 from vaxim.deployment.agents import DispatchDecision, MasterAgent, TurnIntent, ValidationAgent, _fallback_intake
 from vaxim.deployment.candidates import import_frontier_csv
 from vaxim.deployment.jobs import ManagedJobRunner
@@ -77,7 +82,7 @@ def test_first_natural_message_creates_a_scenario_and_records_stated_facts(tmp_p
     assert "ABM simulation was not started" not in response
 
 
-def test_llm_dispatch_cannot_add_unrequested_abm_agent() -> None:
+def test_empty_model_decision_does_not_trigger_keyword_intake_or_abm() -> None:
     class OvereagerDispatcher:
         def structured(self, _prompt: str, schema: type):
             if schema is DispatchDecision:
@@ -91,7 +96,7 @@ def test_llm_dispatch_cannot_add_unrequested_abm_agent() -> None:
     )
     response = MasterAgent.compose(results)
     assert "ABM simulation was not started" not in response
-    assert scenario.request.state == "MS"
+    assert scenario.request.state is None
 
 
 def test_capability_questions_use_the_llm_without_authorizing_work(tmp_path: Path) -> None:
@@ -157,6 +162,26 @@ def test_county_and_state_abbreviation_are_sufficient_for_intake() -> None:
     assert facts.city == "Hinds County"
     assert facts.state == "MS"
     assert facts.outbreak == "hiv"
+
+
+@pytest.mark.parametrize("message", [
+    "create a vax plan for riverside, ca",
+    "create a vax plan for Riverside CA",
+    "Riverside, CA",
+    "Riverside, California",
+    "the city of Riverside, CA",
+    "the city of Riverside, California",
+    "create a vax plan for La Ca\u00f1ada Flintridge, CA",
+])
+def test_plan_location_intake_preserves_city_and_state(message: str) -> None:
+    facts = _fallback_intake(message)
+    expected_city = "La Ca\u00f1ada Flintridge" if "Flintridge" in message else "Riverside"
+    assert (facts.city, facts.state) == (expected_city, "CA")
+
+
+def test_plan_location_intake_preserves_accented_county() -> None:
+    facts = _fallback_intake("create a vax plan for Do\u00f1a Ana County, NM")
+    assert (facts.city, facts.state) == ("Do\u00f1a Ana County", "NM")
 
 
 def test_county_and_misspelled_full_state_are_sufficient_for_population_intake() -> None:
@@ -293,13 +318,13 @@ def test_ai_turn_intent_routes_possessive_fleet_size_without_regex_wording(tmp_p
     assert response == "Routing triangle_05 with 2 vans."
 
 
-def test_route_correction_reuses_selected_candidate_when_ai_omits_route_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A model omission cannot send an explicit route correction back to setup."""
+def test_route_correction_uses_model_authorization_without_task_array(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A semantic routing flag authorizes routing the saved candidate."""
 
     class IncompleteIntentLLM:
         def structured(self, _prompt: str, schema: type):
             if schema is TurnIntent:
-                return schema(route_van_count=2)
+                return schema(routing_requested=True, route_van_count=2)
             return schema()
 
         def text(self, _prompt: str) -> str:
@@ -432,7 +457,10 @@ def test_link_abm_creates_an_editable_site_uptake_request(tmp_path: Path) -> Non
     response = terminal.execute(f'/link-abm "{model}"')
 
     assert "Linked the Bayesian proxy" in response
-    request = json.loads((tmp_path / "abm_uptake_request.json").read_text(encoding="utf-8"))
+    linked = next(a for a in terminal.scenario.artifacts.values() if a.kind == "abm_uptake_request")
+    request_path = Path(linked.paths["json"])
+    assert terminal.scenario.scenario_id in str(request_path)
+    request = json.loads(request_path.read_text(encoding="utf-8"))
     assert request["outlets"] == [{"outlet_id": "site-a", "kind": "van", "longitude": -90.1, "latitude": 32.1, "daily_capacity": 1000, "open_days": [], "label": "Location 1"}]
     assert request["seeds"] == list(range(10))
     assert "integrated_animation" not in request

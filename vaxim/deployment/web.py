@@ -24,7 +24,7 @@ from .terminal import MasterTerminal
 
 
 UI_ROOT = Path(__file__).with_name("ui")
-VISUALIZATION_ORDER = ("population", "candidates", "routes", "animation", "uptake", "abm")
+VISUALIZATION_ORDER = ("population", "candidates", "routes", "animation", "uptake", "abm", "comparison")
 VISUALIZATION_LABELS = {
     "population": "Population",
     "candidates": "Candidates",
@@ -32,6 +32,7 @@ VISUALIZATION_LABELS = {
     "animation": "Animation",
     "uptake": "Uptake",
     "abm": "ABM",
+    "comparison": "Infection comparison",
 }
 JOB_LABELS = {
     "build_synthetic_population": "Population generation",
@@ -43,6 +44,7 @@ JOB_LABELS = {
     "route_selected_candidate": "Route planning",
     "train_vaccination_behavior": "Behavior model training",
     "simulate_uptake": "ABM simulation",
+    "compare_infection": "With/without plan comparison",
 }
 STATUS_LABELS = {
     "Downloading raw population-generation inputs into data/web": "Downloading population data",
@@ -108,17 +110,8 @@ class UIController:
             job_event_sink=self._job_event,
         )
         self.terminal.scenario = self._restore_scenario()
+        self._collapse_completed_progress_messages()
         self._sync_visualizations(publish=False)
-
-    @staticmethod
-    def _route_then_uptake_requested(message: str, job_kind: str) -> bool:
-        """Whether one user turn explicitly asks for the route-to-ABM sequence."""
-
-        return (
-            job_kind in {"route_selected_triangle", "route_selected_candidate"}
-            and bool(re.search(r"\b(routes?|routing|schedule)\b", message, re.I))
-            and bool(re.search(r"\b(?:uptake|abm|simulation|animation)\b", message, re.I))
-        )
 
     @property
     def scenario(self) -> Scenario:
@@ -208,6 +201,55 @@ class UIController:
     def _fallback(self, text: str) -> None:
         self._publish("fallback", text=text)
 
+    def _progress_reason(self, text: str) -> None:
+        """Append concise operational reasoning above the live job display."""
+
+        with self.state_lock:
+            self.scenario.ui.messages.append(UIMessage(
+                role="assistant", text=text, turn_id=self.active_turn_id or "system",
+                presentation="progress",
+            ))
+            self._persist()
+        self._publish("chat", text=text)
+
+    def _collapse_completed_progress_messages(self) -> None:
+        """Move finished-turn progress checks into that turn's response details.
+
+        Checks remain ordinary chat while work is live.  Once a final response
+        exists, keeping them as standalone messages makes the completed
+        transcript noisy, so retain the evidence under its existing details
+        disclosure instead.
+        """
+
+        with self.state_lock:
+            messages = self.scenario.ui.messages
+            completed_turns = {
+                message.turn_id for message in messages
+                if message.role == "assistant" and message.presentation == "response"
+            }
+            checks_by_turn: dict[str, list[str]] = {}
+            retained: list[UIMessage] = []
+            changed = False
+            for message in messages:
+                if message.presentation == "progress" and message.turn_id in completed_turns:
+                    checks_by_turn.setdefault(message.turn_id, []).append(message.text)
+                    changed = True
+                    continue
+                if message.role == "assistant" and message.presentation == "response":
+                    checks = checks_by_turn.pop(message.turn_id, [])
+                    if checks:
+                        message.progress_checks = [*message.progress_checks, *checks]
+                        changed = True
+                retained.append(message)
+            # Progress entries always precede a turn's response today, but
+            # preserve any unusual order rather than silently dropping data.
+            for message in messages:
+                if message.presentation == "progress" and message.turn_id in checks_by_turn:
+                    retained.append(message)
+            if changed:
+                self.scenario.ui.messages = retained
+                self._persist()
+
     def _job_event(self, label: str, current: int | None, total: int | None) -> None:
         label = self._clean_label(label)
         if current is None or total is None or total <= 0:
@@ -252,7 +294,9 @@ class UIController:
         choices: list[dict[str, str]] = []
         for path in sorted(self.store.directory.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True):
             try:
-                saved = self.store.load(path.stem)
+                # Listing is read-only. load() performs restart recovery and
+                # would mark live workers interrupted on every state poll.
+                saved = Scenario.model_validate_json(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
             location = ", ".join(part for part in (saved.request.city, saved.request.state) if part)
@@ -269,6 +313,7 @@ class UIController:
         with self.state_lock:
             self.terminal.scenario = self.store.load(scenario_id)
             self._write_pointer(scenario_id)
+            self._collapse_completed_progress_messages()
             self._sync_visualizations(publish=False)
         self.broker.notify()
 
@@ -329,7 +374,9 @@ class UIController:
         original_next_event_id = original_scenario.ui.next_event_id
         final_response: str | None = None
         try:
-            response = await asyncio.to_thread(self.terminal.execute, message)
+            response = await asyncio.to_thread(
+                self.terminal.execute_autonomous, message, progress_note=self._progress_reason,
+            )
             if self.scenario.scenario_id != original_scenario_id:
                 with self.state_lock:
                     original_scenario.ui.messages = [
@@ -345,41 +392,6 @@ class UIController:
                     self._write_pointer(self.scenario.scenario_id)
                     self._sync_visualizations(publish=False)
                     self._persist()
-            active = self.terminal._active_job(self.scenario)
-            if active is not None:
-                self._publish("job", label=f"Starting {JOB_LABELS.get(active.kind, 'Vaxim task')}")
-                while active.status in {"queued", "running"}:
-                    await asyncio.sleep(0.25)
-                self._sync_visualizations(publish=True)
-                if active.status == "succeeded":
-                    if self._route_then_uptake_requested(message, active.kind):
-                        self._publish("status", label="Route plan complete; starting uptake and animation for the selected candidate")
-                        response = await asyncio.to_thread(
-                            self.terminal.execute,
-                            "Simulate uptake for the selected candidate.",
-                        )
-                        uptake_job = self.terminal._active_job(self.scenario)
-                        if uptake_job is not None:
-                            self._publish("job", label=f"Starting {JOB_LABELS.get(uptake_job.kind, 'Vaxim task')}")
-                            while uptake_job.status in {"queued", "running"}:
-                                await asyncio.sleep(0.25)
-                            self._sync_visualizations(publish=True)
-                            if uptake_job.status == "succeeded":
-                                response = self.terminal._abm_site_answer(message, self.scenario) or await asyncio.to_thread(
-                                    self.terminal._job_completion, uptake_job,
-                                )
-                            elif uptake_job.status == "cancelled":
-                                response = f"I stopped {JOB_LABELS.get(uptake_job.kind, 'that task').lower()}."
-                            else:
-                                self._publish("fallback", text="The uptake stage stopped before it could finish")
-                                response = self._job_failure_response(uptake_job.kind, uptake_job.error)
-                    else:
-                        response = await asyncio.to_thread(self.terminal._job_completion, active)
-                elif active.status == "cancelled":
-                    response = f"I stopped {JOB_LABELS.get(active.kind, 'that task').lower()}."
-                else:
-                    self._publish("fallback", text="The task stopped before it could finish")
-                    response = self._job_failure_response(active.kind, active.error)
             self._sync_visualizations(publish=True)
             response = self._browser_response(message, response)
             final_response = response or "I’m ready for your next request."
@@ -454,12 +466,21 @@ class UIController:
 
     def _finish_response(self, response: str, turn_id: str, elapsed: float) -> None:
         with self.state_lock:
+            progress_checks = [
+                item.text for item in self.scenario.ui.messages
+                if item.role == "assistant" and item.presentation == "progress" and item.turn_id == turn_id
+            ]
+            self.scenario.ui.messages = [
+                item for item in self.scenario.ui.messages
+                if not (item.role == "assistant" and item.presentation == "progress" and item.turn_id == turn_id)
+            ]
             message = UIMessage(
                 role="assistant",
                 text=response,
                 turn_id=turn_id,
                 elapsed_seconds=elapsed,
                 processes=list(self.active_processes),
+                progress_checks=progress_checks,
             )
             self.scenario.ui.messages.append(message)
             self._persist()
@@ -476,6 +497,9 @@ class UIController:
         resolved = Path(path).resolve()
         if not resolved.is_file():
             return
+        if key in {"candidates", "routes", "animation", "uptake", "abm"}:
+            from vaxim.visualization.basemaps import refresh_saved_map
+            refresh_saved_map(resolved)
         current = self.scenario.ui.visualizations.get(key)
         if current and current.path == str(resolved):
             return
@@ -493,6 +517,9 @@ class UIController:
     def _sync_visualizations(self, *, publish: bool) -> None:
         with self.state_lock:
             for artifact in self.scenario.artifacts.values():
+                if artifact.kind == "synthetic_population" and artifact.paths.get("csv"):
+                    from .demo_cache import refresh_population_view
+                    refresh_population_view(artifact, self.scenario)
                 if artifact.kind == "synthetic_population" and artifact.paths.get("map"):
                     self._slot("population", artifact.paths["map"], artifact.id, publish=publish)
                 elif artifact.kind == "candidate_map" and artifact.paths.get("html"):
@@ -507,6 +534,8 @@ class UIController:
                     animation = artifact.paths.get("mobility_map") or artifact.paths.get("animation")
                     if animation and Path(animation).name == "integrated_animation.html":
                         self._slot("abm", animation, artifact.id, publish=publish)
+                elif artifact.kind == "infection_comparison" and artifact.paths.get("report"):
+                    self._slot("comparison", artifact.paths["report"], artifact.id, publish=publish)
             self._persist()
 
     def visualization_target(self, key: str, relative_path: str) -> Path:

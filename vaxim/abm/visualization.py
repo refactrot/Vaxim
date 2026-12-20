@@ -264,7 +264,7 @@ def _route_agent_ticks(graph, raw: list[dict]) -> dict:
 
 def _html(data_name: str, center: list[float]) -> str:
     # Keep the application self-contained other than pinned browser libraries and map tiles.
-    return f"""<!doctype html>
+    document = f"""<!doctype html>
 <html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">
 <link href=\"https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css\" rel=\"stylesheet\"><style>
 html,body,#map{{margin:0;width:100%;height:100%;font:14px system-ui}}#panel{{position:fixed;z-index:2;top:12px;left:12px;width:310px;padding:12px;background:#fffefeed;border-radius:8px;box-shadow:0 1px 8px #0005}}#chart{{width:100%;height:130px;border-top:1px solid #ddd;margin-top:8px}}input,select,button{{width:100%;margin-top:6px}}#status{{font-weight:600;margin:6px 0}}.legend{{display:inline-block;width:10px;height:10px;border-radius:50%;margin:0 4px 0 10px}}
@@ -279,6 +279,8 @@ function drawChart(tick){{const c=document.querySelector('#chart'),x=c.getContex
 function loop(){{if(playing){{frame=(frame+1)%1001;render();}}requestAnimationFrame(loop);}}
 fetch(DATA_URL).then(r=>r.json()).then(d=>{{data=d;document.querySelector('#timeline').max=1000;const selectBox=document.querySelector('#agents');Object.keys(data.agents).sort((a,b)=>Number(a)-Number(b)).forEach(id=>selectBox.add(new Option(`Agent ${{id}}`,id)));document.querySelector('#legend').innerHTML=Object.entries(COLORS).map(([s,c])=>`<span class=legend style=\"background:rgb(${{c}})\"></span>${{s}}`).join('');map=new maplibregl.Map({{container:'map',style:'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json',center:{json.dumps(center)},zoom:12}});map.on('load',()=>{{overlay=new deck.MapboxOverlay({{interleaved:false,layers:[]}});map.addControl(overlay);render();loop();}});document.querySelector('#timeline').oninput=e=>{{frame=+e.target.value;render();}};document.querySelector('#play').onclick=e=>{{playing=!playing;e.target.textContent=playing?'Pause':'Play';}};selectBox.onchange=e=>select(e.target.value);document.querySelector('#follow').onclick=()=>{{followed=followed===selected?null:selected;select(selected);}};document.querySelector('#chart').onclick=e=>{{const r=e.target.getBoundingClientRect();frame=Math.round(Math.max(0,Math.min(1,(e.clientX-r.left)/r.width))*1000);render();}};}});
 </script></body></html>"""
+    from vaxim.visualization.basemaps import osm_maplibre_basemap
+    return osm_maplibre_basemap(document)
 
 
 def _add_vaccination_markers(output: Path, outlets) -> None:
@@ -607,6 +609,8 @@ def generate_webgl_visualization(ticks_path: str | Path, road_edges_path: str | 
     if population_path is not None:
         _apply_vaxim_card_demographics(output, Path(population_path))
     _add_vaccination_color_mode(output, Path(population_path) if population_path is not None else None)
+    from vaxim.visualization.basemaps import refresh_saved_map
+    refresh_saved_map(output, road_edges_path)
     return {"html": output, "data": output.with_suffix(".json"), "paths": paths_path}
 
 

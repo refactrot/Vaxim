@@ -97,3 +97,68 @@ def test_population_map_uses_population_filename_key_for_boundary(tmp_path):
     assert '"boundary":[[[' in page
     assert "ctx.strokeStyle='#000'" in page
     assert "ctx.lineWidth=3" in page
+
+
+def test_refresh_removes_legacy_street_network_without_changing_agents(tmp_path):
+    from vaxim.visualization.population_map import refresh_population_basemap
+    population = tmp_path / "Town_CA_synthetic_population.csv"
+    population.write_text("agent_id,county,state,home_latitude,home_longitude,role\n1,Town,CA,34,-117,worker\n", encoding="utf-8")
+    roads = tmp_path / "web/osm/Town_CA_road_edges.csv"
+    roads.parent.mkdir(parents=True)
+    roads.write_text("from_longitude,from_latitude,to_longitude,to_latitude,highway,name,length_meters\n"
+                     "-117,34,-117.01,34.01,primary,Main Street,100\n"
+                     "-117.01,34.01,-117,34,primary,Main Street,100\n", encoding="utf-8")
+    output = render_population_map(population, tile_url="")
+    before = output.read_text(encoding="utf-8")
+    assert '"tileUrl":""' in before
+    assert "localRoads" not in before and "drawCachedRoads" not in before
+    assert refresh_population_basemap(output, roads)
+    after = output.read_text(encoding="utf-8")
+    assert '"tileUrl":"https://tile.openstreetmap.org/{z}/{x}/{y}.png"' in after
+    assert "localRoads" not in after and "drawCachedRoads" not in after
+    import re
+    pattern = r'const encoded="([^"]*)",encodedIds="([^"]*)",encodedAttributes="([^"]*)"'
+    assert re.search(pattern, before).groups() == re.search(pattern, after).groups()
+
+
+def test_leaflet_uses_osm_and_keeps_overlay_code(tmp_path):
+    from vaxim.visualization.basemaps import local_leaflet_basemap
+    page = "const map=L.map('map');L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'&copy; OpenStreetMap contributors'}).addTo(map);renderSites();"
+    repaired = local_leaflet_basemap(page, None)
+    assert "https://tile.openstreetmap.org/{z}/{x}/{y}.png" in repaired
+    assert "vaxim-local-streets" not in repaired
+    assert repaired.endswith("renderSites();")
+
+
+def test_new_map_template_uses_cached_points_without_reading_population_again(tmp_path, monkeypatch):
+    from pathlib import Path
+    from vaxim.visualization import population_map as module
+    population = tmp_path / "Town_CA_synthetic_population.csv"
+    population.write_text("agent_id,county,state,home_latitude,home_longitude,role\n1,Town,CA,34,-117,worker\n", encoding="utf-8")
+    first = render_population_map(population, tmp_path / "first.html")
+    cache = module._point_data_path(population)
+    saved_data = cache.read_bytes()
+    payload = json.loads(saved_data)
+    assert "tileUrl" not in payload["metadata"] and "title" not in payload["metadata"]
+    assert "<html" not in cache.read_text(encoding="utf-8")
+    first.unlink()
+    original_open = Path.open
+    def without_csv_read(self, *args, **kwargs):
+        if self == population:
+            raise AssertionError("The cached population coordinates should be reused.")
+        return original_open(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", without_csv_read)
+    monkeypatch.setattr(module, "_HTML_TEMPLATE", module._HTML_TEMPLATE.replace("<title>Vaxim population map</title>", "<title>Updated map design</title>"))
+    fresh = render_population_map(population, tmp_path / "fresh.html", study_name="Town city")
+    assert "Updated map design" in fresh.read_text(encoding="utf-8")
+    assert '"title":"Town city, CA synthetic population"' in fresh.read_text(encoding="utf-8")
+    assert cache.read_bytes() == saved_data
+
+
+def test_point_cache_is_invalidated_when_population_changes(tmp_path):
+    population = tmp_path / "Town_CA_synthetic_population.csv"
+    header = "agent_id,county,state,home_latitude,home_longitude,role\n"
+    population.write_text(header + "1,Town,CA,34,-117,worker\n", encoding="utf-8")
+    render_population_map(population)
+    population.write_text(header + "1,Town,CA,34,-117,worker\n2,Town,CA,34.1,-117.1,retired\n", encoding="utf-8")
+    assert '"people":2' in render_population_map(population).read_text(encoding="utf-8")

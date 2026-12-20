@@ -188,6 +188,8 @@ def write_ticks(path: str | Path, agents: list[Agent], legs: list[Leg], building
     def schedule(index: int) -> None:
         if math.isfinite(ends[index]): progress[math.ceil(ends[index] / tick_minutes) * tick_minutes].append(index)
     for index in infectious_ids: schedule(index)
+    initial_infectious = len(infectious_ids)
+    cumulative_infections = initial_infectious
     fields = ["tick", "agent_id", "disease_state", "lat", "lon", "n_infected", "agents_contacted", "needs", "location_category"]
     trace_ids = None if trace_agent_ids is None else {str(agent_id) for agent_id in trace_agent_ids}
     traced_indexes = list(range(len(agents))) if trace_ids is None else [index for index, agent_id in enumerate(agent_ids) if str(agent_id) in trace_ids]
@@ -197,7 +199,7 @@ def write_ticks(path: str | Path, agents: list[Agent], legs: list[Leg], building
         print(f"Writing detailed tick traces for {len(trace_ids):,} representative agents; full-population SEIRD counts remain enabled...", flush=True)
     with Path(path).open("w", newline="", encoding="utf-8") as handle, (Path(seird_path).open("w", newline="", encoding="utf-8") if seird_path is not None else _NullWriter()) as seird_handle:
         writer = csv.DictWriter(handle, fieldnames=fields); writer.writeheader()
-        seird_writer = csv.DictWriter(seird_handle, fieldnames=["tick", "minute", "susceptible", "exposed", "infectious", "recovered", "dead"])
+        seird_writer = csv.DictWriter(seird_handle, fieldnames=["tick", "minute", "susceptible", "exposed", "infectious", "recovered", "dead", "initial_infectious", "new_exposures", "cumulative_infection_events", "ever_infected"])
         if seird_path is not None:
             seird_writer.writeheader()
         for tick_number, absolute in enumerate(range(0, days * 1440, tick_minutes), 1):
@@ -237,12 +239,15 @@ def write_ticks(path: str | Path, agents: list[Agent], legs: list[Leg], building
                     if states[other] == susceptible:
                         key = ("reinfection_chance_with_vaccine" if vaccinated[other] else "reinfection_chance") if previously_infected[other] else ("infection_chance_with_vaccine" if vaccinated[other] else "infection_chance")
                         if rng.random() < float(config[key]): exposures.append((index, other))
+            new_exposures = 0
             for source, target in exposures:
                 if states[target] == susceptible:
                     states[target], previously_infected[target], ends[target] = exposed, True, absolute + rng.uniform(*config["exposed_duration_days"]) * 1440; infected_counts[source] += 1; schedule(target)
                     state_counts[susceptible] -= 1; state_counts[exposed] += 1
+                    new_exposures += 1
+            cumulative_infections += new_exposures
             if seird_path is not None:
-                seird_writer.writerow({"tick": absolute // tick_minutes, "minute": absolute, "susceptible": state_counts[susceptible], "exposed": state_counts[exposed], "infectious": state_counts[infectious], "recovered": state_counts[recovered], "dead": state_counts[dead]})
+                seird_writer.writerow({"tick": absolute // tick_minutes, "minute": absolute, "susceptible": state_counts[susceptible], "exposed": state_counts[exposed], "infectious": state_counts[infectious], "recovered": state_counts[recovered], "dead": state_counts[dead], "initial_infectious": initial_infectious, "new_exposures": new_exposures, "cumulative_infection_events": cumulative_infections, "ever_infected": int(previously_infected.sum())})
             for index in traced_indexes:
                 if states[index] == dead: continue
                 agent, building = agents[index], buildings[current_location[index]]
@@ -284,7 +289,7 @@ def run_simulation(population_path: str | Path, poi_path: str | Path, output_dir
         for outlet in vaccination_outlets:
             buildings.setdefault(outlet.outlet_id, Building(outlet.outlet_id, "vaccinating", outlet.longitude, outlet.latitude))
         for day in range(total_days):
-            remaining = {outlet.outlet_id: outlet.daily_capacity if outlet.is_open(day) else 0 for outlet in vaccination_outlets}
+            remaining = {outlet.outlet_id: outlet.capacity_on(day) for outlet in vaccination_outlets}
             for index, agent in enumerate(agents):
                 if agent.id in vaccinated_ids or rng.random() >= model.daily_hazard(agent.attributes, rng):
                     continue

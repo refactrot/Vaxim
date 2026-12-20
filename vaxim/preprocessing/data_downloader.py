@@ -21,6 +21,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from dotenv import load_dotenv
 from vaxim.progress import report_progress, report_status
+from vaxim.network import full_jitter_delay
 
 from .download_errors import DownloadError
 from .download_census import CensusDownloads
@@ -830,6 +831,9 @@ class DatasetDownloader(CensusDownloads, OsmDownloads, HealthcareDownloads):
             partial.replace(destination)
         except Exception:
             partial.unlink(missing_ok=True)
+            if destination.is_file() and destination.stat().st_size > 0:
+                report_status(f"Using cached dataset {destination.name}; source is unavailable.")
+                return destination
             raise
         return destination
 
@@ -859,8 +863,16 @@ class DatasetDownloader(CensusDownloads, OsmDownloads, HealthcareDownloads):
             except (HTTPError, URLError, OSError, DownloadError) as exc:
                 last_error = exc
                 partial.unlink(missing_ok=True)
+                # Preserve a prior validated download when an explicit refresh
+                # encounters an unavailable source.  The caller can still see
+                # that it is reusing cache through the normal progress output.
+                if destination.is_file() and destination.stat().st_size > 0:
+                    report_status(f"Using cached dataset {destination.name}; source is unavailable.")
+                    return destination
+                if isinstance(exc, HTTPError) and exc.code == 429:
+                    break
                 if attempt < self.retries:
-                    time.sleep(min(2 ** (attempt - 1), 4))
+                    time.sleep(full_jitter_delay(attempt))
 
         raise DownloadError(
             f"Failed to download {self._redact_url(url)} after {self.retries} attempts: "
@@ -908,6 +920,9 @@ class DatasetDownloader(CensusDownloads, OsmDownloads, HealthcareDownloads):
             return destination
         except Exception:
             partial.unlink(missing_ok=True)
+            if destination.is_file() and destination.stat().st_size > 0:
+                report_status(f"Using cached dataset {destination.name}; source is unavailable.")
+                return destination
             raise
 
     def _request_overpass_json(self, query: str) -> object:
@@ -944,14 +959,14 @@ class DatasetDownloader(CensusDownloads, OsmDownloads, HealthcareDownloads):
                     return json.load(response)
             except (HTTPError, URLError, OSError, json.JSONDecodeError) as exc:
                 last_error = exc
+                # A rate-limited endpoint must not consume the retry budget.
+                # The caller can select an equivalent mirror immediately.
+                if isinstance(exc, HTTPError) and exc.code == 429:
+                    break
                 if attempt < self.retries:
-                    # The primary public Overpass instance explicitly asks
-                    # clients that receive HTTP 429 to wait 30 seconds.  A
-                    # short exponential retry immediately repeats a rejected
-                    # query, consumes all retries, and can extend the block.
-                    delay = min(2 ** (attempt - 1), 4)
-                    if isinstance(exc, HTTPError) and exc.code == 429:
-                        delay = self.OVERPASS_RATE_LIMIT_COOLDOWN_SECONDS
+                    # Short transport/server errors use jittered exponential
+                    # backoff; 429 is handled above by mirror failover.
+                    delay = full_jitter_delay(attempt)
                     time.sleep(delay)
         raise DownloadError(
             f"Failed to download {self._redact_url(url)} after "

@@ -23,9 +23,10 @@ if __package__ in {None, ""}:
     from vaxim.deployment.gemini import GeminiLLM
     from vaxim.deployment.jobs import ManagedJobRunner
     from vaxim.deployment.operations import MasterOperations
-    from vaxim.deployment.operations import MobilityRequest, PopulationRequest, RouteRequest, TriangleRequest, UptakeRequest
+    from vaxim.deployment.operations import MobilityRequest, PopulationRequest, RouteRequest, UptakeRequest
     from vaxim.deployment.scenario import Scenario, ScenarioStore
     from vaxim.deployment.runtime import AgentContext, ScenarioToolRegistry
+    from vaxim.deployment.supervisor import AutonomousSupervisor
 else:
     from .agents import AgentResult, MasterAgent
     from .candidates import candidate_table
@@ -33,9 +34,10 @@ else:
     from .gemini import GeminiLLM
     from .jobs import ManagedJobRunner
     from .operations import MasterOperations
-    from .operations import MobilityRequest, PopulationRequest, RouteRequest, TriangleRequest, UptakeRequest
+    from .operations import MobilityRequest, PopulationRequest, RouteRequest, UptakeRequest
     from .scenario import Scenario, ScenarioStore
     from .runtime import AgentContext, ScenarioToolRegistry
+    from .supervisor import AutonomousSupervisor
 
 
 HELP = """Commands:
@@ -66,7 +68,7 @@ class MasterTerminal:
         job_event_sink=None,
     ) -> None:
         # Groq handles normal requests; Gemini is only invoked if Groq fails.
-        # Dispatch falls back to the deterministic parser if both are unavailable.
+        # Dispatch falls back to keyword recovery only if all model providers fail.
         llm = GeminiLLM() if use_llm else None
         self.store, self.master = store, master or MasterAgent(llm=llm)
         self.jobs = ManagedJobRunner(store, event_sink=job_event_sink)
@@ -128,6 +130,88 @@ class MasterTerminal:
         self.store.save(scenario)
         return response
 
+    def execute_autonomous(self, message: str, *, progress_note=None) -> str:
+        """Run one bounded autonomous browser turn.
+
+        Slash commands retain their established immediate terminal semantics.
+        Natural-language browser prompts run through the five-cycle supervisor;
+        the ordinary terminal remains useful for manually managed jobs.
+        """
+
+        message = message.strip()
+        if not message or message.startswith("/"):
+            return self.execute(message)
+        if self.scenario is None:
+            self.scenario = Scenario()
+        scenario = self._require_scenario()
+        active = self._active_job(scenario)
+        if active is not None:
+            return self._job_update(active)
+        return AutonomousSupervisor(
+            master=self.master,
+            scenario=scenario,
+            store=self.store,
+            operations=self.operations,
+            jobs=self.jobs,
+            registry=self.registry,
+            behavior_model_resolver=self._find_behavior_model,
+            progress_note=progress_note,
+            final_response=self._autonomous_result_evidence,
+        ).run(message)
+
+    @staticmethod
+    def _autonomous_result_evidence(message: str, scenario: Scenario) -> str | None:
+        """Give the conversational model joint result evidence, not an either/or answer."""
+        if re.search(r"infect|seird|without.{0,20}plan|disease", message, re.I):
+            comparison = next((artifact for artifact in reversed(list(scenario.artifacts.values()))
+                               if artifact.kind == "infection_comparison"
+                               and artifact.summary.get("candidate_id") == scenario.selected_candidate_id), None)
+            if comparison is not None:
+                return "Answer from the latest recorded infection_comparison artifact for the selected candidate, including paired differences and uncertainty. Its full measured summary is in the artifact inventory."
+        if not re.search(r"rank|popular|demograph|access|simulat|uptake|sites?", message, re.I):
+            return None
+        for artifact in reversed(list(scenario.artifacts.values())):
+            if artifact.kind != "uptake_simulation":
+                continue
+            if artifact.summary.get("candidate_id") not in (None, scenario.selected_candidate_id):
+                continue
+            path = artifact.paths.get("uptake_summary") or artifact.paths.get("summary")
+            if not path or not Path(path).is_file():
+                continue
+            try:
+                summary = json.loads(Path(path).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            arrivals = summary.get("site_arrivals", {})
+            ordered = sorted(arrivals, key=lambda site: -float(arrivals[site].get("vaccinated", 0)))
+            total = sum(float(arrivals[site].get("vaccinated", 0)) for site in ordered)
+            labels = {item["outlet_id"]: item.get("label") for item in summary.get("outlets", [])}
+            route = next((item for item in reversed(list(scenario.routes.values()))
+                          if item.candidate_id == scenario.selected_candidate_id), None)
+            evidence = {
+                "candidate": scenario.selected_candidate_id,
+                "route_feasibility": route.feasibility if route else None,
+                "interpretation": "Relative synthetic uptake, not observed popularity or an exact forecast. Group-normalized rates measure access more meaningfully than raw counts.",
+                "site_ranking": [{"site_id": site, "site": labels.get(site) or MasterTerminal._site_label(site, scenario),
+                                  "share_of_simulated_vaccinations": float(arrivals[site].get("vaccinated", 0)) / total if total else 0}
+                                 for site in ordered],
+                "campaign_uptake_rate_by_demographic": summary.get("campaign_uptake_rate_by_demographic", {}),
+                "metrics": summary.get("metrics", {}),
+                "site_capacity": summary.get("site_capacity", {}),
+            }
+            from .demo_cache import enabled
+            if enabled():
+                demographics = dict(evidence["campaign_uptake_rate_by_demographic"])
+                tracts = demographics.pop("tract_geoid", {})
+                if tracts:
+                    ordered_tracts = sorted(tracts, key=tracts.get)
+                    demographics["lowest_and_highest_tract_rates"] = {
+                        key: tracts[key] for key in dict.fromkeys(ordered_tracts[:3] + ordered_tracts[-3:])
+                    }
+                evidence["campaign_uptake_rate_by_demographic"] = demographics
+            return json.dumps(evidence)
+        return None
+
     @staticmethod
     def _routing_triangle_selection(message: str, scenario: Scenario) -> str | None:
         """Accept a named triangle point (or confirmation) as authorization to route it."""
@@ -149,13 +233,12 @@ class MasterTerminal:
     def _resolved_routing_request(cls, message: str, scenario: Scenario, intent) -> tuple[str | None, int | None]:
         """Resolve an explicit routing request before generic fleet setup.
 
-        Structured extraction is authoritative.  The lexical check is a narrow
-        recovery guard for an omitted model action flag: it requires an actual
-        routing verb and can only reuse an already selected candidate or a
-        candidate explicitly named in the message.  It cannot select a plan.
+        Structured extraction is authoritative. Lexical recovery is used only
+        when no provider successfully parsed the turn, and can only reuse a
+        selected candidate or one explicitly named by the user.
         """
 
-        explicit_route = bool(re.search(r"\b(?:route|routing|reroute|schedule)\b", message, re.I))
+        explicit_route = not intent.model_parsed and bool(re.search(r"\b(?:route|routing|reroute|schedule)\b", message, re.I))
         routing_requested = bool(intent.routing_requested or explicit_route)
         if not routing_requested:
             # Legacy confirmation language is only needed offline, when no
@@ -163,13 +246,13 @@ class MasterTerminal:
             candidate_id = cls._routing_triangle_selection(message, scenario) if not intent.model_parsed else None
             return candidate_id, cls._requested_route_van_count(message) if candidate_id else None
         candidate_id = intent.route_candidate_id if intent.route_candidate_id in scenario.candidates else None
-        if candidate_id is None:
+        if candidate_id is None and not intent.model_parsed:
             candidate_id = cls._routing_triangle_selection(message, scenario)
         if candidate_id is None and scenario.selected_candidate_id in scenario.candidates:
             candidate_id = scenario.selected_candidate_id
         if candidate_id is None:
             return None, None
-        return candidate_id, intent.route_van_count or cls._requested_route_van_count(message)
+        return candidate_id, intent.route_van_count or (cls._requested_route_van_count(message) if not intent.model_parsed else None)
 
     @staticmethod
     def _requested_route_van_count(message: str) -> int | None:
@@ -383,87 +466,6 @@ class MasterTerminal:
                     if label:
                         return label
         return "Unnamed MUA parking site"
-
-    @staticmethod
-    def _planning_request_for(message: str, scenario: Scenario) -> TriangleRequest | None:
-        """Turn the three post-population planning answers into a runnable request.
-
-        This is intentionally deterministic: the user-provided fleet range and
-        priority become optimizer inputs rather than conversational context.
-        """
-        if not scenario.request.city or not scenario.request.state:
-            return None
-        population = next((artifact.paths.get("csv") for artifact in scenario.artifacts.values()
-                           if artifact.kind == "synthetic_population" and artifact.paths.get("csv")), None)
-        if not population or not Path(population).is_file():
-            return None
-        text = message.casefold()
-        range_match = re.search(r"\b(?:compare\s*)?(\d{1,2})\s*(?:-|–|to|through)\s*(\d{1,2})\b", text)
-        single_match = re.search(r"\b(\d{1,2})\s*(?:mobile\s+)?(?:locations?|vans?)\b", text)
-        if range_match:
-            k_min, k_max = map(int, range_match.groups())
-        elif single_match:
-            k_min = k_max = int(single_match.group(1))
-        else:
-            return None
-        if k_min < 1 or k_max < k_min:
-            return None
-        fixed_depots = bool(re.search(r"\b(?:keep|fixed|default)\b.{0,40}\bdepots?\b|\bdepots?\b.{0,40}\b(?:fixed|default)\b", text))
-        all_eligible = bool(re.search(r"\ball eligible|all locations|flexible sites?\b", text))
-        if fixed_depots:
-            flexibility = "fixed_default_depots"
-        elif all_eligible:
-            flexibility = "all_eligible"
-        else:
-            return None
-        if re.search(r"\b(?:mua(?:[-/ ]?p)?|underserved|desert)\b", text):
-            emphasis, recommended = "mua", "triangle_07"
-        elif re.search(r"\b(?:fewer resources|resources?|smallest fleet)\b", text):
-            emphasis, recommended = "resources", "triangle_10"
-        elif re.search(r"\b(?:broad coverage|coverage)\b", text):
-            emphasis, recommended = "coverage", "triangle_01"
-        else:
-            return None
-        scenario.request = scenario.request.model_validate({
-            **scenario.request.model_dump(), "minimum_mobile_units": k_min, "mobile_units": k_max,
-            "site_flexibility": flexibility, "planning_emphasis": emphasis,
-        })
-        scenario.touch()
-        output_dir = Path(population).parent / "deployment" / "split_triangle"
-        return TriangleRequest(
-            county=scenario.request.city, state=scenario.request.state, trip_legs_csv="", poi_csv="",
-            population_csv=population, output_dir=str(output_dir), k_min=k_min, k_max=k_max,
-            recommended_profile_id=recommended, depot_policy=flexibility,
-        )
-
-    @staticmethod
-    def _triangle_request_for(message: str, scenario: Scenario) -> TriangleRequest | None:
-        """Build the default triangle run from Vaxim's prepared artifacts.
-
-        A plain-language request to optimize is enough once the population and
-        weekly mobility inputs exist. The triangle already exposes all policy
-        trade-offs, so it is unnecessary to ask the user to select one before
-        running it.
-        """
-
-        if not re.search(r"\b(optimi[sz]\w*|run (?:the )?optimizer|placement plan|plan triangle)\b", message, re.I):
-            return None
-        if not scenario.request.city or not scenario.request.state:
-            return None
-        population = next((artifact.paths.get("csv") for artifact in scenario.artifacts.values()
-                           if artifact.kind == "synthetic_population" and artifact.paths.get("csv")), None)
-        mobility = next((artifact for artifact in scenario.artifacts.values()
-                         if artifact.kind == "weekly_mobility" and artifact.paths.get("legs") and artifact.paths.get("poi_csv")), None)
-        if not population or mobility is None:
-            return None
-        legs, poi_csv = mobility.paths["legs"], mobility.paths["poi_csv"]
-        if not (Path(population).is_file() and Path(legs).is_file() and Path(poi_csv).is_file()):
-            return None
-        return TriangleRequest(
-            county=scenario.request.city, state=scenario.request.state,
-            trip_legs_csv=legs, poi_csv=poi_csv, population_csv=population,
-            output_dir=str(Path(legs).parent / "split_triangle"),
-        )
 
     @staticmethod
     def _population_build_requested(message: str, scenario: Scenario) -> bool:

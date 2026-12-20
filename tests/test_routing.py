@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from vaxim.routing import Depot, NoPathError, RoutingError, RoutingOptions, VaccinationStop, plan_routes, shortest_path
@@ -54,6 +55,69 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(plan.travel_time_source, "provided matrix")
         self.assertEqual(plan.trips[0].depot_id, "north")
         self.assertEqual(plan.trips[0].travel_minutes, 17)
+
+    def test_windows_application_control_block_uses_python_route_ordering(self) -> None:
+        import builtins
+
+        original_import = builtins.__import__
+
+        class PolicyBlock(OSError):
+            winerror = 4551
+
+        def blocked_import(name, *args, **kwargs):
+            if name == "ortools.constraint_solver":
+                raise PolicyBlock("An Application Control policy has blocked this file")
+            return original_import(name, *args, **kwargs)
+
+        stops = (
+            VaccinationStop("a", 47.61, -122.33, 2, 10),
+            VaccinationStop("b", 47.61, -122.32, 2, 10),
+        )
+        matrix = {
+            "north|a": 5, "north|b": 8, "a|b": 2, "b|a": 9,
+            "a|north": 4, "b|north": 3,
+        }
+        with patch("builtins.__import__", side_effect=blocked_import):
+            plan = plan_routes("2026-09-01", 1, 1, self.depots[:1], stops, self.options, travel_minutes=matrix)
+        self.assertEqual(plan.ordering_method, "PYTHON")
+        self.assertEqual(plan.solver_status, "FEASIBLE_PYTHON")
+        self.assertEqual([stop.stop_id for stop in plan.trips[0].stops], ["a", "b"])
+        self.assertEqual(plan.trips[0].travel_minutes, 10)
+
+    def test_missing_ortools_uses_python_route_ordering(self) -> None:
+        import builtins
+
+        original_import = builtins.__import__
+
+        def missing_import(name, *args, **kwargs):
+            if name == "ortools.constraint_solver":
+                raise ImportError("OR-Tools is not installed")
+            return original_import(name, *args, **kwargs)
+
+        with patch("builtins.__import__", side_effect=missing_import):
+            plan = plan_routes(
+                "2026-09-01", 1, 1, self.depots[:1],
+                (VaccinationStop("a", 47.61, -122.33, 2, 10),), self.options,
+            )
+        self.assertEqual(plan.ordering_method, "PYTHON")
+        self.assertEqual(plan.scheduled_stop_ids, ("a",))
+
+    def test_unrelated_native_load_failure_is_not_hidden(self) -> None:
+        import builtins
+
+        original_import = builtins.__import__
+
+        def broken_import(name, *args, **kwargs):
+            if name == "ortools.constraint_solver":
+                raise OSError("unrelated native load failure")
+            return original_import(name, *args, **kwargs)
+
+        with patch("builtins.__import__", side_effect=broken_import):
+            with self.assertRaisesRegex(OSError, "unrelated native load failure"):
+                plan_routes(
+                    "2026-09-01", 1, 1, self.depots[:1],
+                    (VaccinationStop("a", 47.61, -122.33, 2, 10),), self.options,
+                )
 
     def test_rejects_invalid_coordinates(self) -> None:
         with self.assertRaises(RoutingError):

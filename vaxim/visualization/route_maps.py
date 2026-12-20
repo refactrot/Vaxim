@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Mapping
 from vaxim.progress import report_progress
 from vaxim.routing import NoPathError, load_road_graph
+from .basemaps import focus_leaflet_study_area, local_leaflet_basemap
 
 
 def generate_vaccination_route_map(
@@ -340,7 +341,7 @@ function tick(timestamp){if(!playing)return;if(lastFrame!==null){const speed=Num
 setMode(new URLSearchParams(location.search).get('mode')==='animation');
 const legend=L.control({position:'bottomleft'});legend.onAdd=()=>{const box=L.DomUtil.create('div','legend');box.innerHTML='<b>Vaccination routes</b><div class="legend-row"><span class="legend-icon"><span class="legend-dot"></span></span>Existing healthcare/depot</div><div class="legend-row"><span class="legend-icon"><svg class="legend-pin" viewBox="0 0 24 34" aria-hidden="true"><path d="M12 0C5.37 0 0 5.37 0 12c0 9.2 12 22 12 22s12-12.8 12-22C24 5.37 18.63 0 12 0z" fill="#175cd3" stroke="#fff" stroke-width="1.4"/><circle cx="12" cy="12" r="4.2" fill="#fff"/></svg></span>Mobile van</div><div class="legend-row"><span class="legend-icon"><span class="legend-square"></span></span>HRSA MUA/P</div><div class="legend-row"><span class="legend-icon"><span class="legend-line"></span></span>County boundary</div><small>Map: routes and stops<br>Animation: vans follow paths</small>';return box};legend.addTo(map);
 </script></body></html>'''
-    output.write_text(document.replace("__PAYLOAD__", payload).replace("__LAT__", f"{center[0]:.6f}").replace("__LON__", f"{center[1]:.6f}"), encoding="utf-8")
+    output.write_text(focus_leaflet_study_area(local_leaflet_basemap(document.replace("__PAYLOAD__", payload).replace("__LAT__", f"{center[0]:.6f}").replace("__LON__", f"{center[1]:.6f}"), edge_path)), encoding="utf-8")
     if not report_progress("Routes", len(ordered_trips), len(ordered_trips)):
         print(f"    Routes: [{'#' * 24}] {len(ordered_trips)}/{len(ordered_trips)}", flush=True)
     return output

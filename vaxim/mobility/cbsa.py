@@ -7,6 +7,7 @@ import zipfile
 from pathlib import Path
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
+from vaxim.network import resilient_call
 
 
 CBSA_DELINEATION_URL = "https://www2.census.gov/programs-surveys/metro-micro/geographies/reference-files/2023/delineation-files/list1_2023.xlsx"
@@ -64,17 +65,22 @@ def _download_delineation(destination: Path) -> Path:
         return destination
     destination.parent.mkdir(parents=True, exist_ok=True)
     partial = destination.with_suffix(".part")
-    try:
+    def invoke() -> Path:
         request = Request(CBSA_DELINEATION_URL, headers={"User-Agent": "Vaxim-CBSA-Resolver/1.0"})
         with urlopen(request, timeout=60) as response, partial.open("wb") as output:
             shutil.copyfileobj(response, output, length=1024 * 1024)
         if partial.stat().st_size == 0:
             raise ValueError("Census CBSA delineation download was empty")
         partial.replace(destination)
+        return destination
+    try:
+        return resilient_call(
+            service="census", operation="cbsa-delineation", fingerprint={"url": CBSA_DELINEATION_URL},
+            providers=(("census", invoke),), cache=False,
+        ).value
     except Exception:
         partial.unlink(missing_ok=True)
         raise
-    return destination
 
 
 def resolve_cbsa(county: str, state: str, *, cache_dir: str | Path = "data") -> str:

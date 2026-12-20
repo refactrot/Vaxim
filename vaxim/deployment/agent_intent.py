@@ -25,7 +25,7 @@ _MODEL_ACTIONS_BY_SPECIALIST = {
     "data": frozenset({"prepare_population", "prepare_mobility"}),
     "optimize": frozenset({"optimize", "import_frontier"}),
     "route": frozenset({"select_candidate", "route"}),
-    "abm": frozenset({"train_behavior", "link_abm", "simulate_uptake"}),
+    "abm": frozenset({"train_behavior", "link_abm", "simulate_uptake", "compare_infection"}),
     "results": frozenset({"inspect"}),
 }
 
@@ -34,7 +34,15 @@ def _model_action_is_allowed(specialist: str, action: str) -> bool:
 
     return action in _MODEL_ACTIONS_BY_SPECIALIST.get(specialist, frozenset())
 
+def _offline_work_is_negated(message: str) -> bool:
+    """Conservatively leave writes unstarted when offline wording forbids work."""
+
+    return bool(re.search(r"\b(?:do not|don['’]?t|never)\b", message, re.I))
+
+
 def _action_is_explicit(action: str, message: str, scenario: Scenario) -> bool:
+    if action != "inspect" and _offline_work_is_negated(message):
+        return False
     text = message.casefold()
     patterns = {
         "research": r"\b(research|investigate|find evidence|look up|search for|source)\b",
@@ -46,8 +54,8 @@ def _action_is_explicit(action: str, message: str, scenario: Scenario) -> bool:
         "route": r"\b(routes?|routing|schedule|road routes?|routing plan)\b",
         "train_behavior": r"\b(train|fit)\b.{0,40}\b(behavior|abm|uptake)\b",
         "link_abm": r"\blink\b.{0,20}\babm\b",
-        "simulate_uptake": r"\b(run|start|simulate|regenerate|rerun)\b.{0,50}\b(abm|uptake(?:\s+simulation)?|site[- ]level uptake)\b|\blink the abm and run\b",
-        "inspect": r"\b(show|status|inspect|list|what (?:is|are)|which|compare|rank)\b",
+        "simulate_uptake": r"\bsimulat(?:e|ion)\b|\b(?:run|start|regenerate|rerun)\b.{0,50}\b(?:abm|uptake(?:\s+simulation)?|site[- ]level uptake)\b|\blink the abm and run\b",
+        "inspect": r"\b(show|status|inspect|list|what (?:is|are)|which|compare|rank|demographic|access patterns)\b",
     }
     if action in patterns and re.search(patterns[action], text, re.I):
         return True
@@ -85,7 +93,7 @@ def _fallback_tasks(message: str, scenario: Scenario) -> list[SpecialistTask]:
     # A first, clearly stated study location plus vaccination-plan intent is
     # the documented convenience authorization for the default population flow.
     facts = _fallback_intake(message)
-    if facts.city and facts.state and re.search(r"\b(?:vax|vaccination)\s+plan\b|\b(?:synthetic\s+)?population\b", message, re.I):
+    if not _offline_work_is_negated(message) and facts.city and facts.state and re.search(r"\b(?:vax|vaccination)\s+plan\b|\b(?:synthetic\s+)?population\b", message, re.I):
         data = next((task for task in tasks if task.specialist == "data"), None)
         if data is None:
             tasks.append(SpecialistTask(specialist="data", intent=message, actions=["prepare_population"]))
@@ -93,43 +101,40 @@ def _fallback_tasks(message: str, scenario: Scenario) -> list[SpecialistTask]:
             data.actions.append("prepare_population")
     return tasks
 
+def _action_dependencies(actions: set[str], candidate_id: str | None = None) -> set[str]:
+    """Complete tool prerequisites for already-authorized semantic actions."""
+
+    actions = set(actions)
+    if "route" in actions and candidate_id is not None:
+        actions.add("select_candidate")
+    if actions & {"simulate_uptake", "compare_infection"}:
+        actions.add("link_abm")
+    return actions
+
+
 def _authorized_actions(intent: TurnIntent, message: str, scenario: Scenario) -> set[str]:
+    if intent.model_parsed and intent.turn_kind == "conversation":
+        return set()
     if intent.model_parsed:
-        # Schema-constrained LLM intent chooses the action.  The specialist
-        # must still be relevant to the user's words, and the registry will
-        # independently enforce its catalog and all runtime prerequisites.
+        # The schema-constrained model declares the work and the specialists.
+        # Runtime guards still enforce each catalog and prerequisite.
         actions = {
             action for task in intent.tasks for action in task.actions
-            if _specialist_is_explicit(task.specialist, message)
-            and _model_action_is_allowed(task.specialist, action)
+            if _model_action_is_allowed(task.specialist, action)
         }
+        if intent.routing_requested:
+            actions.add("route")
     else:
         actions = {
             action for task in intent.tasks for action in task.actions
             if _action_is_explicit(action, message, scenario)
         }
         actions.update(action for task in _fallback_tasks(message, scenario) for action in task.actions)
-    # The post-population handoff deliberately collects these three planning
-    # choices as the user's authorization to run the optimizer.  Preserve that
-    # authorization even when a structured model returns an otherwise-valid
-    # intent without an ``optimize`` action.  Without this, the responder can
-    # acknowledge all three choices but no managed job is actually submitted.
-    if _looks_like_planning_answer(message):
-        actions.add("optimize")
-    # Explicit route and candidate language is operational authorization even
-    # if a structured extractor omitted one part of a multi-stage request.
-    if _action_is_explicit("route", message, scenario):
-        actions.add("route")
-    if _action_is_explicit("select_candidate", message, scenario):
-        actions.add("select_candidate")
-    # Reusing a saved behavior model to prepare a candidate-specific uptake
-    # request is an implementation detail of an explicitly authorized
-    # simulation, not a second user decision.  The ABM agent still fails if
-    # no saved model is available; it simply must not ask to "link" one that
-    # was already selected for the scenario.
-    if "simulate_uptake" in actions:
-        actions.add("link_abm")
-    return actions
+    # Selecting the model's user-chosen candidate and linking an existing
+    # behavior model are prerequisites, not additional permission questions.
+    # No message keyword can add to a successful model decision, even when
+    # the provider uses the legacy auto classification.
+    return _action_dependencies(actions, intent.route_candidate_id)
 
 def _population_path(scenario: Scenario) -> str | None:
     return next((
@@ -142,11 +147,22 @@ def _recorded_artifact_facts(scenario: Scenario) -> str:
     """Format scenario artifacts as non-negotiable context for the responder."""
 
     facts: list[str] = []
+    latest_result = {}
     for artifact in scenario.artifacts.values():
-        paths = ", ".join(
+        if artifact.kind in {"infection_comparison", "uptake_simulation"}:
+            latest_result[(artifact.kind, artifact.summary.get("candidate_id"))] = artifact.id
+    for artifact in scenario.artifacts.values():
+        summary = {key: value for key, value in artifact.summary.items() if key != "demo_cache_key"}
+        key = (artifact.kind, summary.get("candidate_id"))
+        if key in latest_result and latest_result[key] != artifact.id:
+            # Keep the historical artifact address, but do not duplicate large
+            # numerical summaries or let an old run masquerade as current.
+            summary = {"candidate_id": summary.get("candidate_id"), "earlier_result": True}
+        from .demo_cache import enabled
+        paths = "" if enabled() else ", ".join(
             f"{name}={path}" for name, path in sorted(artifact.paths.items()) if path
         )
-        facts.append(f"- {artifact.kind}" + (f": {paths}" if paths else ""))
+        facts.append(f"- {artifact.kind}" + (f": {paths}" if paths else "") + f"; evidence={summary}")
     return "\n".join(facts) if facts else "- None recorded."
 
 def _scenario_chat_history(scenario: Scenario) -> str:
@@ -158,9 +174,9 @@ def _scenario_chat_history(scenario: Scenario) -> str:
     ]
     return "\n".join(history) if history else "- No earlier messages."
 
-def _triangle_request_for(message: str, scenario: Scenario) -> TriangleRequest | None:
-    if not re.search(r"\b(optimi[sz]\w*|run (?:the )?optimizer|placement plan|plan triangle)\b", message, re.I):
-        return None
+def _triangle_request_for(scenario: Scenario) -> TriangleRequest | None:
+    """Build an optimizer request from model-extracted scenario choices."""
+
     population = _population_path(scenario)
     if not population or not scenario.request.city or not scenario.request.state:
         return None
@@ -173,43 +189,10 @@ def _triangle_request_for(message: str, scenario: Scenario) -> TriangleRequest |
         poi_csv=mobility.paths["poi_csv"] if mobility else "",
         population_csv=population,
         output_dir=str(Path(mobility.paths["legs"]).parent / "split_triangle") if mobility else str(output_dir),
-    )
-
-def _planning_request_for(message: str, scenario: Scenario) -> TriangleRequest | None:
-    population = _population_path(scenario)
-    if not population or not scenario.request.city or not scenario.request.state:
-        return None
-    text = message.casefold()
-    range_match = re.search(r"\b(?:compare\s*)?(\d{1,2})\s*(?:-|–|to|through)\s*(\d{1,2})\b", text)
-    single_match = re.search(r"\b(\d{1,2})\s*(?:mobile\s+)?(?:locations?|vans?)\b", text)
-    if range_match:
-        k_min, k_max = map(int, range_match.groups())
-    elif single_match:
-        k_min = k_max = int(single_match.group(1))
-    else:
-        return None
-    if k_min < 1 or k_max < k_min:
-        return None
-    fixed = bool(re.search(r"\b(?:keep|fixed|default)\b.{0,40}\bdepots?\b|\bdepots?\b.{0,40}\b(?:fixed|default)\b", text))
-    flexible = bool(re.search(r"\ball eligible|all locations|flexible sites?\b", text))
-    if not (fixed or flexible):
-        return None
-    if re.search(r"\b(?:mua(?:[-/ ]?p)?|underserved|deserts?)\b", text):
-        emphasis, profile = "mua", "triangle_07"
-    elif re.search(r"\b(?:fewer resources|resources?|smallest fleet)\b", text):
-        emphasis, profile = "resources", "triangle_10"
-    elif re.search(r"\b(?:broad coverage|coverage)\b", text):
-        emphasis, profile = "coverage", "triangle_01"
-    else:
-        return None
-    policy = "fixed_default_depots" if fixed else "all_eligible"
-    scenario.update_request(
-        minimum_mobile_units=k_min, mobile_units=k_max, site_flexibility=policy, planning_emphasis=emphasis,
-    )
-    return TriangleRequest(
-        county=scenario.request.city, state=scenario.request.state, trip_legs_csv="", poi_csv="",
-        population_csv=population, output_dir=str(Path(population).parent / "deployment" / "split_triangle"),
-        k_min=k_min, k_max=k_max, recommended_profile_id=profile, depot_policy=policy,
+        k_min=scenario.request.minimum_mobile_units,
+        k_max=scenario.request.mobile_units or 6,
+        recommended_profile_id={"coverage": "triangle_01", "mua": "triangle_07", "resources": "triangle_10"}.get(scenario.request.planning_emphasis or ""),
+        depot_policy=scenario.request.site_flexibility or "all_eligible",
     )
 
 def _routing_candidate(message: str, scenario: Scenario) -> str | None:
@@ -273,6 +256,7 @@ def _normalize_state(value: str | None) -> str | None:
 
 def _normalize_city(value: str | None) -> str | None:
     text = (value or "").strip(" ,.")
+    text = re.sub(r"^(?:the\s+)?city\s+of\s+", "", text, flags=re.I)
     return text.title() if text else None
 
 def _is_more_specific_county(candidate: str | None, value: str | None) -> bool:
@@ -296,14 +280,19 @@ def _fallback_intake(message: str) -> IntakeFacts:
     # for Hinds County ...", letting the conversational layer acknowledge a
     # place which was never written into the scenario state.
     county_pairs = list(re.finditer(
-        r"(?=\b([A-Za-z]+(?:\s+[A-Za-z]+){0,2}\s+County)\s*,?\s+(?:(?:in|on|for)\s+)?((?!(?:in|on|for)\b)[A-Za-z]{2,})\b)",
+        r"(?=\b([\w]+(?:\s+[\w]+){0,2}\s+County)\s*,?\s+(?:(?:in|on|for)\s+)?((?!(?:in|on|for)\b)[A-Za-z]{2,})\b)",
         text,
         re.I,
     ))
     # The pattern can begin before the county name (for example, at
-    # "synth pop on Hinds County"). Prefer the shortest complete county
-    # phrase ending before the stated state token.
-    county_pair = min(county_pairs, key=lambda item: len(item.group(1).split()), default=None)
+    # "synth pop on Hinds County"). Discard candidates that swallow a
+    # location preposition, then keep the longest county name so a genuine
+    # multi-word name such as "Doña Ana County" is not shortened to "Ana".
+    county_names = [
+        item for item in county_pairs
+        if not re.search(r"\b(?:for|in|on|at|of|to|the)\b", item.group(1), re.I)
+    ]
+    county_pair = max(county_names, key=lambda item: len(item.group(1).split()), default=None)
     if county_pair:
         state = _normalize_state(county_pair.group(2))
         # The word immediately following an explicitly named county is a
@@ -317,14 +306,41 @@ def _fallback_intake(message: str) -> IntakeFacts:
             city=_normalize_city(county_pair.group(1)), state=state,
             outbreak=disease_match.group(1).casefold() if disease_match else None,
         )
+    # A bare city followed by a postal abbreviation is common in plan
+    # requests ("for Riverside, ca").  The older parser only accepted an
+    # uppercase abbreviation at the very end and never captured the city.
+    explicit_city = re.search(
+        r"\b(?:the\s+)?city\s+of\s+([\w][\w .'-]*?)\s*,?\s+([A-Za-z]{2})\b(?=\s*(?:[.!?]|$))",
+        text, re.I,
+    )
+    city_pair = explicit_city or re.search(
+        r"\b(?:for|in|on|at)\s+([\w][\w .'-]*?)\s*,?\s+([A-Za-z]{2})\b(?=\s*(?:[.!?]|$))",
+        text, re.I,
+    )
+    if city_pair:
+        state = _normalize_state(city_pair.group(2))
+        if state:
+            disease_match = re.search(r"\b(measles|influenza|flu|covid(?:-19)?|mumps|pertussis|whooping cough|hepatitis [a-z]|hiv|human immunodeficiency virus)\b", text, re.I)
+            return IntakeFacts(
+                city=_normalize_city(city_pair.group(1)), state=state,
+                outbreak=disease_match.group(1).casefold() if disease_match else None,
+            )
+    bare_pair = re.fullmatch(
+        r"\s*((?:the\s+)?city\s+of\s+)?([\w]+(?:\s+[\w]+){0,3})\s*,\s*([A-Za-z]{2})\s*[.!?]?\s*",
+        text, re.I,
+    )
+    if bare_pair and (state := _normalize_state(bare_pair.group(3))):
+        return IntakeFacts(city=_normalize_city(bare_pair.group(2)), state=state)
     state, location = None, None
     for name, code in sorted(_STATE_NAMES.items(), key=lambda item: len(item[0]), reverse=True):
         match = re.search(rf"\b{re.escape(name)}\b", text, re.I)
         if match:
             state = code
             before = text[:match.start()].rstrip(" ,")
-            location_match = re.search(r"\bin\s+(.+)$", before, re.I)
+            location_match = re.search(r"\b(?:for|in|on|at|do)\s+(.+)$", before, re.I)
             location = location_match.group(1).strip(" ,") if location_match else None
+            if location is None and re.fullmatch(r"(?:(?:the\s+)?city\s+of\s+)?[\w]+(?:\s+[\w]+){0,3}", before, re.I):
+                location = before
             break
     if state is None:
         # Keep a misspelled state from preventing a user-authored investigation
@@ -348,4 +364,4 @@ def _fallback_intake(message: str) -> IntakeFacts:
     # Diseases are intentionally kept to simple named public-health terms; an
     # unrecognized phrase stays absent instead of being invented.
     disease_match = re.search(r"\b(measles|influenza|flu|covid(?:-19)?|mumps|pertussis|whooping cough|hepatitis [a-z]|hiv|human immunodeficiency virus)\b", text, re.I)
-    return IntakeFacts(city=location.title() if location else None, state=state, outbreak=disease_match.group(1).casefold() if disease_match else None)
+    return IntakeFacts(city=_normalize_city(location), state=state, outbreak=disease_match.group(1).casefold() if disease_match else None)

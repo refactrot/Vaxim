@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Iterable
 from urllib.parse import urlencode
 from urllib.request import urlopen
+from vaxim.network import resilient_call
 
 from vaxim.abm.vaccination import VaccinationOutlet
 
@@ -85,8 +86,18 @@ def download_pa_weekly_provider_allocations(
     offset, page_size = 0, 50_000
     while True:
         query = urlencode({"$where": where, "$limit": page_size, "$offset": offset, "$order": "last_updated, clinic_name"})
-        with urlopen(f"{url}?{query}", timeout=60) as response:
-            page = json.load(response)
+        request_url = f"{url}?{query}"
+        def invoke() -> list[dict[str, object]]:
+            with urlopen(request_url, timeout=60) as response:
+                payload = json.load(response)
+            if not isinstance(payload, list):
+                raise ValueError("PA provider allocation endpoint returned a non-list payload")
+            return payload
+        page = resilient_call(
+            service="socrata", operation="pa-provider-allocations",
+            fingerprint={"url": url, "county": county, "start": start_date.isoformat(), "end": end_date.isoformat(), "offset": offset},
+            providers=(("pa-data", invoke),), cache=False,
+        ).value
         if not isinstance(page, list):
             raise ValueError("PA provider allocation endpoint returned a non-list payload")
         rows.extend(page)

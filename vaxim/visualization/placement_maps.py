@@ -4,6 +4,7 @@ import csv
 import html
 import json
 from pathlib import Path
+from .basemaps import focus_leaflet_study_area, local_leaflet_basemap
 from typing import Iterable
 from vaxim.visualization.placement_plots import generate_pareto_frontier_plot
 
@@ -259,7 +260,10 @@ def generate_epsilon_triangle_map(
     payload = json.dumps({"profiles": profiles, "health": health, "mua": mua_data, "boundary": boundary}, separators=(",", ":")).replace("</", "<\\/")
     output = Path(output_path) if output_path else frontier.with_name(f"{frontier.stem}_triangle_map.html")
     output.parent.mkdir(parents=True, exist_ok=True)
-    return _write_epsilon_triangle_map_html(output, payload, center)
+    _write_epsilon_triangle_map_html(output, payload, center)
+    roads = healthcare.with_name(healthcare.name.replace("_healthcare_locations.csv", "_road_edges.csv"))
+    output.write_text(focus_leaflet_study_area(local_leaflet_basemap(output.read_text(encoding="utf-8"), roads if roads != healthcare else None)), encoding="utf-8")
+    return output
 
 def generate_optimizer_visualizations(frontier_csv: str | Path, healthcare_csv: str | Path) -> dict[str, object]:
     """Generate the Pareto PNG and all distinct solution maps for a run."""
