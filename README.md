@@ -1,4 +1,4 @@
-# Vaxim: Integrating Agentic AI into Agent-Based Models for Mobile Vaccination Allocation
+# Vaxim: Integrating Agentic AI with Agent-Based Models for Mobile Vaccination Allocation
 
 <p align="center">
   <a href="docs/media/teaser.mp4"><img src="docs/media/teaser.gif" alt="Animated Vaxim teaser showing site selection, van routes, and simulated vaccination uptake" width="720"></a>
