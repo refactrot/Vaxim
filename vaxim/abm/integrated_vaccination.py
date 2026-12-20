@@ -66,7 +66,7 @@ def run_integrated_uptake(population_csv: str | Path, behavior_model_path: str |
     """Run all but the last seed as uptake-only and reserve the last for SEIRD."""
     # Kept local so importing this module from deployment operations does not
     # re-enter the deployment package before its operations module is loaded.
-    from vaxim.deployment.visualizations import generate_abm_uptake_map
+    from vaxim.visualization.uptake_maps import generate_abm_uptake_map
 
     if len(seeds) < 2:
         raise ValueError("Integrated uptake requires at least two seeds")

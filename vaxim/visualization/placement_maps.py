@@ -192,8 +192,8 @@ def generate_epsilon_triangle_map(
 ) -> Path:
     """Write a map controlled by a snapping coverage/desert/resources triangle.
 
-    The frontier must be produced by the fixed ε-constraint triangle optimizer.
-    Dragging or clicking in the triangle snaps to one of its recorded profiles.
+    Accepts fixed ε-constraint and split-fleet triangle frontiers. Dragging or
+    clicking in the triangle snaps to one of the recorded profiles.
     """
 
     frontier, healthcare = Path(frontier_csv), Path(healthcare_csv)

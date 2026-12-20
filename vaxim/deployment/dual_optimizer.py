@@ -10,7 +10,8 @@ from pathlib import Path
 from vaxim.deployment.demand_estimation import estimate_mobile_van_demand
 from vaxim.deployment.mua_optimizer import NoAdditionalMuaPlacementNeeded, optimize_mua_frontier
 from vaxim.deployment.optimizer import DEFAULT_MIN_VAN_SEPARATION_KM, EPSILON_TRIANGLE_PROFILES, EpsilonTriangleProfile, MobileVaccinationOptimizer, OptimizationError, prepare_mobile_van_optimizer, run_optimizer
-from vaxim.deployment.visualizations import generate_epsilon_triangle_map, generate_split_fleet_slider_map, generate_split_triangle_tradeoff_plots
+from vaxim.visualization.placement_maps import generate_epsilon_triangle_map, generate_split_fleet_slider_map
+from vaxim.visualization.placement_plots import generate_split_triangle_tradeoff_plots
 from vaxim.preprocessing.data_downloader import DatasetDownloader
 
 
@@ -293,11 +294,17 @@ def main() -> None:
     parser.add_argument("--mua-infeasibility-policy", choices=("underfill", "strict"), default="underfill", help="underfill deploys the maximum feasible MUA sites; strict stops on an MUA shortfall")
     args = parser.parse_args()
     common = dict(county=args.county, state=args.state, trip_legs_csv=args.trip_legs, poi_csv=args.pois, population_csv=args.population, output_dir=args.output_dir, routine_coverage_target=args.routine_coverage_target, mua_coverage_target=args.mua_coverage_target, data_dir=args.data_dir, time_limit_seconds=args.time_limit_seconds, max_distance_pairs=args.max_distance_pairs, enable_clustering=args.enable_clustering, min_van_separation_km=args.min_van_separation_km, mua_infeasibility_policy=args.mua_infeasibility_policy)
+    county_key = DatasetDownloader._safe_name(f"{args.county}_{args.state}")
+    cached_data = Path(args.data_dir) / "web"
+    healthcare = cached_data / "osm" / f"{county_key}_healthcare_locations.csv"
+    mua = cached_data / "hrsa" / f"{county_key}_mua.geojson"
+    boundary = cached_data / "osm" / f"{county_key}_boundary.json"
     if args.split_triangle_frontier:
         output = optimize_split_fleet_triangle(k_min=args.k_min, k_max=args.k_max, output_csv=Path(args.output_dir) / "split_triangle.csv", **common)
-        county_key = DatasetDownloader._safe_name(f"{args.county}_{args.state}")
-        cached_data = Path(args.data_dir) / "web"
-        triangle_map = generate_epsilon_triangle_map(output, cached_data / "osm" / f"{county_key}_healthcare_locations.csv", mua_geojson=cached_data / "hrsa" / f"{county_key}_mua.geojson")
+        triangle_map = generate_epsilon_triangle_map(
+            output, healthcare, mua_geojson=mua,
+            county_boundary_json=boundary if boundary.is_file() else None,
+        )
         plots = generate_split_triangle_tradeoff_plots(output)
         print(f"Split triangle CSV: {output}")
         print(f"Interactive split-fleet map: {triangle_map}")
@@ -305,13 +312,11 @@ def main() -> None:
         return
     paths = optimize_split_fleet_frontier(k_min=args.k_min, k_max=args.k_max, mua_van_fraction=args.mua_van_fraction, **common)
     for total_budget, files in paths.items(): print(f"total_k{total_budget}: {files['allocation']}")
-    county_key = DatasetDownloader._safe_name(f"{args.county}_{args.state}")
-    cached_data = Path(args.data_dir) / "web"
     map_path = generate_split_fleet_slider_map(
         args.output_dir,
-        cached_data / "osm" / f"{county_key}_healthcare_locations.csv",
-        mua_geojson=cached_data / "hrsa" / f"{county_key}_mua.geojson",
-        county_boundary_json=cached_data / "osm" / f"{county_key}_boundary.json",
+        healthcare,
+        mua_geojson=mua,
+        county_boundary_json=boundary,
         budgets=range(args.k_min, args.k_max + 1),
     )
     print(f"Interactive split-fleet map: {map_path}")

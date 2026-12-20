@@ -18,6 +18,7 @@ vaxim-ui = "vaxim.deployment.web:main"
 vaxim-terminal = "vaxim.deployment.terminal:main"
 vaxim-download = "vaxim.preprocessing.data_downloader:main"
 vaxim-population = "vaxim.preprocessing.population_generator:_cli"
+vaxim-route = "vaxim.routing_cli:main"
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}

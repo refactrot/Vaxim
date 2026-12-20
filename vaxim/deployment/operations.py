@@ -15,7 +15,8 @@ from vaxim.abm.vaccination import VaccinationOutlet, load_vaccination_behavior, 
 from vaxim.abm.integrated_vaccination import run_integrated_uptake
 from vaxim.deployment.dual_optimizer import optimize_split_fleet_triangle
 from vaxim.deployment.demand_estimation import label_frontier_sites_with_nearest_pois
-from vaxim.deployment.visualizations import generate_epsilon_triangle_map, generate_vaccination_route_map
+from vaxim.visualization.placement_maps import generate_epsilon_triangle_map
+from vaxim.visualization.route_maps import generate_vaccination_route_map
 from vaxim.mobility.weekly_trip_assignment import assign_weekly_trip_chains
 from vaxim.mobility import resolve_cbsa
 from vaxim.preprocessing.data_downloader import DatasetDownloader

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import csv
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from vaxim.deployment import dual_optimizer
 from vaxim.deployment.optimizer import (
     Location,
     MobileVaccinationOptimizer,
@@ -330,6 +332,36 @@ class MobileVanOptimizerTests(unittest.TestCase):
         self.assertEqual(triangle_mua_fraction(mixed), 0.5)
         self.assertEqual(triangle_mua_fraction(desert), 1)
         self.assertEqual(triangle_mua_fraction(resource), 0.5)
+
+    def test_split_triangle_cli_renders_once_with_optional_county_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            boundary = root / "web" / "osm" / "Hinds_County_MS_boundary.json"
+            boundary.parent.mkdir(parents=True)
+            args = [
+                "dual_optimizer", "--split-triangle-frontier", "--county", "Hinds County",
+                "--state", "MS", "--trip-legs", "legs.csv", "--pois", "pois.csv",
+                "--population", "population.csv", "--output-dir", str(root / "plans"),
+                "--data-dir", str(root), "--k-min", "1", "--k-max", "2",
+            ]
+            frontier = root / "plans" / "split_triangle.csv"
+            for has_boundary in (False, True):
+                with self.subTest(has_boundary=has_boundary):
+                    if has_boundary:
+                        boundary.write_text("[]", encoding="utf-8")
+                    with (
+                        patch.object(sys, "argv", args),
+                        patch.object(dual_optimizer, "optimize_split_fleet_triangle", return_value=frontier),
+                        patch.object(dual_optimizer, "generate_epsilon_triangle_map") as generate_map,
+                        patch.object(dual_optimizer, "generate_split_triangle_tradeoff_plots", return_value={}),
+                    ):
+                        dual_optimizer.main()
+                    generate_map.assert_called_once_with(
+                        frontier,
+                        root / "web" / "osm" / "Hinds_County_MS_healthcare_locations.csv",
+                        mua_geojson=root / "web" / "hrsa" / "Hinds_County_MS_mua.geojson",
+                        county_boundary_json=boundary if has_boundary else None,
+                    )
 
     def test_split_fleet_reassigns_no_incremental_mua_vans_to_routine_access(self) -> None:
         routine_budgets: list[int] = []

@@ -17,7 +17,9 @@ those public class imports.
 | Dispatcher and specialist execution | `deployment/agents.py` |
 | Structured intent schemas and authorization/parsing helpers | `deployment/agent_contracts.py`, `agent_intent.py` |
 | Placement solvers and CLI | `deployment/optimizer.py` |
+| Split-fleet placement and triangle CLI | `deployment/dual_optimizer.py` |
 | Placement input records, geometry, distance index | `deployment/optimizer_inputs.py` |
+| Van scheduling and CSV command-line interface | `routing.py`, `routing_cli.py` |
 | Placement maps and diagnostic charts | `visualization/placement_maps.py`, `placement_plots.py` |
 | Road-routed schedule maps | `visualization/route_maps.py` |
 | Uptake flows and straight-line mobility viewer | `visualization/uptake_maps.py` |
@@ -42,5 +44,7 @@ data, without clearing the web directory. Tests cover preservation of another
 county's files for both cached and refreshed runs.
 
 The automated suite belongs under `tests/`. Manual network checks belong under
-`scripts/`. Saved scenarios, downloaded inputs, trained models, and generated
-research outputs are local artifacts and stay out of the package and Git.
+`scripts/`. Windows workflow implementations live in
+[`scripts/windows/`](../scripts/windows/) and the original root batch launchers
+forward to them. Saved scenarios, downloaded inputs, trained models, and
+generated research outputs are local artifacts and stay out of the package and Git.
