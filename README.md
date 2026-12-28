@@ -8,7 +8,7 @@
   <a href="https://www.youtube.com/watch?v=hg627re2K2Y">Watch the full film</a> · Read the paper (under publication)
 </p>
 
-**First Place, Track B — ACM SIGSPATIAL OASIS 2026**
+**First Place, Track B — [ACM SIGSPATIAL OASIS 2026](https://rsvp.withgoogle.com/events/oasis-2026/)**
 
 ## Where should a vaccination van stop?
 
